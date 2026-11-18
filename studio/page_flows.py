@@ -1,0 +1,609 @@
+"""页面 3：流程编排。
+
+左边积木库，中间可拖拽的流程画布，右边是选中项的细节（产出图、定位方式、
+内联步骤等）。拖卡片换顺序，拖积木加步骤——就是用户说的「堆积木」。
+"""
+
+from __future__ import annotations
+
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFormLayout,
+                               QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+                               QMessageBox, QPushButton, QScrollArea, QSplitter,
+                               QVBoxLayout, QWidget)
+
+from . import themes
+from .flowcanvas import BlockLibrary, FlowCanvas, FlowTabs
+from .model import Flow, Game, Match, new_id, slugify, unique_key
+from .themes import KIND_COLORS
+from .widgets import Card, EmptyState, PageHeader, Pill, Separator, hbox
+
+
+def _icon_button(text: str, glyph: str, primary: bool = False,
+                 color: str = "#B9C4D8") -> QPushButton:
+    """带矢量图标的按钮（图标缺失时会显示方块，所以统一走这里）。"""
+    button = QPushButton(text)
+    if primary:
+        button.setObjectName("Primary")
+        color = "#FFFFFF"
+    button.setIcon(themes.icon(glyph, color, 16))
+    button.setIconSize(QSize(16, 16))
+    return button
+
+
+class FlowPage(QWidget):
+    #: 页面操作反馈：(文本, 级别)
+    notify = Signal(str, str)
+
+    flowChanged = Signal()      # 当前流程或顺序发生变化（触发「未保存」标记）
+    editBlock = Signal(str)     # 请求打开积木编辑器
+    newBlock = Signal()
+    deleteBlock = Signal(str)
+    renameBlock = Signal(str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.game: Game | None = None
+        #: 画布上正在编辑的流程（可能不是默认流程）
+        self._editing_flow: str = ""
+        self._build()
+
+    # ------------------------------------------------------------------
+    def _build(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(26, 22, 26, 18)
+        outer.setSpacing(16)
+
+        self.header = PageHeader("流程编排",
+                                 "把积木拖进流程里组合；上下拖动卡片换执行顺序，双击卡片编辑积木")
+        self.btn_new_flow = _icon_button("＋ 新流程", "plus", primary=True)
+        self.btn_new_flow.setCursor(Qt.PointingHandCursor)
+        self.btn_new_flow.clicked.connect(self.create_flow)
+        self.btn_dup = _icon_button("复制当前流程", "copy")
+        self.btn_dup.setObjectName("Ghost")
+        self.btn_dup.setCursor(Qt.PointingHandCursor)
+        self.btn_dup.clicked.connect(lambda: self.duplicate_flow(self.game.active_flow if self.game else ""))
+        self.header.add(self.btn_dup)
+        self.header.add(self.btn_new_flow)
+        outer.addWidget(self.header)
+
+        self.tabs = FlowTabs()
+        self.tabs.flowChanged.connect(self._switch_flow)
+        self.tabs.createRequested.connect(self.create_flow)
+        self.tabs.duplicateRequested.connect(self.duplicate_flow)
+        self.tabs.renameRequested.connect(self.rename_flow)
+        self.tabs.deleteRequested.connect(self.delete_flow)
+        outer.addWidget(self.tabs)
+
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(10)
+
+        # --- 左：积木库 ------------------------------------------------
+        left = Card("", "")
+        left.body.setContentsMargins(14, 14, 14, 14)
+        self.library = BlockLibrary()
+        self.library.createRequested.connect(self.newBlock.emit)
+        self.library.editRequested.connect(self.editBlock.emit)
+        self.library.addRequested.connect(self._add_block_to_flow)
+        self.library.renameRequested.connect(self.renameBlock.emit)
+        self.library.deleteRequested.connect(self._confirm_delete)
+        self.library.presetsRequested.connect(self.install_presets)
+        left.add(self.library, 1)
+        left.setMinimumWidth(260)
+        left.setMaximumWidth(380)
+        splitter.addWidget(left)
+
+        # --- 中：画布 --------------------------------------------------
+        center = QFrame()
+        center.setObjectName("Stage")
+        center_layout = QVBoxLayout(center)
+        center_layout.setContentsMargins(16, 14, 16, 14)
+        center_layout.setSpacing(10)
+        top = QHBoxLayout()
+        top.setSpacing(10)
+        self.flow_title = QLabel("流程")
+        self.flow_title.setObjectName("CardTitle")
+        self.flow_desc = QLabel("")
+        self.flow_desc.setObjectName("Muted")
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        title_col.addWidget(self.flow_title)
+        title_col.addWidget(self.flow_desc)
+        top.addLayout(title_col)
+        top.addStretch(1)
+        self.pill_count = Pill("0 步", "#7B61FF")
+        self.pill_shots = Pill("0 张图", "#22C55E")
+        self.pill_state = Pill("启用", "#22C55E")
+        for pill in (self.pill_state, self.pill_count, self.pill_shots):
+            top.addWidget(pill)
+        self.btn_reset = _icon_button("重排", "refresh")
+        self.btn_reset.setObjectName("Ghost")
+        self.btn_reset.setToolTip("把顺序恢复成列表顺序（用于撤销误拖）")
+        self.btn_reset.clicked.connect(lambda: self.canvas.rebuild())
+        self.btn_clear = _icon_button("清空", "trash", color="#EF4444")
+        self.btn_clear.setObjectName("Danger")
+        self.btn_clear.clicked.connect(self.clear_flow)
+        self.btn_frag = _icon_button("插入片段", "layers", color="#22D3EE")
+        self.btn_frag.setObjectName("Ghost")
+        self.btn_frag.setToolTip("把 fragments 里的片段 @名字 作为一项插进流程")
+        self.btn_frag.clicked.connect(self.insert_fragment)
+        self.btn_set_default = _icon_button("设为默认", "check", color="#22C55E")
+        self.btn_set_default.setObjectName("Ghost")
+        self.btn_set_default.setToolTip("推送时用这条流程（写进 flow.json 的 flow 字段）")
+        self.btn_set_default.clicked.connect(self.set_as_default)
+        top.addWidget(self.btn_frag)
+        top.addWidget(self.btn_set_default)
+        top.addWidget(self.btn_reset)
+        top.addWidget(self.btn_clear)
+        center_layout.addLayout(top)
+        center_layout.addWidget(Separator())
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QFrame.NoFrame)
+        self.canvas = FlowCanvas()
+        self.canvas.changed.connect(self._on_changed)
+        self.canvas.hint.connect(lambda text: self.notify.emit(text, "ok"))
+        self.canvas.blockDoubleClicked.connect(self.editBlock.emit)
+        scroll.setWidget(self.canvas)
+        center_layout.addWidget(scroll, 1)
+        hint = QLabel(
+            "拖到卡片上半 → 插到它前面；拖到空白 → 追加到末尾　·　"
+            "Ctrl+点击 加选、Shift+点击 连选、Ctrl+A 全选　·　"
+            "Ctrl+C 复制 → 切到别的流程 Ctrl+V 粘贴（跨流程/跨游戏都行）　·　Delete 删除")
+        hint.setWordWrap(True)
+        hint.setObjectName("Dim")
+        center_layout.addWidget(hint)
+        splitter.addWidget(center)
+
+        # --- 右：细节 --------------------------------------------------
+        self.right = Card("", "")
+        self.right.body.setContentsMargins(16, 16, 16, 16)
+        self.right_scroll = QScrollArea()
+        self.right_scroll.setWidgetResizable(True)
+        self.right_scroll.setFrameShape(QFrame.NoFrame)
+        self.right_inner = QWidget()
+        self.right_layout = QVBoxLayout(self.right_inner)
+        self.right_layout.setContentsMargins(0, 0, 6, 0)
+        self.right_layout.setSpacing(12)
+        self.right_scroll.setWidget(self.right_inner)
+        self.right.add(self.right_scroll, 1)
+        self.right.setMinimumWidth(280)
+        self.right.setMaximumWidth(400)
+        splitter.addWidget(self.right)
+
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setStretchFactor(2, 0)
+        splitter.setSizes([290, 700, 330])
+        outer.addWidget(splitter, 1)
+
+        self._render_right()
+
+    # ------------------------------------------------------------------
+    def bind(self, game: Game | None) -> None:
+        self.game = game
+        enabled = game is not None
+        for widget in (self.btn_new_flow, self.btn_dup, self.btn_clear):
+            widget.setEnabled(enabled)
+        self.library.bind(game)
+        if game is None:
+            self.tabs.bind(None, "")
+            self.canvas.bind(None, None)
+            self.flow_title.setText("流程")
+            self.flow_desc.setText("先在「游戏」页选一个游戏")
+            self._render_right()
+            return
+        self._editing_flow = game.active_flow
+        self.tabs.bind(game, game.active_flow)
+        self._refresh_canvas()
+
+    def current_flow(self) -> "Flow | None":
+        """画布上正在编辑的流程（优先 _editing_flow，回落到默认流程）。"""
+        if self.game is None:
+            return None
+        return (self.game.flow_by_key(self._editing_flow)
+                or self.game.active())
+
+    def _refresh_canvas(self) -> None:
+        if self.game is None:
+            return
+        flow = self.current_flow()
+        if flow is not None and not self.game.active_flow:
+            self._editing_flow = flow.key
+        self.canvas.bind(self.game, flow)
+        if flow is None:
+            self.flow_title.setText("还没有流程")
+            self.flow_desc.setText("点右上角「新流程」创建")
+            self.pill_count.setText("0 步")
+            self.pill_shots.setText("0 张图")
+            return
+        self.flow_title.setText(flow.label)
+        self.flow_desc.setText(flow.description or "（没有描述）")
+        count = len([i for i in flow.items if i.get("kind", "block") == "block"])
+        self.pill_count.setText(f"{count} 块积木")
+        shots = self.game.shots_of_flow(flow)
+        self.pill_shots.setText(f"{len(shots)} 张图")
+        self.pill_shots.set_color("#22C55E" if shots else "#F59E0B")
+        is_default = flow.key == self.game.active_flow
+        if is_default:
+            self.pill_state.setText("默认·推送用")
+            self.pill_state.set_color("#22C55E")
+        elif not flow.enabled:
+            self.pill_state.setText("已停用")
+            self.pill_state.set_color("#8B9AB5")
+        else:
+            self.pill_state.setText("非默认")
+            self.pill_state.set_color("#F59E0B")
+        # 非默认时给一个一键设为默认的入口
+        if hasattr(self, "btn_set_default"):
+            self.btn_set_default.setVisible(not is_default)
+        self._render_right()
+
+    # ------------------------------------------------------------------
+    def _render_right(self) -> None:
+        while self.right_layout.count():
+            item = self.right_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.hide()
+                widget.deleteLater()
+        flow = self.current_flow() if self.game else None
+        if self.game is None or flow is None:
+            self.right_layout.addWidget(EmptyState("未选择流程", "选一个游戏和一个流程"))
+            self.right_layout.addStretch(1)
+            return
+
+        # 产出图片
+        box = QVBoxLayout()
+        box.setSpacing(6)
+        title = QLabel("这个流程会产出")
+        title.setObjectName("CardTitle")
+        box.addWidget(title)
+        shots = self.game.shots_of_flow(flow)
+        if shots:
+            for name in shots:
+                row = QLabel(f"•  {name}")
+                row.setObjectName("Mono")
+                box.addWidget(row)
+        else:
+            warn = QLabel("没有截图 —— 调度器会拒收空成功单")
+            warn.setWordWrap(True)
+            warn.setStyleSheet("color:#F59E0B;")
+            box.addWidget(warn)
+        self.right_layout.addLayout(box)
+        self.right_layout.addWidget(Separator())
+
+        # 流程属性
+        form_widget = QWidget()
+        form = QFormLayout(form_widget)
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setSpacing(8)
+        name = QLineEdit(flow.label)
+        name.editingFinished.connect(lambda: self._set_flow_label(flow, name.text()))
+        desc = QLineEdit(flow.description)
+        desc.setPlaceholderText("这个流程是干什么的")
+        desc.editingFinished.connect(lambda: self._set_flow_desc(flow, desc.text()))
+        self.enable_box = QComboBox()
+        self.enable_box.addItems(["启用", "停用"])
+        self.enable_box.setCurrentIndex(0 if flow.enabled else 1)
+        self.enable_box.currentIndexChanged.connect(
+            lambda index: self._set_flow_enabled(flow, index == 0))
+        for widget in (name, desc, self.enable_box):
+            widget.setMinimumWidth(140)
+        form.addRow("名称", name)
+        form.addRow("描述", desc)
+        form.addRow("状态", self.enable_box)
+        self.right_layout.addWidget(form_widget)
+        self.right_layout.addWidget(Separator())
+
+        # 执行预览（当前编辑的流程，不是默认流程）
+        steps = self.game.expanded_steps(flow)
+        preview_title = QLabel(f"展开后共 {len(steps)} 步")
+        preview_title.setObjectName("CardTitle")
+        self.right_layout.addWidget(preview_title)
+        preview_host = QWidget()
+        preview_layout = QVBoxLayout(preview_host)
+        preview_layout.setContentsMargins(0, 0, 0, 0)
+        preview_layout.setSpacing(3)
+        for index, step in enumerate(steps):
+            row = QWidget()
+            line = QHBoxLayout(row)
+            line.setContentsMargins(0, 0, 0, 0)
+            line.setSpacing(8)
+            num = QLabel(f"{index + 1:02d}")
+            num.setObjectName("Dim")
+            num.setFixedWidth(22)
+            text = QLabel(step.name)
+            text.setObjectName("Muted")
+            line.addWidget(num)
+            line.addWidget(text, 1)
+            if step.match is not None:
+                badge = Pill({"press": "键位", "ocr": "OCR", "coords": "坐标",
+                              "key": "坐标键", "id": "控件"}.get(step.match.by, step.match.by),
+                             KIND_COLORS.get(step.match.by, "#7B61FF"))
+                line.addWidget(badge)
+            preview_layout.addWidget(row)
+        preview_scroll = QScrollArea()
+        preview_scroll.setWidgetResizable(True)
+        preview_scroll.setFrameShape(QFrame.NoFrame)
+        preview_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        preview_scroll.setMinimumHeight(160)
+        preview_scroll.setWidget(preview_host)
+        self.right_layout.addWidget(preview_scroll, 1)
+
+    def _set_flow_label(self, flow: Flow, text: str) -> None:
+        if text.strip() and text.strip() != flow.label:
+            flow.label = text.strip()
+            self.tabs.bind(self.game, self.game.active_flow if self.game else "")
+            self.flow_title.setText(flow.label)
+            self.flowChanged.emit()
+
+    def _set_flow_desc(self, flow: Flow, text: str) -> None:
+        if text.strip() != flow.description:
+            flow.description = text.strip()
+            self.flow_desc.setText(flow.description or "（没有描述）")
+            self.flowChanged.emit()
+
+    def _set_flow_enabled(self, flow: Flow, enabled: bool) -> None:
+        flow.enabled = enabled
+        self._refresh_canvas()
+        self.flowChanged.emit()
+
+    # ------------------------------------------------------------------
+    def _on_changed(self) -> None:
+        self._refresh_canvas()
+        self.flowChanged.emit()
+
+    def _switch_flow(self, key: str) -> None:
+        if self.game is None:
+            return
+        self._editing_flow = key
+        self.tabs.bind(self.game, key)
+        self._refresh_canvas()
+        self.flowChanged.emit()
+
+    def _add_block_to_flow(self, block_key: str) -> None:
+        """右键「添加到当前流程」。"""
+        if self.game is None or self.current_flow() is None:
+            return
+        self.canvas.insert_block(block_key)
+        self._on_changed()
+        block = self.game.block_by_key(block_key)
+        self.notify.emit(f"已把「{block.label if block else block_key}」加入当前流程", "ok")
+
+    def _confirm_delete(self, block_key: str) -> None:
+        """积木库右键删除：先确认影响面，再交给主窗口执行。"""
+        if self.game is None:
+            return
+        block = self.game.block_by_key(block_key)
+        if block is None:
+            return
+        used = sum(1 for f in self.game.flows for i in f.items if i.get("block") == block_key)
+        dependent = [b.label for b in self.game.blocks if b.use == block_key]
+        frags = [n for n, body in self.game.fragments.items() if block_key in body]
+        lines = [f"删除积木「{block.label}」？"]
+        if used:
+            lines.append(f"· 有 {used} 处流程在用，会一起移除")
+        if dependent:
+            lines.append(f"· 被 {'、'.join(dependent[:3])} 当作前置")
+        if frags:
+            lines.append(f"· 片段 {'、'.join('@' + n for n in frags)} 里有它")
+        if len(lines) > 1 or True:
+            box = QMessageBox(self)
+            box.setWindowTitle("删除积木")
+            box.setIcon(QMessageBox.Warning)
+            box.setText("\n".join(lines))
+            box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+            box.button(QMessageBox.Yes).setText("删除")
+            box.button(QMessageBox.No).setText("取消")
+            if box.exec() != QMessageBox.Yes:
+                return
+        self.deleteBlock.emit(block_key)
+
+    def install_presets(self, group: str | None = None) -> None:
+        """一键安装 / 更新通用积木（``group=None`` 处理全部，否则只处理这一组）。
+
+        已存在的积木分两种情况：
+
+        * **定义和当前预设一致** → 跳过（不做无意义的写盘）；
+        * **定义过时**（预设升级过，比如复选框从按坐标改成按文字+offset）
+          → 只有用户确实点「更新」时才覆盖。
+        """
+        from .presets import PRESET_GROUPS, install_presets, outdated_presets
+
+        if self.game is None:
+            return
+        stale = outdated_presets(self.game)
+        if group:
+            from .presets import PRESETS
+            stale = [k for k in stale if any(p.key == k and p.group == group for p in PRESETS)]
+
+        # 有过时的就本次一并刷新（按钮上已经写明了「更新 N 块」）
+        result = install_presets(self.game, groups=[group] if group else None,
+                                 overwrite=False)
+        refreshed: list[str] = []
+        if stale:
+            patch = install_presets(self.game, keys=stale, overwrite=True)
+            refreshed = patch["added"]
+        added, skipped = result["added"], result["skipped"]
+        self.library.bind(self.game)      # 刷新分组计数 / 按钮文案
+        self.flowChanged.emit()
+        if not added and not refreshed:
+            self.notify.emit("通用积木都是最新的，没有需要装的", "info")
+            return
+        label = next((g.label for g in PRESET_GROUPS if g.key == group), "通用积木")
+        parts: list[str] = []
+        if added:
+            parts.append(f"新装 {len(added)} 块")
+        if refreshed:
+            parts.append(f"更新 {len(refreshed)} 块旧定义")
+        note = "、".join(parts) + label
+        if skipped and not refreshed:
+            note += f"（{len(skipped)} 块已是最新）"
+        self.notify.emit(note + " ——拖进流程即可，记得按提示改文字/文件名", "ok")
+
+    def create_flow(self) -> None:
+        if self.game is None:
+            return
+        taken = [f.key for f in self.game.flows]
+        key = unique_key("flow", taken)
+        flow = Flow(key=key, label=f"新流程 {len(self.game.flows) + 1}",
+                    description="", items=[], color=themes.ACCENTS[len(self.game.flows) % 8])
+        self.game.flows.append(flow)
+        # 新流程是空的，不要抢走"默认流程"——否则一推送就把能用的流程换成了空流程。
+        # 只有当前还没有默认流程时才设成默认。
+        if not self.game.active_flow or self.game.flow_by_key(self.game.active_flow) is None:
+            self.game.active_flow = key
+        self._editing_flow = key      # 界面上切过去编辑，但不动默认流程
+        self.tabs.bind(self.game, key)
+        self._refresh_canvas()
+        self.flowChanged.emit()
+        self.notify.emit(f"已新建「{flow.label}」——把左边积木拖进来，再点「设为默认」才推送它", "ok")
+
+    def duplicate_flow(self, key: str) -> None:
+        if self.game is None:
+            return
+        source = self.game.flow_by_key(key) or self.current_flow()
+        if source is None:
+            return
+        import copy
+        clone = Flow.from_dict(source.as_dict())
+        clone.id = new_id()
+        clone.key = unique_key(f"{source.key}_copy", [f.key for f in self.game.flows])
+        clone.label = f"{source.label} 副本"
+        for item in clone.items:
+            item["id"] = new_id()
+        # 深拷贝一份，避免和源流程共享条目
+        clone.items = copy.deepcopy(clone.items)
+        self.game.flows.append(clone)
+        self._editing_flow = clone.key
+        self.tabs.bind(self.game, clone.key)
+        self._refresh_canvas()
+        self.flowChanged.emit()
+        self.notify.emit(f"已复制为「{clone.label}」", "ok")
+
+    def insert_fragment(self) -> None:
+        """把片段 ``@名字`` 插进当前流程（协议 fragments）。"""
+        if self.game is None:
+            return
+        if not self.game.fragments:
+            QMessageBox.information(
+                self, "还没有片段",
+                "片段是可复用的积木序列（协议里的 fragments）。\n"
+                "导入一份带 fragments 的 flow.json 之后就能在这里插入。")
+            return
+        names = list(self.game.fragments)
+        choice, ok = QInputDialog.getItem(self, "插入片段", "选择片段：", names, 0, False)
+        if not ok or not choice:
+            return
+        self.canvas.insert_fragment(choice)
+        self._on_changed()
+        self.notify.emit(f"已插入片段 @{choice}", "ok")
+
+    def set_as_default(self) -> None:
+        """把当前编辑的流程设为默认（推送时用它）。"""
+        if self.game is None:
+            return
+        flow = self.current_flow()
+        if flow is None:
+            return
+        if not flow.enabled:
+            QMessageBox.information(self, "流程已停用",
+                                    "这条流程被标记成停用了，先把它改回「启用」再设为默认。")
+            return
+        if not self.game.shots_of_flow(flow):
+            box = QMessageBox(self)
+            box.setWindowTitle("这条流程没有截图")
+            box.setIcon(QMessageBox.Warning)
+            box.setText(f"「{flow.label}」目前不会产出任何业务图。")
+            box.setInformativeText(
+                "调度器要求成功单至少带一张业务图，app 采集也需要图。\n"
+                "仍然要把它设为默认吗？")
+            box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+            box.button(QMessageBox.Yes).setText("仍然设为默认")
+            box.button(QMessageBox.No).setText("取消")
+            if box.exec() != QMessageBox.Yes:
+                return
+        self.game.active_flow = flow.key
+        self._editing_flow = flow.key
+        self.tabs.bind(self.game, flow.key)
+        self._refresh_canvas()
+        self.flowChanged.emit()
+        self.notify.emit(f"「{flow.label}」已设为默认流程，推送时将使用它", "ok")
+
+    def delete_flow(self, key: str) -> None:
+        """删除流程（至少留一个；删默认流程时自动切换）。"""
+        if self.game is None:
+            return
+        flow = self.game.flow_by_key(key)
+        if flow is None:
+            return
+        if len(self.game.flows) <= 1:
+            QMessageBox.information(self, "不能删除",
+                                    "至少要保留一个流程。可以先新建一个再删这个。")
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("删除流程")
+        box.setIcon(QMessageBox.Warning)
+        box.setText(f"删除流程「{flow.label}」？")
+        box.setInformativeText("删除后不可恢复（重新保存工作区前可用「重新载入」找回）。")
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        box.button(QMessageBox.Yes).setText("删除")
+        box.button(QMessageBox.No).setText("取消")
+        if box.exec() != QMessageBox.Yes:
+            return
+        self.game.flows = [f for f in self.game.flows if f.key != key]
+        if self.game.active_flow == key:
+            self.game.active_flow = self.game.flows[0].key
+        self.tabs.bind(self.game, self.game.active_flow)
+        self._refresh_canvas()
+        self.flowChanged.emit()
+        self.notify.emit(f"已删除流程「{flow.label}」", "ok")
+
+    def rename_flow(self, key: str) -> None:
+        if self.game is None:
+            return
+        flow = self.game.flow_by_key(key)
+        if flow is None:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("重命名流程")
+        dialog.setMinimumWidth(360)
+        layout = QFormLayout(dialog)
+        label = QLineEdit(flow.label)
+        key_edit = QLineEdit(flow.key)
+        layout.addRow("显示名称", label)
+        layout.addRow("流程 key", key_edit)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addRow(buttons)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        flow.label = label.text().strip() or flow.label
+        new_key = slugify(key_edit.text(), "flow")
+        others = [f.key for f in self.game.flows if f is not flow]
+        flow.key = new_key if new_key not in others else flow.key
+        self._editing_flow = flow.key
+        self.tabs.bind(self.game, flow.key)
+        self._refresh_canvas()
+        self.flowChanged.emit()
+        self.notify.emit(f"流程已重命名为「{flow.label}」", "ok")
+
+    def clear_flow(self) -> None:
+        if self.game is None or self.current_flow() is None:
+            return
+        flow = self.current_flow()
+        if not flow.items:
+            return
+        if QMessageBox.question(self, "清空流程",
+                                f"把「{flow.label}」里的 {len(flow.items)} 项全部移除？") != QMessageBox.Yes:
+            return
+        flow.items = []
+        self._refresh_canvas()
+        self.flowChanged.emit()
+        self.notify.emit(f"已清空「{flow.label}」", "warn")

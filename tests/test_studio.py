@@ -1,0 +1,1386 @@
+"""核心逻辑回归测试：``python -m pytest -q tests``。
+
+覆盖：数据模型往返、校验规则、flow.json 协议格式、与 vmharvest 真实解析器的
+一致性、发布包（latest.json）规则、拖拽排序。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from studio import publish as pub  # noqa: E402
+from studio.model import (Block, Flow, Game, KeyBinding, Match, Step,  # noqa: E402
+                          Workspace, demo_workspace, slugify, unique_key)
+
+#: 真实推送过的脚本（优先用本仓库 exports 里的，其次 app 实机那份）
+REAL_FLOW = next(
+    (p for p in [
+        Path(r"E:\deepseek\vmharvest-studio\exports\script-releases\releases\2026.11.17.2\flow.json"),
+        Path(r"E:\deepseek\script-releases\releases\2026.11.16.2\flow.json"),
+    ] if p.is_file()),
+    Path(r"E:\deepseek\vmharvest-studio\exports\script-releases\releases\__none__\flow.json"),
+)
+
+def _game_release_root(tmp_path, game_key: str):
+    """``releases/<game_key>/`` —— 按游戏分目录后的发布根。"""
+    return pub.releases_dir(tmp_path) / game_key
+
+
+
+# ---------------------------------------------------------------------------
+# 模型
+# ---------------------------------------------------------------------------
+def test_workspace_roundtrip(tmp_path: Path) -> None:
+    ws = demo_workspace()
+    target = tmp_path / "ws.json"
+    ws.save(target)
+    loaded = Workspace().load(target)
+    assert len(loaded.games) == len(ws.games)
+    original = ws.games[0]
+    restored = loaded.games[0]
+    assert [b.key for b in restored.blocks] == [b.key for b in original.blocks]
+    assert [f.key for f in restored.flows] == [f.key for f in original.flows]
+    assert [s.as_dict() for s in restored.expanded_steps()] == \
+           [s.as_dict() for s in original.expanded_steps()]
+    assert restored.fragments == original.fragments
+    assert restored.keymap_coords() == original.keymap_coords()
+
+
+def test_demo_workspace_is_valid() -> None:
+    assert demo_workspace().games[0].validate() == []
+
+
+def test_slugify_and_unique() -> None:
+    assert slugify("背包 Bag!") == "bag"
+    assert slugify("123abc", "item") == "item_123abc"
+    assert unique_key("bag", ["bag", "bag_2"]) == "bag_3"
+
+
+def test_keymap_is_coordinates() -> None:
+    """协议规定 keymap 是「名字 → 坐标」。"""
+    game = demo_workspace().games[0]
+    keymap = game.keymap_coords()
+    assert keymap["bag_entry"] == [672, 474]
+    assert all(isinstance(v, list) and len(v) == 2 for v in keymap.values())
+
+
+def test_match_roundtrip_per_kind() -> None:
+    for raw in ({"by": "press", "key": "bag_entry"},
+                {"by": "ocr", "text": "整理", "region": [0, 0, 100, 50]},
+                {"by": "coords", "x": 12, "y": 34},
+                {"by": "key", "key": "main_back_arrow"},
+                {"by": "id", "resource_id": "com.x:id/btn"}):
+        match = Match.from_dict(raw)
+        exported = match.as_dict()
+        for key, value in raw.items():
+            assert exported[key] == value
+
+
+def test_advance_comment_preserved() -> None:
+    match = Match.wrapped({"//": "登录按钮", "match": {"by": "ocr", "text": "登录"}})
+    assert match.text == "登录"
+    assert match.comment == "登录按钮"
+
+
+# ---------------------------------------------------------------------------
+# 校验
+# ---------------------------------------------------------------------------
+def test_unknown_key_binding_is_an_error() -> None:
+    game = demo_workspace().games[0]
+    game.blocks[1].steps[0].match.key = "not_in_keymap"
+    assert any("keymap 里没有" in e.message for e in game.errors())
+
+
+def test_coordinate_out_of_screen_is_an_error() -> None:
+    game = demo_workspace().games[0]
+    game.keys[0].x = 9999
+    assert any("超出" in e.message for e in game.errors())
+
+
+def test_duplicate_flow_key_is_an_error() -> None:
+    game = demo_workspace().games[0]
+    game.flows[1].key = game.flows[0].key
+    assert any("重复" in e.message for e in game.errors())
+
+
+def test_block_use_cycle_is_an_error() -> None:
+    game = demo_workspace().games[0]
+    game.block_by_key("open_bag").use = "open_pets"
+    game.block_by_key("open_pets").use = "open_bag"
+    assert any("循环引用" in e.message for e in game.errors())
+
+
+def test_missing_fragment_is_an_error() -> None:
+    game = demo_workspace().games[0]
+    game.flows[0].items.insert(0, {"kind": "fragment", "block": "@ghost", "id": "x"})
+    assert any("不存在的片段" in e.message for e in game.errors())
+
+
+def test_bad_package_is_an_error() -> None:
+    game = demo_workspace().games[0]
+    game.package = "not a package!"
+    assert any("包名" in e.message for e in game.errors())
+
+
+# ---------------------------------------------------------------------------
+# flow.json 协议格式（协议 §5）
+# ---------------------------------------------------------------------------
+def test_flow_json_only_uses_protocol_sections() -> None:
+    """flow.json 只写协议 §5 的段，外加双方约定的 ``ocr``。
+
+    ``ocr`` 不在协议 §5 的列表里，但：
+    * agent-pc 的 ``ocr.py::OcrSettings.from_flow`` 就按这个段读；
+    * 手机 app 只校验 ``latest.json``，对 flow.json 的多余字段不做限制（optJSONObject）
+    所以它属于「向后兼容的附加段」，允许存在，但**不允许出现别的野字段**。
+    """
+    protocol = {"schema", "game", "keymap", "advance", "dismiss",
+                "account", "login", "blocks", "flows", "flow", "fragments"}
+    agreed_extra = {"ocr"}
+    data = pub.game_to_flow_json(demo_workspace().games[0])
+    assert set(data) <= protocol | agreed_extra, set(data) - protocol - agreed_extra
+    assert data["schema"] == 2
+    assert data["game"]["key"] == "mhxzx"
+
+
+def test_ocr_section_matches_client_contract() -> None:
+    """ocr 段必须匹配 OcrSettings.from_flow 的读法（mode/remote_url/timeout_ms/min_score）。"""
+    from studio.model import OcrSetting
+
+    ws = demo_workspace()
+    game = ws.games[0]
+    for mode in OcrSetting.MODES:
+        game.ocr = OcrSetting(mode=mode, remote_url="http://10.0.0.5:8000")
+        section = pub.game_to_flow_json(game)["ocr"]
+        assert section["mode"] == mode
+        assert section["timeout_ms"] >= 1000
+        assert 0.0 <= section["min_score"] <= 1.0
+        if mode == "remote":
+            assert section["remote_url"] == "http://10.0.0.5:8000"
+
+
+def test_ocr_roundtrip_through_workspace(tmp_path: Path) -> None:
+    """OCR 设置要能存进工作区再读回来（不能只活在内存里）。"""
+    ws = demo_workspace()
+    ws.games[0].ocr.remote_url = "http://192.168.1.9:8000"
+    ws.games[0].ocr.mode = "builtin"
+    path = tmp_path / "ws.json"
+    ws.save(path)
+    loaded = Workspace().load(path)
+    assert loaded.games[0].ocr.mode == "builtin"
+    assert loaded.games[0].ocr.remote_url == "http://192.168.1.9:8000"
+
+
+def test_ocr_remote_without_url_is_error() -> None:
+    from studio.model import OcrSetting
+
+    game = demo_workspace().games[0]
+    for mode in ("remote", "auto"):
+        game.ocr = OcrSetting(mode=mode, remote_url="")
+        assert any("必须填远程服务地址" in e.message for e in game.errors()), mode
+
+
+def test_ocr_modes_match_agent_contract() -> None:
+    """配置端的模式集合必须覆盖 agent-pc 的 ocr.MODES（含 auto）。"""
+    from studio.model import OcrSetting
+
+    assert set(OcrSetting.MODES) == {"auto", "builtin", "remote", "off"}
+    for mode in OcrSetting.MODES:
+        assert mode in OcrSetting.LABELS
+
+
+def test_ocr_off_is_warned() -> None:
+    from studio.model import OcrSetting
+
+    game = demo_workspace().games[0]
+    game.ocr = OcrSetting(mode="off")
+    assert any(i.level == "warn" and "OCR" in i.message for i in game.validate())
+
+
+def test_extends_semantics_match_vmharvest() -> None:
+    """extends + disabled 只标记同名项，不删除（否则面板关不掉）。"""
+    game = demo_workspace().games[0]
+    lite = game.flow_by_key("lite")
+    flow = Flow(key="only_appearance", label="只要外观", extends="lite",
+                items=[{"kind": "block", "block": "open_bag", "disabled": True, "id": "a"}])
+    game.flows.append(flow)
+    names = [i.get("block") for i in game.resolved_items(flow)]
+    # open_bag 被禁用但仍在；back_to_main 也还在
+    assert "open_bag" in names
+    assert names.count("back_to_main") == 2
+    disabled = [i for i in game.resolved_items(flow) if i.get("block") == "open_bag"]
+    assert disabled and disabled[0]["disabled"] is True
+    assert lite is not None
+
+
+# ---------------------------------------------------------------------------
+# 与真实 vmharvest 解析器一致（找不到 vmharvest 就跳过）
+# ---------------------------------------------------------------------------
+@pytest.fixture(scope="module")
+def vmharvest():
+    try:
+        sys.path.insert(0, r"E:\deepseek\vmharvest")
+        from vmharvest.flows import FlowBook  # noqa: F401
+    except Exception:  # pragma: no cover
+        pytest.skip("vmharvest 不在本机")
+    return True
+
+
+def test_every_flow_parses_with_real_vmharvest(vmharvest) -> None:
+    from vmharvest.flows import FlowBook
+
+    ws = demo_workspace()
+    game = ws.games[0]
+    book = FlowBook.parse(pub.game_to_flow_json(game))
+    for flow in game.flows:
+        assert book.flows[flow.key].expand(book.library)
+
+
+def test_expansion_identical_to_vmharvest(vmharvest) -> None:
+    from vmharvest.flows import FlowBook
+
+    ws = demo_workspace()
+    game = ws.games[0]
+    for flow in game.flows:
+        game.active_flow = flow.key
+        # 每条流程单独解析：片段 @core 是"引用"，编辑后结果应即时生效
+        book = FlowBook.parse(pub.game_to_flow_json(game))
+        vm = [(s.action, s.name, s.shot_name)
+              for s in book.flows[flow.key].expand(book.library)]
+        mine = [(s.action, s.name, s.file if s.action == "shot" else "")
+                for s in game.expanded_steps()]
+        assert vm == mine, flow.key
+
+
+def test_shots_match_vmharvest(vmharvest) -> None:
+    from vmharvest.flows import FlowBook
+
+    ws = demo_workspace()
+    game = ws.games[0]
+    for flow in game.flows:
+        game.active_flow = flow.key
+        book = FlowBook.parse(pub.game_to_flow_json(game))
+        vm = [s.shot_name for s in book.flows[flow.key].expand(book.library)
+              if s.action == "shot"]
+        assert vm == game.shots_of_flow(game.active()), flow.key
+
+
+@pytest.mark.skipif(not REAL_FLOW.exists(), reason="没有实机验证过的那份 flow.json")
+def test_import_real_flow_json_keeps_structure(vmharvest) -> None:
+    """把 app 实际吃过的脚本导进来再导出，关键结构不能丢。"""
+    real = json.loads(REAL_FLOW.read_text(encoding="utf-8"))
+    game = pub.game_from_flow_json(real)
+    assert game.key == real["game"]["key"]
+    assert len(game.blocks) == len(real["blocks"])
+    assert {f.key for f in game.flows} == set(real["flows"])
+    assert game.fragments == real["fragments"]
+    assert game.keymap_coords() == {k: list(v) for k, v in real["keymap"].items()}
+    # use（积木依赖）必须保住
+    for key, block in real["blocks"].items():
+        if "use" in block:
+            assert game.block_by_key(key).use == block["use"]
+    # 重新导出后仍能被 vmharvest 解析，且展开结果一致
+    from vmharvest.flows import FlowBook
+    out = pub.game_to_flow_json(game)
+    book = FlowBook.parse(out)
+    assert set(book.flows) == set(real["flows"])
+
+
+# ---------------------------------------------------------------------------
+# 发布包（协议 §1、§2）
+# ---------------------------------------------------------------------------
+def test_next_version_increments_same_day() -> None:
+    from datetime import datetime
+    day = datetime(2026, 11, 16)
+    assert pub.next_version("", day) == "2026.11.16.1"
+    assert pub.next_version("2026.11.16.1", day) == "2026.11.16.2"
+    assert pub.next_version("2026.11.15.9", day) == "2026.11.16.1"
+
+
+def test_publish_release_writes_protocol_layout(tmp_path: Path) -> None:
+    game = demo_workspace().games[0]
+    result = pub.publish_release(game, tmp_path, notes="测试发布")
+    assert result.ok
+    version = result.version
+    root = _game_release_root(tmp_path, game.key)
+    flow_path = root / version / "flow.json"
+    assert flow_path.is_file()
+    latest = json.loads((root / "latest.json").read_text(encoding="utf-8"))
+    assert latest["schema"] == 1
+    assert latest["game_key"] == game.key
+    data = flow_path.read_bytes()
+    item = latest["files"][0]
+    assert item["path"] == "flow.json"
+    assert item["size"] == len(data)
+    assert item["sha256"] == hashlib.sha256(data).hexdigest()
+    # sha256 必须是小写十六进制（app 用严格正则校验）
+    assert item["sha256"] == item["sha256"].lower()
+    assert len(item["sha256"]) == 64
+
+
+def test_release_verify_roundtrip(tmp_path: Path) -> None:
+    game = demo_workspace().games[0]
+    pub.publish_release(game, tmp_path)
+    ok, message = pub.verify_release(tmp_path)
+    assert ok, message
+
+
+def test_release_verify_catches_tampering(tmp_path: Path) -> None:
+    game = demo_workspace().games[0]
+    result = pub.publish_release(game, tmp_path)
+    (_game_release_root(tmp_path, game.key) / result.version / "flow.json").write_text("{}", encoding="utf-8")
+    ok, message = pub.verify_release(tmp_path)
+    assert not ok
+    assert "不符" in message
+
+
+def test_old_version_directories_are_kept(tmp_path: Path) -> None:
+    game = demo_workspace().games[0]
+    first = pub.publish_release(game, tmp_path, version="2026.11.16.1")
+    second = pub.publish_release(game, tmp_path, version="2026.11.16.2")
+    assert first.ok and second.ok
+    root = _game_release_root(tmp_path, game.key)
+    assert (root / "2026.11.16.1" / "flow.json").is_file()
+    assert (root / "2026.11.16.2" / "flow.json").is_file()
+
+
+def test_invalid_version_rejected(tmp_path: Path) -> None:
+    game = demo_workspace().games[0]
+    result = pub.publish_release(game, tmp_path, version="../escape")
+    assert not result.ok
+
+
+def test_push_blocked_on_error(tmp_path: Path) -> None:
+    ws = demo_workspace()
+    game = ws.games[0]
+    game.key = "BAD KEY"
+    result = pub.push(ws, game, ws.targets[0], output_root=tmp_path, dry_run=True)
+    assert not result.ok
+    assert not any(tmp_path.glob("**/*.flow.json"))
+
+
+def test_push_desktop_writes_only_own_directory(tmp_path: Path) -> None:
+    """桌面 exe 推送 = 热更包 + 本地导出包，两者都只写自己的目录。"""
+    ws = demo_workspace()
+    game = ws.games[0]
+    target = next(t for t in ws.targets if t.kind == "desktop")
+    out = tmp_path / "packages"
+    release_dir = tmp_path / "releases"
+    target.release_dir = str(release_dir)
+
+    result = pub.push(ws, game, target, output_root=out)
+    assert result.ok, [s for s in result.steps]
+    assert result.version, "桌面 exe 也应该产出热更版本号"
+
+    # 热更包：latest.json + releases/<version>/flow.json
+    latest = json.loads((_game_release_root(release_dir, game.key) / "latest.json").read_text(encoding="utf-8"))
+    assert latest["game_key"] == game.key
+    assert (_game_release_root(release_dir, game.key) / latest["version"] / "flow.json").is_file()
+
+    # 本地导出包：只放一份脚本本体，用 vmharvest 认的 `<游戏>.flow.json` 名字
+    files = sorted(p.name for p in (out / game.key).iterdir())
+    assert f"{game.key}.flow.json" in files
+    assert "flow.json" not in files
+    assert "config.local.json" in files
+
+
+# ---------------------------------------------------------------------------
+# 删除 / 重命名（用户反馈的 bug）
+# ---------------------------------------------------------------------------
+def test_delete_block_cleans_all_references() -> None:
+    """删积木要把流程项、前置引用、片段成员一起清掉，否则导出就是坏配置。"""
+    game = demo_workspace().games[0]
+    target = "open_menu"
+    assert any(b.use == target for b in game.blocks)
+    game.blocks = [b for b in game.blocks if b.key != target]
+    for flow in game.flows:
+        flow.items = [i for i in flow.items if i.get("block") != target]
+    for other in game.blocks:
+        if other.use == target:
+            other.use = ""
+    for name, body in list(game.fragments.items()):
+        game.fragments[name] = [b for b in body if b != target]
+    assert game.block_by_key(target) is None
+    for flow in game.flows:
+        assert not any(i.get("block") == target for i in flow.items)
+    for other in game.blocks:
+        assert other.use != target
+    # 清理干净后不应再有引用类报错
+    assert [e for e in game.errors() if "积木" in e.message] == []
+
+
+def test_fragment_item_is_not_a_block_lookup() -> None:
+    """片段项用 @core 表示，不能当成积木 key 去查（否则报"找不到积木"）。"""
+    game = demo_workspace().games[0]
+    flow = game.flow_by_key("full")
+    fragment_items = [i for i in flow.items if str(i.get("block", "")).startswith("@")]
+    assert fragment_items, "示例里应有片段引用"
+    name = str(fragment_items[0]["block"]).lstrip("@")
+    assert game.block_by_key("@" + name) is None      # 积木表里没有 @core
+    assert name in game.fragments                     # 但在片段表里
+
+
+def test_icons_render_without_font_glyphs() -> None:
+    """图标是矢量的，缺字形也不会变成方块。"""
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    try:
+        from PySide6.QtWidgets import QApplication
+    except Exception:  # pragma: no cover
+        pytest.skip("没有 PySide6")
+    app = QApplication.instance() or QApplication([])
+    from studio.themes import icon
+
+    for name in ("plus", "copy", "refresh", "trash", "layers", "pen",
+                 "grip_h", "fragment", "settings", "monitor", "phone"):
+        assert not icon(name, "#FFFFFF", 16).pixmap(16, 16).isNull(), name
+    del app
+
+
+def test_esc_key_closes_panel(vmharvest) -> None:
+    """vmharvest 2026-11-16：关面板改用 ESC（press: esc），要能贯穿导出。"""
+    from vmharvest.flows import FlowBook
+
+    ws = demo_workspace()
+    game = ws.games[0]
+    assert "esc" in game.press_keys(), "键位表里应有 esc"
+    back = game.block_by_key("back_to_main")
+    assert back.steps[0].match.by == "press"
+    assert back.steps[0].match.key == "esc"
+    book = FlowBook.parse(pub.game_to_flow_json(game))
+    esc_hits = 0
+    for spec in book.flows.values():
+        for step in spec.expand(book.library):
+            if step.match is not None and step.match.by == "press" and step.match.key == "esc":
+                esc_hits += 1
+    assert esc_hits > 0
+
+
+def test_emulator_target_uses_key_post(vmharvest) -> None:
+    """模拟器目标要出 key-post（定向投递，多开可并发），且能被 vmharvest 解析。"""
+    from vmharvest.main import Settings
+
+    ws = demo_workspace()
+    game = ws.games[0]
+    emu = next(t for t in ws.targets if t.kind == "emulator")
+    config = pub.game_to_config(ws, game, emu)
+    assert config["vmharvest"]["mode"] == "key-post"
+    settings = Settings.from_dict(config["vmharvest"])
+    assert settings.mode == "key-post"
+
+
+# ---------------------------------------------------------------------------
+# 流程管理（用户反馈：没法删除流程 / 新建流程抢了默认）
+# ---------------------------------------------------------------------------
+def _delete_flow(game: Game, key: str) -> str:
+    """FlowPage.delete_flow 去掉确认框后的等价逻辑。"""
+    if len(game.flows) <= 1:
+        return "blocked"
+    game.flows = [f for f in game.flows if f.key != key]
+    if game.active_flow == key:
+        game.active_flow = game.flows[0].key
+    return "deleted"
+
+
+def test_new_flow_does_not_steal_default() -> None:
+    """新建的空流程不能抢走默认流程，否则一推送就把能用的流程换成空的。"""
+    game = demo_workspace().games[0]
+    default = game.active_flow
+    game.flows.append(Flow(key="flow", label="新流程", items=[]))
+    assert game.active_flow == default
+
+
+def test_delete_flow_switches_default() -> None:
+    game = demo_workspace().games[0]
+    old = game.active_flow
+    assert _delete_flow(game, old) == "deleted"
+    assert old not in [f.key for f in game.flows]
+    assert game.active_flow in [f.key for f in game.flows]
+    assert not game.errors()
+
+
+def test_cannot_delete_last_flow() -> None:
+    game = demo_workspace().games[0]
+    while len(game.flows) > 1:
+        _delete_flow(game, game.flows[-1].key)
+    assert _delete_flow(game, game.flows[0].key) == "blocked"
+    assert len(game.flows) == 1
+
+
+def test_help_diagrams_render() -> None:
+    """帮助页的示意图必须是矢量现画的（缺字形也不会空白）。"""
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    try:
+        from PySide6.QtWidgets import QApplication
+    except Exception:  # pragma: no cover
+        pytest.skip("没有 PySide6")
+    app = QApplication.instance() or QApplication([])
+    from studio import diagrams
+
+    for func in (diagrams.workflow_diagram, diagrams.drag_diagram,
+                 diagrams.release_diagram, diagrams.sendmethod_diagram):
+        pix = func(760)
+        assert not pix.isNull() and pix.width() > 0 and pix.height() > 0
+    del app
+
+
+def test_help_topics_cover_main_features() -> None:
+    """功能说明要覆盖：上手、流程、键位、发布、发键方式、FAQ。"""
+    from studio.page_help import TOPICS
+
+    keys = {key for key, _label, _sub in TOPICS}
+    assert {"start", "flow", "keymap", "publish", "modes", "faq"} <= keys
+
+
+def test_pushworker_kwargs_match_push_signature() -> None:
+    """GUI 传给 push() 的每个关键字，publish.push() 都必须真的接受。
+
+    2026-11-17 的真实故障：重写 publish.py 时弄丢了 sync_vm，
+    但 PushWorker 还在传，点推送就 TypeError。这类参数漂移必须被测试拦住。
+    """
+    import inspect
+    import re
+
+    from studio import publish as pub_mod
+    from studio.page_publish import PushWorker
+
+    source = inspect.getsource(PushWorker.run)
+    start = source.find("pub.push(")
+    assert start >= 0, "PushWorker 里找不到 pub.push("
+    call = source[start:]
+    depth = 0
+    end = 0
+    for index, char in enumerate(call):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                end = index + 1
+                break
+    kwargs = set(re.findall(r"(\w+)\s*=", call[:end]))
+    kwargs.discard("pub")
+
+    params = inspect.signature(pub_mod.push).parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    accepts = {n for n, p in params.items()
+               if p.kind in (inspect.Parameter.KEYWORD_ONLY,
+                             inspect.Parameter.POSITIONAL_OR_KEYWORD)}
+    assert kwargs, "没抓到任何关键字，检查解析逻辑"
+    if not has_var_kw:
+        assert kwargs <= accepts, f"push() 不认识这些参数：{sorted(kwargs - accepts)}"
+
+
+def test_push_accepts_gui_kwargs_end_to_end() -> None:
+    """按 GUI 的调用方式真跑一次预演推送，不能再 TypeError。"""
+    from studio.model import Target
+
+    ws = demo_workspace()
+    target = Target(name="脚本热更", kind="app")
+    result = pub.push(ws, ws.games[0], target, token="", dry_run=True,
+                      log=lambda _m: None, deploy_keys=False, sync_vm=False,
+                      notes="", version="")
+    assert result.ok, result.steps
+
+
+def test_release_rejects_game_key_mismatch(tmp_path: Path) -> None:
+    """handoff：game_key 必须等于 flow.json 的 game.key，否则 app 报 game_mismatch。
+
+    这里构造一个"内存里 key 和生成的 flow.json 不一致"的场景（例如导入别人脚本
+    后改了 key），发布必须被拒绝，而不是发出一份 app 会拒绝的包。
+    """
+    from studio import publish as pub_mod
+
+    game = demo_workspace().games[0]
+    original = game.key
+    game.key = "changed_key"                 # 内存里改了
+    # 让生成的 flow.json 仍旧写原来的 key（模拟对象状态不一致）
+    real_builder = pub_mod.game_to_flow_json
+
+    def mismatched(g):
+        data = real_builder(g)
+        data["game"]["key"] = original
+        return data
+
+    pub_mod.game_to_flow_json = mismatched
+    try:
+        result = pub_mod.publish_release(game, tmp_path)
+    finally:
+        pub_mod.game_to_flow_json = real_builder
+    assert not result.ok
+    assert "不一致" in result.message or "game_key" in result.message
+    # 不应留下 latest.json
+    assert not (pub_mod.releases_dir(tmp_path) / "latest.json").exists()
+
+
+def test_latest_json_uses_lowercase_sha256(tmp_path: Path) -> None:
+    """handoff：sha256 必须小写（app 用严格正则校验）。"""
+    import re as _re
+
+    game = demo_workspace().games[0]
+    result = pub.publish_release(game, tmp_path)
+    assert result.ok
+    root = _game_release_root(tmp_path, game.key)
+    latest = json.loads((root / "latest.json").read_text(encoding="utf-8"))
+    sha = latest["files"][0]["sha256"]
+    assert _re.fullmatch(r"[0-9a-f]{64}", sha), sha
+    # 且与 flow.json 真实内容一致
+    data = (root / result.version / "flow.json").read_bytes()
+    assert hashlib.sha256(data).hexdigest() == sha
+
+
+def test_old_versions_are_kept(tmp_path: Path) -> None:
+    """handoff：旧版本目录别删（app 回滚、排查要用）。"""
+    game = demo_workspace().games[0]
+    first = pub.publish_release(game, tmp_path)
+    second = pub.publish_release(game, tmp_path)
+    assert first.ok and second.ok
+    root = _game_release_root(tmp_path, game.key)
+    assert (root / first.version / "flow.json").is_file()
+    assert (root / second.version / "flow.json").is_file()
+
+
+def test_server_rejects_occupied_port(tmp_path: Path) -> None:
+    """端口被占用必须失败，不能"看起来启动成功"却让旧服务继续应答。
+
+    2026-11-17 的真实故障：上一个 studio 实例占着 19010、返回旧版本，
+    新实例以为自己的服务起来了，手机/agent 一直报「已是最新」。
+    """
+    from studio.server import ReleaseServer
+
+    game = demo_workspace().games[0]
+    first = pub.publish_release(game, tmp_path)
+    assert first.ok
+    port = 19330
+    a = ReleaseServer(tmp_path, host="127.0.0.1", port=port)
+    assert a.start(), a.error
+    try:
+        b = ReleaseServer(tmp_path, host="127.0.0.1", port=port)
+        ok = b.start()
+        try:
+            assert not ok, "端口被占用却绑定成功（allow_reuse_address 没关）"
+            assert b.error
+        finally:
+            b.stop()
+    finally:
+        a.stop()
+
+
+def test_server_local_check_detects_stale_version(tmp_path: Path) -> None:
+    """按期望版本校验：端口上是旧版本时必须报错。"""
+    from studio.server import ReleaseServer
+
+    game = demo_workspace().games[0]
+    old = pub.publish_release(game, tmp_path, version="2026.11.16.2")
+    assert old.ok
+    port = 19331
+    server = ReleaseServer(tmp_path, host="127.0.0.1", port=port)
+    assert server.start(), server.error
+    try:
+        ok, message = server.local_check(expect_version="2026.11.17.1")
+        assert not ok
+        assert "旧版本" in message
+        ok2, _ = server.local_check(expect_version="2026.11.16.2")
+        assert ok2
+    finally:
+        server.stop()
+
+
+def test_probe_rejects_bad_arguments() -> None:
+    assert not pub.probe_dispatcher("ftp://x", "dev", "t" * 20).ok
+    assert not pub.probe_dispatcher("http://x", "", "t" * 20).ok
+    assert not pub.probe_dispatcher("http://x", "dev", "short").ok
+
+
+# ---------------------------------------------------------------------------
+# 流程操作
+# ---------------------------------------------------------------------------
+def test_shots_follow_flow_order() -> None:
+    game = demo_workspace().games[0]
+    game.active_flow = "lite"
+    assert game.shots_of_flow(game.active()) == ["02_inventory.png", "07_appearance.png"]
+
+
+def test_disabled_item_is_skipped() -> None:
+    game = demo_workspace().games[0]
+    game.active_flow = "lite"
+    before = len(game.expanded_steps())
+    game.active().items[0]["disabled"] = True
+    assert len(game.expanded_steps()) < before
+
+
+def test_block_level_file_alone_counts_as_output() -> None:
+    game = demo_workspace().games[0]
+    game.blocks = [Block(key="open_bag", label="背包", file="01_bag.png",
+                         steps=[Step(name="点", action="tap",
+                                     match=Match(by="coords", x=1, y=2))])]
+    game.flows = [Flow(key="f", label="f",
+                       items=[{"kind": "block", "block": "open_bag", "id": "a"}])]
+    game.active_flow = "f"
+    game.keys = [KeyBinding(action="k", label="k", kind="coords", x=1, y=1)]
+    assert game.shots_of_flow(game.active()) == ["01_bag.png"]
+    assert [s.action for s in game.expanded_steps()] == ["tap", "shot"]
+
+
+# ---------------------------------------------------------------------------
+# 通用积木（presets）
+# ---------------------------------------------------------------------------
+def test_presets_only_use_actions_the_engine_supports() -> None:
+    """每一块预设里出现的动作，都必须是 vmharvest Step.parse 认得的。"""
+    from studio import presets as pre
+
+    engine_actions = {
+        "tap", "swipe", "input", "key", "wait", "shot", "stop", "launch",
+        "home", "check", "long_press", "swipe_to", "navigate", "scroll_shots",
+    }
+    game = demo_workspace().games[0]
+    for preset in pre.PRESETS:
+        for step in preset.build(game):
+            assert step.action in engine_actions, (preset.key, step.action)
+
+
+def test_presets_pass_studio_validation() -> None:
+    """装进游戏后整体校验不新增 error（否则推送会被拦下）。"""
+    from studio import presets as pre
+
+    game = demo_workspace().games[0]
+    before = len(game.errors())
+    result = pre.install_presets(game)
+    assert len(result["added"]) == len(pre.PRESETS)
+    assert not result["skipped"]
+    assert len(game.errors()) == before, [i.message for i in game.errors()]
+
+
+def test_install_presets_is_idempotent() -> None:
+    """再装一次不覆盖、不重复；overwrite=True 才替换。"""
+    from studio import presets as pre
+
+    game = demo_workspace().games[0]
+    pre.install_presets(game)
+    count = len(game.blocks)
+    again = pre.install_presets(game)
+    assert not again["added"] and len(again["skipped"]) == len(pre.PRESETS)
+    assert len(game.blocks) == count
+
+    # 用户改过的积木不能被默认覆盖
+    block = game.block_by_key("wait_seconds")
+    block.steps[0].seconds = 99.0
+    pre.install_presets(game)
+    assert game.block_by_key("wait_seconds").steps[0].seconds == 99.0
+    pre.install_presets(game, overwrite=True)
+    assert game.block_by_key("wait_seconds").steps[0].seconds == 3.0
+    assert len(game.blocks) == count
+
+
+def test_install_presets_single_group() -> None:
+    from studio import presets as pre
+
+    game = demo_workspace().games[0]
+    result = pre.install_presets(game, groups=["robust"])
+    expected = [p.key for p in pre.PRESETS if p.group == "robust"]
+    assert result["added"] == expected
+    assert all(game.block_by_key(k) is not None for k in expected)
+
+
+def test_presets_survive_flow_json_roundtrip() -> None:
+    """预设经 flow.json 推出去再读回来，动作序列一个不差。"""
+    from studio import presets as pre
+
+    game = demo_workspace().games[0]
+    pre.install_presets(game)
+    keys = [p.key for p in pre.PRESETS]
+    game.flows[0].items = list(game.flows[0].items) + [
+        {"kind": "block", "block": k, "disabled": False, "id": f"i{j}"}
+        for j, k in enumerate(keys)
+    ]
+    game.active_flow = game.flows[0].key
+    text = pub.flow_json_text(game)
+    assert "wait_seconds" in text
+
+    back = pub.game_from_flow_json(json.loads(text))
+    for key in keys:
+        original = game.block_by_key(key)
+        restored = back.block_by_key(key)
+        assert restored is not None, key
+        assert [s.action for s in restored.steps] == [s.action for s in original.steps]
+        assert [s.name for s in restored.steps] == [s.name for s in original.steps]
+
+
+def test_presets_expand_into_the_flow() -> None:
+    """装进流程后 expanded_steps 能真的把它们的步骤展开出来。"""
+    from studio import presets as pre
+
+    game = demo_workspace().games[0]
+    pre.install_presets(game)
+    game.flows[0].items = [{"kind": "block", "block": "wait_seconds", "id": "x"},
+                           {"kind": "block", "block": "ocr_click", "id": "y"}]
+    game.active_flow = game.flows[0].key
+    actions = [s.action for s in game.expanded_steps()]
+    assert actions == ["wait", "tap"]
+    assert game.expanded_steps()[1].match.by == "ocr"
+
+
+def test_preset_keys_are_valid_block_keys() -> None:
+    from studio import presets as pre
+    from studio.model import KEY_NAME_RE
+
+    for preset in pre.PRESETS:
+        assert KEY_NAME_RE.fullmatch(preset.key), preset.key
+        assert pre.preset_by_key(preset.key) is preset
+        assert pre.group_of(preset.key) == preset.group
+
+
+# ---------------------------------------------------------------------------
+# 流程项参数覆盖（改行为，不改积木定义 / 不改动作类型）
+# ---------------------------------------------------------------------------
+def _override_game():
+    game = demo_workspace().games[0]
+    game.blocks.append(Block(key="b1", label="积木一", steps=[
+        Step(name="点", action="tap", match=Match(by="ocr", text="确定"))]))
+    game.flows[0].items = [{
+        "kind": "block", "block": "b1", "id": "i1", "label": "登录",
+        "file": "03_login.png", "after_wait": 1.5, "on_missing": "skip",
+        "crop": [100, 200, 600, 900], "masks": [[0, 0, 720, 80]],
+        "when": {"by": "ocr", "text": "主界面"},
+    }]
+    game.active_flow = game.flows[0].key
+    return game
+
+
+def test_flow_item_overrides_reach_flow_json() -> None:
+    """参数写进 flow.json 的流程项对象，而不是被简化成裸名字。"""
+    game = _override_game()
+    data = pub.game_to_flow_json(game)
+    entry = data["flows"][game.active_flow]["blocks"][0]
+    assert isinstance(entry, dict)
+    assert entry["block"] == "b1"
+    assert entry["label"] == "登录"
+    assert entry["file"] == "03_login.png"
+    assert entry["after_wait"] == 1.5
+    assert entry["on_missing"] == "skip"
+    assert entry["crop"] == [100, 200, 600, 900]
+    assert entry["masks"] == [[0, 0, 720, 80]]
+    assert entry["when"] == {"by": "ocr", "text": "主界面"}
+
+
+def test_overrides_do_not_touch_block_definition() -> None:
+    """改流程项参数后，积木本身的 label / 动作 / 识别文字都不能变。"""
+    game = _override_game()
+    data = pub.game_to_flow_json(game)
+    assert data["blocks"]["b1"]["label"] == "积木一"
+    assert data["blocks"]["b1"]["steps"][0]["action"] == "tap"
+    assert data["blocks"]["b1"]["steps"][0]["match"]["text"] == "确定"
+
+
+def test_flow_item_overrides_survive_roundtrip() -> None:
+    """导出再导入，七个覆盖参数一个不丢。"""
+    game = _override_game()
+    back = pub.game_from_flow_json(pub.game_to_flow_json(game))
+    item = back.flows[0].items[0]
+    assert item["label"] == "登录"
+    assert item["file"] == "03_login.png"
+    assert item["after_wait"] == 1.5
+    assert item["on_missing"] == "skip"
+    assert item["crop"] == [100, 200, 600, 900]
+    assert item["masks"] == [[0, 0, 720, 80]]
+    assert item["when"] == {"by": "ocr", "text": "主界面"}
+    assert back.block_by_key("b1").label == "积木一"
+
+
+def test_plain_item_stays_a_bare_name() -> None:
+    """没有任何覆盖时仍写裸名字，保持和手写规则一致的输出。"""
+    game = demo_workspace().games[0]
+    game.flows[0].items = [{"kind": "block", "block": "open_bag", "id": "x"}]
+    game.active_flow = game.flows[0].key
+    entry = pub.game_to_flow_json(game)["flows"][game.active_flow]["blocks"][0]
+    assert entry == "open_bag"
+
+
+def test_disabled_only_item_keeps_disabled_flag() -> None:
+    game = demo_workspace().games[0]
+    game.flows[0].items = [{"kind": "block", "block": "open_bag", "id": "x", "disabled": True}]
+    game.active_flow = game.flows[0].key
+    entry = pub.game_to_flow_json(game)["flows"][game.active_flow]["blocks"][0]
+    assert entry == {"block": "open_bag", "disabled": True}
+
+
+def test_engine_parses_overridden_item() -> None:
+    """真实引擎能解析带覆盖参数的流程项（参数不合法会被它拒掉）。"""
+    vmharvest = pytest.importorskip("vmharvest.flows")
+    game = _override_game()
+    book = vmharvest.FlowBook.parse(pub.game_to_flow_json(game))
+    spec = book.flows[game.active_flow]
+    steps = spec.expand(book.library)
+    assert steps, "展开后不应为空"
+    assert book.library.blocks["b1"].label == "积木一"
+
+
+def test_flow_item_dialog_refills_after_save() -> None:
+    """保存后再打开，七个参数必须原样回填（用户 2026-11-18 报的 bug）。"""
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    from studio.dialogs import FlowItemDialog
+
+    game = _override_game()
+    entry = game.flows[0].items[0]
+    dialog = FlowItemDialog(game, entry)
+
+    assert dialog.edit_name.text() == "登录"
+    assert dialog.edit_file.text() == "03_login.png"
+    assert dialog.spin_wait.value() == 1.5
+    assert dialog.box_missing.currentIndex() == 2          # skip
+    assert dialog.edit_crop.text() == "100,200,600,900"
+    assert dialog.edit_masks.text() == "0,0,720,80"
+    assert dialog.edit_when.text() == "OCR:主界面"
+    dialog.deleteLater()
+    app.processEvents()
+
+
+def test_flow_item_dialog_survives_save_reopen_cycle() -> None:
+    """模拟「填 → 保存 → 再打开 → 再保存」，参数一次都不能丢。"""
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    from studio.dialogs import FlowItemDialog
+
+    game = _override_game()
+    entry = game.flows[0].items[0]
+
+    def save(item: dict, **values) -> dict:
+        dialog = FlowItemDialog(game, item)
+        for field_name, value in values.items():
+            if field_name in ("crop", "masks", "when"):
+                continue            # 这三项用文本控件，下面单独处理
+            getattr(dialog, field_name).setText(str(value))
+        patch = dialog.result_patch()
+        for key in ("label", "file", "after_wait", "on_missing", "crop", "masks", "when"):
+            if key in patch:
+                item[key] = patch[key]
+            else:
+                item.pop(key, None)
+        item["disabled"] = patch["disabled"]
+        dialog.deleteLater()
+        app.processEvents()
+        return item
+
+    # 第一次：只改名字
+    save(entry, edit_name="登录一")
+    assert entry["label"] == "登录一"
+    assert entry["crop"] == [100, 200, 600, 900], "改名字不该清掉其他参数"
+
+    # 第二次：什么都不改直接再保存一次，参数必须一个不丢
+    entry = save(entry)
+    assert entry["label"] == "登录一"
+    assert entry["file"] == "03_login.png", "只保存一次不该丢 file"
+    assert entry["masks"] == [[0, 0, 720, 80]]
+    assert entry["when"] == {"by": "ocr", "text": "主界面"}
+
+
+def test_bad_format_is_reported_not_silently_dropped() -> None:
+    """填了但格式不对，要能被识别出来（否则保存后静默丢失）。"""
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    from studio.dialogs import FlowItemDialog, _parse_match, _parse_rect
+
+    game = _override_game()
+    dialog = FlowItemDialog(game, game.flows[0].items[0])
+    assert dialog.invalid_fields() == []
+
+    dialog.edit_crop.setText("乱写")
+    dialog.edit_when.setText("乱写")
+    assert set(dialog.invalid_fields()) == {"裁切区域", "前置条件"}
+    dialog.deleteLater()
+    app.processEvents()
+
+    # 全角标点也要认
+    assert _parse_rect("100，200，600，900") == [100, 200, 600, 900]
+    assert _parse_match("OCR：主界面") == {"by": "ocr", "text": "主界面"}
+    assert _parse_match("coords：360，640") == {"by": "coords", "x": 360, "y": 640}
+
+
+# ---------------------------------------------------------------------------
+# overrides：本次改「点什么/在哪找」，动作类型和积木定义都不变
+# ---------------------------------------------------------------------------
+def _override_call_game():
+    game = demo_workspace().games[0]
+    game.flows[0].items = [{
+        "kind": "block", "block": "ocr_click_region", "id": "i1",
+        "overrides": {"text": "短信登录", "region": [150, 700, 570, 900]},
+    }]
+    game.active_flow = game.flows[0].key
+    return game
+
+
+def test_overrides_reach_flow_json() -> None:
+    from studio import presets
+
+    game = demo_workspace().games[0]
+    presets.install_presets(game)
+    game.flows[0].items = [{
+        "kind": "block", "block": "ocr_click_region", "id": "i1",
+        "overrides": {"text": "短信登录", "region": [150, 700, 570, 900]},
+    }]
+    game.active_flow = game.flows[0].key
+    data = pub.game_to_flow_json(game)
+    entry = data["flows"][game.active_flow]["blocks"][0]
+    assert entry["overrides"] == {"text": "短信登录", "region": [150, 700, 570, 900]}
+    # 积木定义里的识别文字必须还是默认的「确定」
+    assert data["blocks"]["ocr_click_region"]["steps"][0]["match"]["text"] == "确定"
+
+
+def test_overrides_survive_roundtrip() -> None:
+    from studio import presets
+
+    game = demo_workspace().games[0]
+    presets.install_presets(game)
+    game.flows[0].items = [{
+        "kind": "block", "block": "ocr_click_region", "id": "i1",
+        "overrides": {"text": "短信登录", "region": [150, 700, 570, 900], "score_min": 0.8},
+    }]
+    game.active_flow = game.flows[0].key
+    back = pub.game_from_flow_json(pub.game_to_flow_json(game))
+    item = back.flows[0].items[0]
+    assert item["overrides"]["text"] == "短信登录"
+    assert item["overrides"]["region"] == [150, 700, 570, 900]
+    assert item["overrides"]["score_min"] == 0.8
+    assert back.block_by_key("ocr_click_region").steps[0].match.text == "确定"
+
+
+def test_engine_applies_overrides_to_expanded_copy_only() -> None:
+    """真实引擎：展开成「短信登录」，但积木库那份仍是「确定」。"""
+    from studio import presets
+    vmharvest = pytest.importorskip("vmharvest.flows")
+
+    game = demo_workspace().games[0]
+    presets.install_presets(game)
+    game.flows[0].items = [{
+        "kind": "block", "block": "ocr_click_region", "id": "i1",
+        "overrides": {"text": "短信登录", "region": [150, 700, 570, 900]},
+    }]
+    game.active_flow = game.flows[0].key
+    data = pub.game_to_flow_json(game)
+
+    book = vmharvest.FlowBook.parse(data)
+    steps = book.flows[game.active_flow].expand(book.library)
+    hit = [s for s in steps if s.match is not None and s.match.by == "ocr"]
+    assert hit, "应该展开出一个 OCR 步骤"
+    assert hit[0].match.text == "短信登录"
+    assert book.library.blocks["ocr_click_region"].steps[0].match.text == "确定"
+
+
+def test_engine_rejects_action_override() -> None:
+    """动作类型不允许覆盖——引擎会直接拒绝，这正是我们要的边界。"""
+    from studio import presets
+    pytest.importorskip("vmharvest.blocks")
+    from vmharvest.flows import FlowBook
+
+    game = demo_workspace().games[0]
+    presets.install_presets(game)
+    data = pub.game_to_flow_json(game)
+    data["flows"][game.active_flow]["blocks"] = [
+        {"block": "ocr_click_region", "overrides": {"action": "swipe"}}]
+    with pytest.raises(Exception) as error:
+        FlowBook.parse(data)
+    assert "action" in str(error.value)
+
+
+# ---------------------------------------------------------------------------
+# 截图重名必须被 studio 拦住（引擎加载期会直接拒绝）
+# ---------------------------------------------------------------------------
+def test_duplicate_shot_names_are_reported() -> None:
+    """同一积木产出的图重名 -> 必须报 error（引擎加载期会直接拒绝）。"""
+    game = demo_workspace().games[0]
+    game.blocks = [Block(key="shooter", label="截图块", file="01_a.png",
+                         steps=[Step(name="截", action="shot", file="01_a.png",
+                                     match=Match(by="coords", x=1, y=1))])]
+    game.flows[1:0] = []
+    for flow in game.flows:
+        flow.items = [{"kind": "block", "block": "shooter", "id": "s1"}]
+    game.fragments = {}
+    issues = [i for i in game.validate() if i.level == "error"]
+    assert any("截图文件名重复" in i.message for i in issues), \
+        [i.message for i in issues]
+
+
+def test_unique_shot_names_pass() -> None:
+    """文件名不重复时不应误报。"""
+    game = demo_workspace().games[0]
+    game.blocks = [Block(key="shooter", label="截图块",
+                         steps=[Step(name="截", action="shot", file="01_a.png"),
+                                Step(name="截2", action="shot", file="01_b.png")])]
+    issues = [i for i in game.validate() if "截图文件名重复" in i.message]
+    assert not issues
+
+
+def test_press_esc_is_not_an_error() -> None:
+    """press esc 走模拟器 PC 键盘，不需要在键位表里 —— 引擎也不校验它。"""
+    game = demo_workspace().games[0]
+    game.keys = [KeyBinding(action="bag", label="背包", kind="coords", x=1, y=1)]
+    game.blocks = [Block(key="open_menu", label="开菜单",
+                         steps=[Step(name="按 Esc", action="tap",
+                                     match=Match(by="press", key="esc"))])]
+    issues = [i for i in game.validate() if i.level == "error"]
+    assert not any("esc" in i.message.lower() for i in issues), \
+        [i.message for i in issues]
+
+
+def test_key_action_outside_keymap_is_an_error() -> None:
+    """by=key 走 keymap 坐标，键位不存在就是错误（引擎也会拒绝）。"""
+    game = demo_workspace().games[0]
+    game.keys = []
+    game.blocks = [Block(key="b", label="块",
+                         steps=[Step(name="点", action="tap",
+                                     match=Match(by="key", key="nowhere"))])]
+    issues = [i for i in game.validate() if i.level == "error"]
+    assert any("keymap" in i.message for i in issues), [i.message for i in issues]
+
+
+# ---------------------------------------------------------------------------
+# 一个端口服务多个游戏：按 game_key 分目录
+# ---------------------------------------------------------------------------
+def test_multiple_games_do_not_overwrite_each_other(tmp_path: Path) -> None:
+    """推 A 再推 B，A 的 latest.json 必须还在 —— 一个端口服务任意多个游戏。"""
+    ws = demo_workspace()
+    first = ws.games[0]
+    second = Game.from_dict({**first.as_dict(), "key": "secondgame", "name": "第二个游戏"})
+    second.id = "g2"
+    second.blocks = [Block(key="b", label="块",
+                           steps=[Step(name="点", action="tap",
+                                       match=Match(by="coords", x=1, y=1))])]
+    second.flows = [Flow(key="f", label="f",
+                         items=[{"kind": "block", "block": "b", "id": "i"}])]
+    second.active_flow = "f"
+
+    r1 = pub.publish_release(first, tmp_path)
+    r2 = pub.publish_release(second, tmp_path)
+    assert r1.ok and r2.ok
+
+    root = pub.releases_dir(tmp_path)
+    a = json.loads((root / first.key / "latest.json").read_text(encoding="utf-8"))
+    b = json.loads((root / second.key / "latest.json").read_text(encoding="utf-8"))
+    assert a["game_key"] == first.key
+    assert b["game_key"] == "secondgame"
+    # 两份都还在，互不覆盖
+    assert (root / first.key / r1.version / "flow.json").is_file()
+    assert (root / "secondgame" / r2.version / "flow.json").is_file()
+
+    # 兼容入口指向最近发布的那个游戏
+    compat = json.loads((root / "latest.json").read_text(encoding="utf-8"))
+    assert compat["game_key"] == "secondgame"
+
+
+def test_verify_release_is_per_game(tmp_path: Path) -> None:
+    ws = demo_workspace()
+    first = ws.games[0]
+    pub.publish_release(first, tmp_path)
+    ok, message = pub.verify_release(tmp_path, game_key=first.key)
+    assert ok, message
+    ok, message = pub.verify_release(tmp_path, game_key="notpublished")
+    assert not ok
+
+
+def test_version_counter_is_per_game(tmp_path: Path) -> None:
+    """两个游戏各自独立自增版本号，不互相影响。"""
+    ws = demo_workspace()
+    first = ws.games[0]
+    second = Game.from_dict({**first.as_dict(), "key": "other", "name": "另一个"})
+    second.id = "g3"
+    second.blocks = [Block(key="b", label="块",
+                           steps=[Step(name="点", action="tap",
+                                       match=Match(by="coords", x=1, y=1))])]
+    second.flows = [Flow(key="f", label="f",
+                         items=[{"kind": "block", "block": "b", "id": "i"}])]
+    second.active_flow = "f"
+
+    a1 = pub.publish_release(first, tmp_path)
+    pub.publish_release(second, tmp_path)
+    a2 = pub.publish_release(first, tmp_path)
+    # first 连续两次应自增；中间推 other 不该影响它
+    assert a2.version != a1.version
+    assert int(a2.version.rsplit(".", 1)[1]) == int(a1.version.rsplit(".", 1)[1]) + 1
+
+
+# ---------------------------------------------------------------------------
+# 流程项对话框只显示「这块积木真能调」的参数
+# ---------------------------------------------------------------------------
+def test_overridable_params_match_block_actions() -> None:
+    from studio import presets
+
+    game = demo_workspace().games[0]
+    presets.install_presets(game)
+
+    wait_caps = presets.describe_overridable(game, "wait_seconds")
+    assert set(wait_caps) == {"seconds"}, wait_caps
+
+    click_caps = presets.describe_overridable(game, "ocr_click")
+    assert "text" in click_caps and "region" in click_caps
+    assert "seconds" not in click_caps
+
+    shot_caps = presets.describe_overridable(game, "shot_one")
+    assert "file" in shot_caps and "crop" in shot_caps
+
+    swipe_caps = presets.describe_overridable(game, "swipe_to_bottom")
+    assert "text" not in swipe_caps
+    assert "after_wait" in swipe_caps
+
+
+def test_capabilities_follow_use_chain() -> None:
+    """积木 use 前置里的动作，参数也算这次能调的。"""
+    from studio import presets
+
+    game = demo_workspace().games[0]
+    game.blocks = [
+        Block(key="outer", label="外层", use="inner", steps=[]),
+        Block(key="inner", label="内层", steps=[
+            Step(name="等", action="wait", seconds=1.0),
+            Step(name="点", action="tap", match=Match(by="ocr", text="a")),
+        ]),
+    ]
+    caps = presets.describe_overridable(game, "outer")
+    assert "seconds" in caps and "text" in caps
+
+
+def test_offset_reaches_flow_json() -> None:
+    """Step.offset 必须写进 flow.json，否则引擎收不到。"""
+    game = demo_workspace().games[0]
+    game.blocks = [Block(key="cb", label="勾选", steps=[
+        Step(name="勾选", action="tap", match=Match(by="ocr", text="已阅读并同意"),
+             offset=[-118, 0])])]
+    game.flows[0].items = [{"kind": "block", "block": "cb", "id": "i"}]
+    game.active_flow = game.flows[0].key
+    data = pub.game_to_flow_json(game)
+    step = data["blocks"]["cb"]["steps"][0]
+    assert step["offset"] == [-118, 0]
+
+
+def test_offset_roundtrip() -> None:
+    game = demo_workspace().games[0]
+    game.blocks = [Block(key="cb", label="勾选", steps=[
+        Step(name="勾选", action="tap", match=Match(by="ocr", text="同意"),
+             offset=[-118, 0])])]
+    game.flows[0].items = [{"kind": "block", "block": "cb", "id": "i"}]
+    game.active_flow = game.flows[0].key
+    back = pub.game_from_flow_json(pub.game_to_flow_json(game))
+    assert back.block_by_key("cb").steps[0].offset == [-118, 0]
+
+
+def test_engine_reads_offset() -> None:
+    """真实引擎：offset 被解析成 Step.offset，且不影响 match。"""
+    pytest.importorskip("vmharvest.blocks")
+    from vmharvest.blocks import BlockLibrary
+
+    game = demo_workspace().games[0]
+    game.blocks = [Block(key="cb", label="勾选", steps=[
+        Step(name="勾选", action="tap", match=Match(by="ocr", text="同意"),
+             offset=[-118, 0])])]
+    game.flows[0].items = [{"kind": "block", "block": "cb", "id": "i"}]
+    game.active_flow = game.flows[0].key
+    raw = {k: v for k, v in pub.game_to_flow_json(game)["blocks"].items()}
+    lib = BlockLibrary.parse(json.loads(json.dumps(raw)))
+    step = lib.blocks["cb"].steps[0]
+    assert tuple(step.offset) == (-118, 0)
+    assert step.match.text == "同意"
+
+
+def test_offset_validation() -> None:
+    issues: list = []
+    Step(name="x", action="tap", match=Match(by="ocr", text="a"),
+         offset=[1, 2, 3]).validate("t", issues)
+    assert any("相对位移" in i.message for i in issues)
+    issues = []
+    Step(name="x", action="tap", match=Match(by="ocr", text="a"),
+         offset=[0, 0]).validate("t", issues)
+    assert any(i.level == "warn" for i in issues)
+
+
+def test_outdated_presets_detects_old_definition() -> None:
+    """预设升级后，已装的旧积木必须能被识别出来（否则用户永远不知道）。"""
+    from studio import presets
+
+    game = demo_workspace().games[0]
+    presets.install_presets(game)
+    assert presets.outdated_presets(game) == []
+
+    # 人为把它改回旧定义
+    block = game.block_by_key("checkbox")
+    block.label = "勾选复选框（按坐标）"
+    block.steps[0].match = Match(by="coords", x=540, y=447)
+    block.steps[0].offset = None
+    assert "checkbox" in presets.outdated_presets(game)
+
+
+def test_install_presets_refreshes_stale_only() -> None:
+    """更新只覆盖过时的，用户自己新建的积木不动。"""
+    from studio import presets
+
+    game = demo_workspace().games[0]
+    presets.install_presets(game)
+    mine = Block(key="my_own", label="我自己的", steps=[
+        Step(name="点", action="tap", match=Match(by="coords", x=1, y=1))])
+    game.blocks.append(mine)
+
+    block = game.block_by_key("checkbox")
+    block.label = "旧名字"
+    block.steps[0].offset = None
+
+    patch = presets.install_presets(game, keys=["checkbox"], overwrite=True)
+    assert "checkbox" in patch["added"]
+    assert game.block_by_key("checkbox").label == "勾选协议复选框"
+    assert game.block_by_key("checkbox").steps[0].offset == [-120, 0]
+    # 自己的积木还在
+    assert game.block_by_key("my_own") is not None
+
+
+def test_presets_use_neutral_placeholder_coords() -> None:
+    """通用积木的默认坐标必须是中性占位值，不能是某个游戏的实测值。
+
+    历史问题：先按烽烟破晓（1370×771）设了一套，又按梦幻新诛仙（720×1280）
+    设了一套，导航网格混着用；换游戏就点空。
+    """
+    from studio import presets
+
+    game = demo_workspace().games[0]          # 720x1280
+    coords: list[tuple[str, int, int]] = []
+    for preset in presets.PRESETS:
+        for step in preset.build(game):
+            if step.match is not None and step.match.by == "coords":
+                coords.append((preset.key, step.match.x, step.match.y))
+
+    assert coords, "应该能找到按坐标点的预设"
+    for key, x, y in coords:
+        # 中性占位值：落在屏幕内、且是明显的"中心"类位置
+        assert 0 <= x <= game.width, (key, x)
+        assert 0 <= y <= game.height, (key, y)
+        assert (x, y) in {(360, 640), (360, 180)}, \
+            f"{key} 的坐标 ({x},{y}) 不像中性占位值，可能是某个游戏的实测坐标"
+
+
+def test_presets_warn_about_placeholder_values() -> None:
+    """凡是有坐标/区域的预设，描述里必须写清楚要改。"""
+    from studio import presets
+
+    game = demo_workspace().games[0]
+    for preset in presets.PRESETS:
+        block = preset.to_block(game)
+        has_geo = any(
+            (s.match is not None and (s.match.by == "coords" or s.match.region))
+            for s in block.steps
+        )
+        if has_geo:
+            assert "⚠" in block.description, \
+                f"{preset.key} 有坐标/区域，但描述里没提醒要改"

@@ -1,0 +1,149 @@
+"""入口：``python -m studio [工作区.json]``，也可被 PyInstaller 打包。"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+
+def _setup_qt() -> None:
+    """在创建 QApplication 之前设定高分屏策略。"""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QGuiApplication
+
+    QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+    os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
+
+
+def _install_excepthook(log_path: Path) -> None:
+    """任何未捕获异常都写日志（带完整 traceback），不再静默消失。"""
+    import traceback
+
+    def hook(exc_type, exc_value, exc_tb):
+        try:
+            with open(log_path, "a", encoding="utf-8") as handle:
+                handle.write("\n===== 未捕获异常 =====\n")
+                traceback.print_exception(exc_type, exc_value, exc_tb, file=handle)
+        except OSError:
+            pass
+        # 窗口模式下也弹一次，让用户知道出了问题
+        try:
+            from PySide6.QtWidgets import QApplication, QMessageBox
+
+            if QApplication.instance() is not None:
+                QMessageBox.critical(
+                    None, "出现异常",
+                    f"{exc_type.__name__}: {exc_value}\n\n详细堆栈已写入：\n{log_path}")
+        except Exception:  # noqa: BLE001
+            pass
+
+    sys.excepthook = hook
+
+
+def app_dir() -> Path:
+    """程序所在目录：打包后是 exe 所在目录，源码运行时是项目根目录。"""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[1]
+
+
+def bundle_root() -> Path | None:
+    """打包后随 exe 一起分发的只读资源目录（``_internal`` 或临时解包目录）。"""
+    meipass = getattr(sys, "_MEIPASS", None)
+    return Path(meipass) if meipass else None
+
+
+def user_data_dir() -> Path:
+    """可写目录：便携版用 exe 同级 ``data/``，否则用 ``%LOCALAPPDATA%``。
+
+    便携版判定：exe 同级存在 ``portable.flag``、``data\\`` 目录，或者整个
+    目录本身不可写（例如放在只读共享盘上）。
+    """
+    base = app_dir()
+    marker = base / "portable.flag"
+    data_dir = base / "data"
+    if marker.exists() or data_dir.is_dir():
+        return data_dir
+    try:
+        probe = base / f".write-probe-{os.getpid()}"
+        probe.write_bytes(b"")
+        probe.unlink()
+        return data_dir
+    except OSError:
+        pass
+    local = os.environ.get("LOCALAPPDATA") or str(Path.home())
+    return Path(local) / "vmharvest-studio"
+
+
+def bundled_example() -> Path | None:
+    """打包时随程序分发的示例工作区（首次启动直接载入，用户不用先建文件）。"""
+    root = bundle_root()
+    if root is None:
+        return None
+    candidate = root / "example-workspace.json"
+    return candidate if candidate.is_file() else None
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    # 打包成 --windowed exe 时没有控制台，任何启动期异常都会静默消失。
+    # 这里兜底写一份日志到 exe 同级目录，方便排查。
+    try:
+        return _run(args)
+    except BaseException:  # noqa: BLE001
+        import traceback
+        try:
+            folder = Path(sys.executable).resolve().parent
+            with open(folder / "studio-crash.log", "w", encoding="utf-8") as handle:
+                handle.write(traceback.format_exc())
+        except OSError:
+            pass
+        raise
+
+
+def _run(args: list[str]) -> int:
+    _setup_qt()
+    from PySide6.QtGui import QFont
+    from PySide6.QtWidgets import QApplication
+
+    from .main_window import MainWindow
+    from .themes import app_icon
+
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    app.setApplicationName("vmharvest-studio")
+    app.setApplicationDisplayName("vmharvest-studio")
+    app.setOrganizationName("vmharvest")
+    app.setStyle("Fusion")
+    font = QFont("Microsoft YaHei UI")
+    font.setPixelSize(13)
+    app.setFont(font)
+    app.setWindowIcon(app_icon(256))
+
+    # 未捕获异常写到运行目录，方便定位（窗口模式下也能找到）
+    log_path = Path(__file__).resolve().parents[1] / "studio-error.log"
+    if getattr(sys, "frozen", False):
+        log_path = Path(sys.executable).resolve().parent / "studio-error.log"
+    _install_excepthook(log_path)
+
+    workspace = Path(args[0]) if args else _default_workspace()
+    window = MainWindow(workspace)
+    window.show()
+    return app.exec()
+
+
+def _default_workspace() -> Path | None:
+    """没带参数时打开哪份工作区。
+
+    优先级：可写目录里已有的 ``studio.json``（用户上次保存的）→ 随程序分发
+    的示例工作区 → 空（完全用内置 demo_workspace）。
+    """
+    saved = user_data_dir() / "studio.json"
+    if saved.is_file():
+        return saved
+    return bundled_example()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

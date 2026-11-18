@@ -1,0 +1,1179 @@
+"""积木编辑器：编辑一块积木的步骤（点开背包 / 截图 / 关面板）。
+
+这是「每块积木怎么开」的地方。流程页只负责「开哪几块」。
+所有字段都跟 vmharvest 的 ``Step`` 一一对应，保存后导出即可执行。
+"""
+
+from __future__ import annotations
+
+import json
+
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QPainter
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+                               QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
+                               QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+                               QListWidgetItem, QMessageBox, QPushButton, QScrollArea,
+                               QSpinBox, QSplitter, QVBoxLayout, QWidget)
+
+from . import themes
+from .model import (ACTION_LABELS, Block, Game, Match, Match as MatchModel,
+                    Step, new_id, slugify)
+from .themes import KIND_COLORS, icon
+from .widgets import Card, EmptyState, Pill, Separator, hbox
+
+ACTION_ORDER = ["tap", "long_press", "shot", "swipe", "swipe_to", "scroll_shots",
+                "wait", "key", "input", "check", "navigate"]
+
+
+class StepRowWidget(QFrame):
+    """步骤列表里的一行：序号 + 名称 + 定位方式 + 产出。"""
+
+    def __init__(self, step: Step, index: int, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(8, 5, 8, 5)
+        layout.setSpacing(8)
+        num = QLabel(f"{index + 1:02d}")
+        num.setObjectName("Dim")
+        num.setFixedWidth(22)
+        layout.addWidget(num)
+        icon_label = QLabel()
+        icon_label.setPixmap(icon("bolt" if step.action != "shot" else "layers",
+                                  "#8B9AB5", 16).pixmap(16, 16))
+        layout.addWidget(icon_label)
+        name = QLabel(step.name)
+        name.setObjectName("CardTitle")
+        layout.addWidget(name, 1)
+        if step.file:
+            file_label = QLabel(step.file)
+            file_label.setObjectName("Dim")
+            layout.addWidget(file_label)
+        if step.match is not None:
+            kind = {"press": "键位", "ocr": "OCR", "coords": "坐标",
+                    "key": "坐标键", "id": "控件"}.get(step.match.by, step.match.by)
+            layout.addWidget(Pill(kind, KIND_COLORS.get(step.match.by, "#7B61FF")))
+        if step.on_missing != "retry":
+            layout.addWidget(Pill("跳过失败" if step.on_missing == "skip" else "失败即停",
+                                  "#F59E0B" if step.on_missing == "skip" else "#EF4444"))
+
+
+class MatchEditor(QWidget):
+    """定位方式编辑器：切 by 时只显示相关字段。"""
+
+    changed = Signal()
+
+    def __init__(self, game: Game, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.game = game
+        self.match: Match | None = None
+        self.grid = QGridLayout(self)
+        self.grid.setContentsMargins(0, 0, 0, 0)
+        self.grid.setSpacing(8)
+        self._row = 0
+        self._widgets: list[QWidget] = []
+
+    def bind(self, match: Match | None) -> None:
+        self.match = match
+        self._clear()
+        if match is None:
+            self._hide_all = True
+            self.setVisible(False)
+            return
+        self.setVisible(True)
+        self._hide_all = False
+
+        self.by = QComboBox()
+        for kind in ("press", "ocr", "coords", "key", "id"):
+            label, _tip = MatchEditor.labels(kind)
+            self.by.addItem(label, kind)
+        index = max(0, self.by.findData(match.by))
+        self.by.setCurrentIndex(index)
+        self.by.setToolTip(MatchEditor.labels(match.by)[1])
+        self.by.currentIndexChanged.connect(self._on_by_changed)
+        self._add_row("定位方式", self.by)
+
+        if match.by == "press":
+            self.key = QComboBox()
+            options = self.game.key_options()
+            for action in options:
+                binding = next((k for k in self.game.keys if k.action == action), None)
+                self.key.addItem(f"{binding.label if binding else action}  ·  {action}", action)
+            if match.key and match.key not in options:
+                self.key.addItem(f"{match.key}（按键表里没有）", match.key)
+            position = max(0, self.key.findData(match.key))
+            self.key.setCurrentIndex(position)
+            self.key.currentIndexChanged.connect(self._emit)
+            self._add_row("按键", self.key)
+            tip = QLabel("按 MuMu 里配好的键位操作，最快")
+            tip.setObjectName("Dim")
+            tip.setWordWrap(True)
+            tip.setMinimumWidth(0)
+            self._add_widget(tip)
+        elif match.by == "ocr":
+            self.text = QLineEdit(match.text)
+            self.text.setPlaceholderText("要识别的文字，如「整理」")
+            self.text.editingFinished.connect(self._emit)
+            self._add_row("文字", self.text)
+            self.contains = QCheckBox("包含即可（不要求完全相同）")
+            self.contains.setChecked(match.contains)
+            self.contains.toggled.connect(self._emit)
+            self._add_widget(self.contains)
+            self.region = QLineEdit(",".join(str(v) for v in match.region) if match.region else "")
+            self.region.setPlaceholderText("可选：left,top,right,bottom")
+            self.region.editingFinished.connect(self._emit)
+            self._add_row("限定区域", self.region)
+            self.score = QDoubleSpinBox()
+            self.score.setRange(0.0, 1.0)
+            self.score.setSingleStep(0.05)
+            self.score.setValue(match.score_min)
+            self.score.valueChanged.connect(self._emit)
+            self._add_row("最低置信度", self.score)
+        elif match.by == "coords":
+            self.x = QSpinBox(); self.x.setRange(0, 9999); self.x.setValue(int(match.x or 0))
+            self.y = QSpinBox(); self.y.setRange(0, 9999); self.y.setValue(int(match.y or 0))
+            self.x.valueChanged.connect(self._emit)
+            self.y.valueChanged.connect(self._emit)
+            row = QWidget()
+            line = QHBoxLayout(row)
+            line.setContentsMargins(0, 0, 0, 0)
+            line.setSpacing(6)
+            line.addWidget(QLabel("X"))
+            line.addWidget(self.x)
+            line.addWidget(QLabel("Y"))
+            line.addWidget(self.y)
+            self._add_row("坐标", row)
+            tip = QLabel(f"画面 {self.game.width}×{self.game.height}，从左上角算")
+            tip.setObjectName("Dim")
+            self._add_widget(tip)
+        elif match.by == "key":
+            self.keyname = QLineEdit(match.key)
+            self.keyname.setPlaceholderText("坐标表里的键名，如 main_back_arrow")
+            self.keyname.editingFinished.connect(self._emit)
+            self._add_row("键名", self.keyname)
+            known = ", ".join(self.game.coord_keys) or "（坐标表是空的）"
+            tip = QLabel(f"已有坐标键：{known}")
+            tip.setObjectName("Dim")
+            tip.setWordWrap(True)
+            self._add_widget(tip)
+        elif match.by == "id":
+            self.res_id = QLineEdit(match.resource_id)
+            self.res_id.setPlaceholderText("com.example:id/button")
+            self.res_id.editingFinished.connect(self._emit)
+            self._add_row("控件 ID", self.res_id)
+
+    @staticmethod
+    def labels(kind: str) -> tuple[str, str]:
+        return {
+            "press": ("模拟器键位 (press)", "按模拟器里配好的键盘映射，最快"),
+            "ocr": ("文字识别 (ocr)", "用 OCR 找文字再点，最稳但最慢"),
+            "coords": ("屏幕坐标 (coords)", "固定坐标点按"),
+            "key": ("坐标键 (key)", "从坐标表按键名取坐标，坐标集中维护"),
+            "id": ("控件 ID (id)", "按 resource-id 找控件"),
+        }.get(kind, (kind, ""))
+
+    # --- 布局工具 -----------------------------------------------------
+    def _add_row(self, label: str, widget: QWidget) -> None:
+        caption = QLabel(label)
+        caption.setObjectName("Muted")
+        caption.setFixedWidth(78)
+        self.grid.addWidget(caption, self._row, 0, Qt.AlignTop)
+        self.grid.addWidget(widget, self._row, 1)
+        self._row += 1
+        self._widgets.extend([caption, widget])
+
+    def _add_widget(self, widget: QWidget) -> None:
+        self.grid.addWidget(widget, self._row, 0, 1, 2)
+        self._row += 1
+        self._widgets.append(widget)
+
+    def _clear(self) -> None:
+        for widget in self._widgets:
+            widget.setParent(None)
+            widget.setParent(None)
+            widget.hide()
+            widget.deleteLater()
+        self._widgets = []
+        self._row = 0
+
+    # --- 事件 ---------------------------------------------------------
+    def _on_by_changed(self) -> None:
+        if self.match is None:
+            return
+        new_kind = self.by.currentData()
+        m = self.match
+        m.by = new_kind
+        if new_kind == "press" and not m.key:
+            options = self.game.key_options()
+            m.key = options[0] if options else "bag"
+        if new_kind == "ocr" and not m.text:
+            m.text = ""
+        if new_kind == "coords":
+            m.x = m.x or 0
+            m.y = m.y or 0
+        self.bind(m)
+        self.changed.emit()
+
+    def _emit(self) -> None:
+        if self.match is None:
+            return
+        m = self.match
+        if m.by == "press" and hasattr(self, "key"):
+            m.key = self.key.currentData() or m.key
+        elif m.by == "ocr":
+            m.text = self.text.text()
+            m.contains = self.contains.isChecked()
+            m.score_min = round(self.score.value(), 3)
+            m.region = self._parse_region(self.region.text())
+        elif m.by == "coords":
+            m.x = self.x.value()
+            m.y = self.y.value()
+        elif m.by == "key":
+            m.key = self.keyname.text().strip()
+        elif m.by == "id":
+            m.resource_id = self.res_id.text().strip()
+        self.changed.emit()
+
+    @staticmethod
+    def _parse_region(text: str) -> list[int] | None:
+        parts = [p.strip() for p in text.replace("，", ",").split(",") if p.strip()]
+        if len(parts) != 4:
+            return None
+        try:
+            values = [int(float(p)) for p in parts]
+        except ValueError:
+            return None
+        if not (values[0] < values[2] and values[1] < values[3]):
+            return None
+        return values
+
+
+class BlockEditor(QDialog):
+    """编辑一块积木的全部内容。"""
+
+    def __init__(self, game: Game, block: Block, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.game = game
+        self.block = block
+        self.current_index = 0
+        self.setWindowTitle(f"编辑积木 · {block.label}")
+        self.setMinimumSize(980, 680)
+        self.setModal(True)
+        self._build()
+        self._refresh_list()
+
+    # ------------------------------------------------------------------
+    def _build(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(20, 18, 20, 16)
+        outer.setSpacing(14)
+
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        icon_box = QLabel(self.block.icon)
+        icon_box.setFixedSize(38, 38)
+        icon_box.setAlignment(Qt.AlignCenter)
+        color = QColor(self.block.color)
+        icon_box.setStyleSheet(
+            f"background: rgba({color.red()},{color.green()},{color.blue()},0.22);"
+            f"border: 1px solid rgba({color.red()},{color.green()},{color.blue()},0.6);"
+            "border-radius: 10px; font-size: 18px;")
+        head.addWidget(icon_box)
+        title = QLabel(self.block.label)
+        title.setObjectName("PageTitle")
+        head.addWidget(title)
+        head.addStretch(1)
+        self.pill_kind = Pill("", "#7B61FF")
+        head.addWidget(self.pill_kind)
+        outer.addLayout(head)
+
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setChildrenCollapsible(False)
+
+        # --- 左：基本属性 -----------------------------------------------
+        left_scroll = QScrollArea()
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setFrameShape(QFrame.NoFrame)
+        left_host = QWidget()
+        left = QVBoxLayout(left_host)
+        left.setContentsMargins(0, 0, 10, 0)
+        left.setSpacing(12)
+
+        general = Card("积木属性", "这一步「做什么、产什么」")
+        form = QGridLayout()
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(8)
+        self.f_label = QLineEdit(self.block.label)
+        self.f_key = QLineEdit(self.block.key)
+        self.f_icon = QLineEdit(self.block.icon)
+        self.f_icon.setMaxLength(2)
+        self.f_icon.setFixedWidth(60)
+        self.f_desc = QLineEdit(self.block.description)
+        self.f_file = QLineEdit(self.block.file)
+        self.f_file.setPlaceholderText("可选：产出的业务图，如 02_inventory.png")
+        self.f_use = QComboBox()
+        self.f_use.addItem("（不依赖其它积木）", "")
+        for other in self.game.blocks:
+            if other.key != self.block.key:
+                self.f_use.addItem(f"{other.label} ({other.key})", other.key)
+        index = self.f_use.findData(self.block.use)
+        self.f_use.setCurrentIndex(max(0, index))
+        self.f_color = QComboBox()
+        for name, value in (("靛紫", "#7B61FF"), ("蓝", "#5B8DEF"), ("青", "#06B6D4"),
+                            ("绿", "#22C55E"), ("橙", "#F59E0B"), ("粉", "#EC4899"),
+                            ("红", "#EF4444"), ("灰", "#64748B")):
+            self.f_color.addItem(name, value)
+        self.f_color.setCurrentIndex(max(0, self.f_color.findData(self.block.color)))
+
+        for row, (caption, widget) in enumerate((
+                ("显示名称", self.f_label), ("积木 key", self.f_key),
+                ("图标", self.f_icon), ("配色", self.f_color),
+                ("说明", self.f_desc), ("产出图", self.f_file),
+                ("先执行", self.f_use))):
+            cap = QLabel(caption)
+            cap.setObjectName("Muted")
+            form.addWidget(cap, row, 0)
+            form.addWidget(widget, row, 1)
+        form.setColumnStretch(1, 1)
+        general.add_layout(form)
+        left.addWidget(general)
+
+        cond = Card("完成判定", "OCR 能看到这段文字，才算真的进到这一页")
+        self.f_expect = MatchEditor(self.game)
+        self.f_expect.bind(self.block.expect or Match(by="ocr", text=""))
+        cond.add(self.f_expect)
+        btn_clear_expect = QPushButton("清除判定")
+        btn_clear_expect.setObjectName("Ghost")
+        btn_clear_expect.clicked.connect(self._clear_expect)
+        cond.add(btn_clear_expect)
+        left.addWidget(cond)
+        left.addStretch(1)
+        left_scroll.setWidget(left_host)
+        splitter.addWidget(left_scroll)
+
+        # --- 右：步骤 ---------------------------------------------------
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(10)
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        bar_title = QLabel("步骤")
+        bar_title.setObjectName("CardTitle")
+        bar.addWidget(bar_title)
+        bar.addStretch(1)
+        self.btn_add_step = QPushButton("＋ 添加步骤")
+        self.btn_add_step.setObjectName("Primary")
+        self.btn_add_step.clicked.connect(self._add_step)
+        self.btn_del_step = QPushButton("删除")
+        self.btn_del_step.setObjectName("Danger")
+        self.btn_del_step.clicked.connect(self._delete_step)
+        self.btn_up = QPushButton("↑")
+        self.btn_up.setFixedWidth(36)
+        self.btn_up.clicked.connect(lambda: self._move_step(-1))
+        self.btn_down = QPushButton("↓")
+        self.btn_down.setFixedWidth(36)
+        self.btn_down.clicked.connect(lambda: self._move_step(1))
+        for widget in (self.btn_add_step, self.btn_up, self.btn_down, self.btn_del_step):
+            bar.addWidget(widget)
+        right_layout.addLayout(bar)
+
+        body = QSplitter(Qt.Horizontal)
+        body.setChildrenCollapsible(False)
+        self.step_list = QListWidget()
+        self.step_list.setSpacing(2)
+        self.step_list.currentRowChanged.connect(self._select_step)
+        body.addWidget(self.step_list)
+
+        editor_scroll = QScrollArea()
+        editor_scroll.setWidgetResizable(True)
+        editor_scroll.setFrameShape(QFrame.NoFrame)
+        self.editor_host = QWidget()
+        self.editor_layout = QVBoxLayout(self.editor_host)
+        self.editor_layout.setContentsMargins(10, 0, 0, 0)
+        self.editor_layout.setSpacing(12)
+        editor_scroll.setWidget(self.editor_host)
+        body.addWidget(editor_scroll)
+        body.setSizes([300, 360])
+        right_layout.addWidget(body, 1)
+        splitter.addWidget(right)
+        splitter.setSizes([420, 540])
+        outer.addWidget(splitter, 1)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Save).setText("保存")
+        buttons.button(QDialogButtonBox.Save).setObjectName("Primary")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        outer.addWidget(buttons)
+
+    # ------------------------------------------------------------------
+    def _refresh_list(self) -> None:
+        blocker = QSignalBlocker(self.step_list)
+        self.step_list.clear()
+        for index, step in enumerate(self.block.steps):
+            item = QListWidgetItem()
+            widget = StepRowWidget(step, index)
+            item.setSizeHint(QSize(240, 46))
+            self.step_list.addItem(item)
+            self.step_list.setItemWidget(item, widget)
+        self.step_list.setCurrentRow(min(self.current_index, max(0, len(self.block.steps) - 1)))
+        del blocker
+        self._select_step(self.step_list.currentRow())
+
+    def _select_step(self, index: int) -> None:
+        self.current_index = max(0, index)
+        while self.editor_layout.count():
+            item = self.editor_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.hide()
+                widget.deleteLater()
+        if not self.block.steps:
+            self.editor_layout.addWidget(EmptyState("还没有步骤", "点上方「添加步骤」开始"))
+            self.editor_layout.addStretch(1)
+            self.btn_del_step.setEnabled(False)
+            return
+        self.btn_del_step.setEnabled(True)
+        step = self.block.steps[min(index, len(self.block.steps) - 1)]
+        self._build_step_editor(step)
+
+    def _build_step_editor(self, step: Step) -> None:
+        card = Card("这一步", ACTION_LABELS.get(step.action, ("动作", ""))[1])
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(8)
+
+        def row(caption: str, widget: QWidget, tip: str = "") -> None:
+            r = grid.rowCount()
+            cap = QLabel(caption)
+            cap.setObjectName("Muted")
+            if tip:
+                cap.setToolTip(tip)
+                widget.setToolTip(tip)
+            grid.addWidget(cap, r, 0)
+            grid.addWidget(widget, r, 1)
+
+        name = QLineEdit(step.name)
+        name.editingFinished.connect(lambda: self._apply(step, name=name.text()))
+        row("步骤名", name)
+
+        action = QComboBox()
+        for key in ACTION_ORDER:
+            label = ACTION_LABELS.get(key, (key, ""))[0]
+            action.addItem(label, key)
+        action.setCurrentIndex(max(0, action.findData(step.action)))
+        action.currentIndexChanged.connect(lambda _i: self._change_action(step, action.currentData()))
+        row("动作", action)
+
+        # 定位方式（按动作决定是否显示）
+        match_box = QWidget()
+        match_layout = QVBoxLayout(match_box)
+        match_layout.setContentsMargins(0, 0, 0, 0)
+        needs_match = step.action in ("tap", "long_press", "shot", "check")
+        if needs_match:
+            if step.match is None:
+                step.match = Match(by="press", key=(self.game.key_options() or ["bag"])[0])
+            editor = MatchEditor(self.game, match_box)
+            editor.bind(step.match)
+            editor.changed.connect(self._refresh_quiet)
+            match_layout.addWidget(editor)
+            match_box.setVisible(True)
+        else:
+            match_box.setVisible(False)
+        row("定位", match_box)
+
+        if step.action == "shot":
+            file_edit = QLineEdit(step.file)
+            file_edit.setPlaceholderText("如 02_inventory.png（数字前缀是调度器排序用的）")
+            file_edit.editingFinished.connect(lambda: self._apply(step, file=file_edit.text().strip()))
+            row("文件名", file_edit)
+            btn_pick = QPushButton("用积木产出图")
+            btn_pick.setObjectName("Ghost")
+
+            def use_block_file() -> None:
+                if self.block.file:
+                    step.file = self.block.file
+                    file_edit.setText(self.block.file)
+            btn_pick.clicked.connect(use_block_file)
+            row("", btn_pick)
+        elif step.action == "scroll_shots":
+            file_edit = QLineEdit(step.file)
+            file_edit.setPlaceholderText("如 12_welfare_{n}.png")
+            file_edit.editingFinished.connect(lambda: self._apply(step, file=file_edit.text().strip()))
+            row("文件名模板", file_edit)
+            spin_max = QSpinBox(); spin_max.setRange(1, 20); spin_max.setValue(step.scroll_max)
+            spin_max.valueChanged.connect(lambda v: self._apply(step, scroll_max=v))
+            row("最多张数", spin_max)
+        elif step.action == "wait":
+            spin = QDoubleSpinBox(); spin.setRange(0.1, 600); spin.setSingleStep(0.5)
+            spin.setValue(step.seconds); spin.setSuffix(" 秒")
+            spin.valueChanged.connect(lambda v: self._apply(step, seconds=round(v, 2)))
+            row("等待", spin)
+        elif step.action == "key":
+            combo = QComboBox()
+            for value in ("back", "home", "enter", "del"):
+                combo.addItem(value, value)
+            combo.setCurrentIndex(max(0, combo.findData(step.key)))
+            combo.currentIndexChanged.connect(lambda _i: self._apply(step, key=combo.currentData()))
+            row("系统键", combo)
+        elif step.action == "input":
+            text = QLineEdit(step.text)
+            text.editingFinished.connect(lambda: self._apply(step, text=text.text()))
+            row("文字", text)
+        elif step.action in ("swipe", "swipe_to", "scroll_shots"):
+            if step.action == "swipe_to":
+                dirbox = QComboBox()
+                for value, label in (("up", "上"), ("down", "下"), ("left", "左"), ("right", "右")):
+                    dirbox.addItem(label, value)
+                dirbox.setCurrentIndex(max(0, dirbox.findData(step.direction)))
+                dirbox.currentIndexChanged.connect(lambda _i: self._apply(step, direction=dirbox.currentData()))
+                row("方向", dirbox)
+                dist = QDoubleSpinBox(); dist.setRange(0.05, 0.95); dist.setSingleStep(0.05)
+                dist.setValue(step.distance)
+                dist.valueChanged.connect(lambda v: self._apply(step, distance=round(v, 2)))
+                row("距离（屏高比例）", dist)
+            else:
+                for caption, attr in (("起点", "from_point"), ("终点", "to_point")):
+                    current = getattr(step, attr) or [0, 0]
+                    box = QWidget()
+                    line = QHBoxLayout(box)
+                    line.setContentsMargins(0, 0, 0, 0)
+                    sx = QSpinBox(); sx.setRange(0, 9999); sx.setValue(current[0])
+                    sy = QSpinBox(); sy.setRange(0, 9999); sy.setValue(current[1])
+                    line.addWidget(QLabel("X")); line.addWidget(sx)
+                    line.addWidget(QLabel("Y")); line.addWidget(sy)
+                    sx.valueChanged.connect(
+                        lambda v, a=attr, w=sy: self._apply(step, **{a: [v, w.value()]}))
+                    sy.valueChanged.connect(
+                        lambda v, a=attr, w=sx: self._apply(step, **{a: [w.value(), v]}))
+                    row(caption, box)
+        elif step.action == "navigate":
+            spin = QSpinBox(); spin.setRange(1, 20); spin.setValue(step.max_steps)
+            spin.valueChanged.connect(lambda v: self._apply(step, max_steps=v))
+            row("最多按几次", spin)
+
+        # 通用：失败策略 / 等待 / 超时
+        on_missing = QComboBox()
+        for value, label in (("retry", "重试后报错"), ("skip", "跳过这一步"), ("stop", "立即停止")):
+            on_missing.addItem(label, value)
+        on_missing.setCurrentIndex(max(0, on_missing.findData(step.on_missing)))
+        on_missing.currentIndexChanged.connect(lambda _i: self._apply(step, on_missing=on_missing.currentData()))
+        row("找不到时", on_missing, "on_missing：找不到目标后的行为")
+
+        after = QDoubleSpinBox(); after.setRange(0, 60); after.setSingleStep(0.5)
+        after.setValue(step.after_wait); after.setSuffix(" 秒")
+        after.valueChanged.connect(lambda v: self._apply(step, after_wait=round(v, 2)))
+        row("点完等待", after, "after_wait：给界面留出响应时间")
+
+        timeout = QDoubleSpinBox(); timeout.setRange(0.5, 120); timeout.setValue(step.timeout)
+        timeout.setSuffix(" 秒")
+        timeout.valueChanged.connect(lambda v: self._apply(step, timeout=round(v, 2)))
+        row("超时", timeout)
+
+        # 相对位移：点「文字旁边那个 OCR 认不出的控件」（协议复选框的方框等）
+        offset_row = QHBoxLayout()
+        offset_row.setSpacing(6)
+        off_x = QSpinBox(); off_x.setRange(-1000, 1000); off_x.setSuffix(" px")
+        off_y = QSpinBox(); off_y.setRange(-1000, 1000); off_y.setSuffix(" px")
+        if step.offset:
+            off_x.setValue(int(step.offset[0]))
+            off_y.setValue(int(step.offset[1]))
+
+        def _apply_offset() -> None:
+            dx, dy = off_x.value(), off_y.value()
+            # 都是 0 就等于没写，别在 json 里留垃圾
+            self._apply(step, offset=[dx, dy] if (dx or dy) else None)
+
+        off_x.valueChanged.connect(lambda _v: _apply_offset())
+        off_y.valueChanged.connect(lambda _v: _apply_offset())
+        offset_row.addWidget(QLabel("向左/右"))
+        offset_row.addWidget(off_x)
+        offset_row.addWidget(QLabel("向上/下"))
+        offset_row.addWidget(off_y)
+        offset_row.addStretch(1)
+        offset_widget = QWidget()
+        offset_widget.setLayout(offset_row)
+        row("相对位移", offset_widget,
+            "offset：相对识别到的文字中心的位移。\n"
+            "用于点文字旁边那个 OCR 认不出的控件——比如「已阅读并同意」"
+            "左边的复选框方框，填 dx=-118 就往左 118 像素。\n"
+            "分辨率变了、弹窗挪位置了都会自动跟上，比硬编码坐标稳。")
+
+        grid.setColumnStretch(1, 1)
+        card.add_layout(grid)
+        self.editor_layout.addWidget(card)
+
+        prep = QLabel(json.dumps(step.as_dict(), ensure_ascii=False, indent=2))
+        prep.setObjectName("LogView")
+        prep.setWordWrap(True)
+        prep.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.editor_layout.addWidget(prep)
+        self.editor_layout.addStretch(1)
+
+    # ------------------------------------------------------------------
+    def _apply(self, step: Step, **changes) -> None:
+        for key, value in changes.items():
+            setattr(step, key, value)
+        self._refresh_quiet()
+        self._update_pill(step)
+        self._rebuild_current_row(step)
+
+    def _change_action(self, step: Step, action: str) -> None:
+        step.action = action
+        if action in ("tap", "long_press", "shot", "check") and step.match is None:
+            step.match = Match(by="press", key=(self.game.key_options() or ["bag"])[0])
+        if action == "shot" and not step.file:
+            step.file = self.block.file or f"{slugify(step.name or 'shot', 'shot')}.png"
+        self._refresh_quiet()
+        self._select_step(self.current_index)
+
+    def _refresh_quiet(self) -> None:
+        """只刷新列表文字，不重建当前编辑器（避免输入时丢焦点）。"""
+        for index, step in enumerate(self.block.steps):
+            item = self.step_list.item(index)
+            if item is None:
+                continue
+            widget = StepRowWidget(step, index)
+            self.step_list.setItemWidget(item, widget)
+
+    def _rebuild_current_row(self, step: Step) -> None:
+        self._update_pill(step)
+
+    def _update_pill(self, step: Step) -> None:
+        if step.match is not None:
+            kind = {"press": "键位", "ocr": "OCR", "coords": "坐标",
+                    "key": "坐标键", "id": "控件"}.get(step.match.by, step.match.by)
+            self.pill_kind.setText(kind)
+            self.pill_kind.set_color(KIND_COLORS.get(step.match.by, "#7B61FF"))
+        else:
+            self.pill_kind.setText(ACTION_LABELS.get(step.action, (step.action, ""))[0])
+            self.pill_kind.set_color("#7B61FF")
+
+    def _clear_expect(self) -> None:
+        self.block.expect = None
+        self.f_expect.bind(None)
+
+    # ------------------------------------------------------------------
+    def _add_step(self) -> None:
+        step = Step(name="新步骤", action="tap",
+                    match=Match(by="press", key=(self.game.key_options() or ["bag"])[0]),
+                    after_wait=1.0, on_missing="skip")
+        self.block.steps.append(step)
+        self.current_index = len(self.block.steps) - 1
+        self._refresh_list()
+
+    def _delete_step(self) -> None:
+        if not self.block.steps:
+            return
+        index = min(self.current_index, len(self.block.steps) - 1)
+        if QMessageBox.question(self, "删除步骤", f"删除「{self.block.steps[index].name}」？") != QMessageBox.Yes:
+            return
+        self.block.steps.pop(index)
+        self.current_index = max(0, index - 1)
+        self._refresh_list()
+
+    def _move_step(self, delta: int) -> None:
+        if not self.block.steps:
+            return
+        index = min(self.current_index, len(self.block.steps) - 1)
+        target = index + delta
+        if not 0 <= target < len(self.block.steps):
+            return
+        self.block.steps[index], self.block.steps[target] = self.block.steps[target], self.block.steps[index]
+        self.current_index = target
+        self._refresh_list()
+
+    # ------------------------------------------------------------------
+    def accept(self) -> None:
+        label = self.f_label.text().strip()
+        if not label:
+            QMessageBox.warning(self, "缺少名称", "积木需要显示名称")
+            return
+        old_key = self.block.key
+        new_key = slugify(self.f_key.text(), "block")
+        if new_key != old_key:
+            taken = [b.key for b in self.game.blocks if b is not self.block]
+            if new_key in taken:
+                QMessageBox.warning(self, "key 重复", f"已经有积木叫 {new_key} 了")
+                return
+            renamed = {old_key: new_key}
+            self.block.key = new_key
+            # 同步引用
+            for other in self.game.blocks:
+                if other.use == old_key:
+                    other.use = new_key
+            for flow in self.game.flows:
+                for item in flow.items:
+                    if item.get("block") == old_key:
+                        item["block"] = new_key
+        self.block.label = label
+        self.block.icon = self.f_icon.text().strip() or "▶"
+        self.block.color = self.f_color.currentData() or "#5B8DEF"
+        self.block.description = self.f_desc.text().strip()
+        self.block.file = self.f_file.text().strip()
+        self.block.use = self.f_use.currentData() or ""
+        if self.block.use == self.block.key:
+            self.block.use = ""
+        super().accept()
+
+
+class BlockPickerDialog(QDialog):
+    """新建积木时的模板选择。"""
+
+    def __init__(self, game: Game, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.game = game
+        self.choice = "press"
+        self.setWindowTitle("新建积木")
+        self.setMinimumWidth(460)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(10)
+        title = QLabel("这块积木用来做什么？")
+        title.setObjectName("CardTitle")
+        layout.addWidget(title)
+        sub = QLabel("模板只是起个头，进去后随便改")
+        sub.setObjectName("Muted")
+        layout.addWidget(sub)
+        self.combo = QComboBox()
+        for name, key in (("打开页面并按模拟器键位截图", "press"),
+                          ("点文字定位的按钮", "ocr"),
+                          ("点固定坐标", "coords"),
+                          ("回到主界面（无截图）", "nav"),
+                          ("空白积木", "blank")):
+            self.combo.addItem(name, key)
+        layout.addWidget(self.combo)
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText("积木名称，如「福利」")
+        layout.addWidget(self.name_edit)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("创建")
+        buttons.button(QDialogButtonBox.Ok).setObjectName("Primary")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def result_block(self) -> Block:
+        import copy
+        template = self.combo.currentData()
+        name = self.name_edit.text().strip() or "新积木"
+        key_base = slugify(name, "block")
+        block = Block(key=key_base, label=name, icon="▶",
+                      color=themes.ACCENTS[len(self.game.blocks) % len(themes.ACCENTS)])
+        first_key = (self.game.key_options() or ["bag"])[0]
+        if template == "press":
+            block.icon = "▶"
+            block.file = f"{slugify(name, 'panel')}.png"
+            block.steps = [Step(name=f"打开{name}", action="tap",
+                                match=Match(by="press", key=first_key),
+                                after_wait=2.0, on_missing="skip")]
+            block.expect = Match(by="ocr", text="")
+            block.description = f"按 {first_key} 打开{name}"
+        elif template == "ocr":
+            block.icon = "🔍"
+            block.steps = [Step(name=f"点击{name}", action="tap",
+                                match=Match(by="ocr", text=name), after_wait=1.0)]
+        elif template == "coords":
+            block.icon = "◎"
+            block.steps = [Step(name=f"点{name}", action="tap",
+                                match=Match(by="coords", x=360, y=640), after_wait=1.0)]
+        elif template == "nav":
+            block.icon = "↩"
+            block.color = "#64748B"
+            close = next((b for b in self.game.blocks if b.key in ("close_panel", "back_to_main")), None)
+            if close is not None:
+                block.use = ""
+                block.steps = copy.deepcopy(close.steps)
+                block.label = close.label + "（副本）"
+            else:
+                block.steps = [Step(name="返回", action="navigate", nav_keys=["back"],
+                                    max_steps=3, on_missing="skip")]
+        return block
+
+
+# ---------------------------------------------------------------------------
+# 流程里某一项的「参数覆盖」（不碰动作类型，也不碰积木定义）
+# ---------------------------------------------------------------------------
+class FlowItemDialog(QDialog):
+    """覆盖「这一项在本流程里」的参数。
+
+    分工（对应 vmharvest 的 ``BlockCall``）：
+
+    * **积木定义**（动作类型、步骤、识别文字…）→ 积木库那块，**这里改不到**；
+    * **流程项参数** → ``file`` / ``masks`` / ``crop`` / ``after_wait`` /
+      ``on_missing`` / ``when`` / ``skip_if``，只影响本流程这一次怎么跑。
+
+    界面上把「积木本身是什么」显式写出来，避免误以为在改积木。
+    """
+
+    def __init__(self, game: Game, item: dict, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.game = game
+        self.item = item
+        self.block = game.block_by_key(str(item.get("block") or ""))
+        origin = self.block.label if self.block else str(item.get("block"))
+        self.setWindowTitle(f"流程项参数 · {origin}")
+        self.setMinimumWidth(500)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(12)
+
+        title = QLabel(f"「{origin}」在本流程里的参数")
+        title.setObjectName("CardTitle")
+        layout.addWidget(title)
+
+        # 明确告知：动作类型和识别文字都是积木定死的
+        detail: list[str] = []
+        for step in (self.block.steps if self.block else []):
+            label = ACTION_LABELS.get(step.action, (step.action, ""))[0]
+            target = step.match.summary() if step.match is not None else ""
+            detail.append(f"{label}：{target}" if target else label)
+        info = QLabel(
+            "<b>积木定义（这里改不了）</b><br>"
+            + "<br>".join(f"· {line}" for line in detail)
+            + "<br><br>要改<b>点哪段文字/动作</b>，请到左侧积木库双击这块积木（会影响所有流程）。<br>"
+              "下面只调<b>本流程这一次</b>的执行参数，不会改动积木本身。")
+        info.setObjectName("Muted")
+        info.setTextFormat(Qt.RichText)
+        info.setWordWrap(True)
+        layout.addWidget(info)
+        layout.addWidget(Separator())
+
+        form_widget = QWidget()
+        form = QFormLayout(form_widget)
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setSpacing(9)
+
+        self.edit_name = QLineEdit(str(item.get("label") or ""))
+        self.edit_name.setPlaceholderText(f"留空 = 用积木原名「{origin}」")
+
+        self.edit_file = QLineEdit(str(item.get("file") or ""))
+        self.edit_file.setPlaceholderText("留空 = 用积木默认的产出图")
+
+        self.spin_wait = QDoubleSpinBox()
+        self.spin_wait.setRange(-1.0, 60.0)
+        self.spin_wait.setDecimals(1)
+        self.spin_wait.setSingleStep(0.1)
+        self.spin_wait.setSuffix(" 秒")
+        self.spin_wait.setSpecialValueText("（用积木默认）")
+        raw = item.get("after_wait")
+        self.spin_wait.setValue(float(raw) if raw is not None else -1.0)
+
+        self.box_missing = QComboBox()
+        self.box_missing.addItems([
+            "（用积木默认）", "retry · 找不到就失败", "skip · 跳过继续", "stop · 停下"])
+        missing = str(item.get("on_missing") or "")
+        self.box_missing.setCurrentIndex({"": 0, "retry": 1, "skip": 2, "stop": 3}.get(missing, 0))
+
+        self.edit_crop = QLineEdit(_rect_text(item.get("crop")))
+        self.edit_crop.setPlaceholderText("左,上,右,下 —— 留空 = 不裁")
+
+        self.edit_masks = QLineEdit(_masks_text(item.get("masks")))
+        self.edit_masks.setPlaceholderText("左,上,右,下; 左,上,右,下 —— 留空 = 不遮")
+
+        self.edit_when = QLineEdit(_match_text(item.get("when")))
+        self.edit_when.setPlaceholderText("条件，如 OCR:主界面 —— 不满足就整块跳过")
+
+        # --- 本次真正要覆盖的参数（engine 的 BlockCall.overrides） -----------
+        # 只列出这块积木里带 match 的步骤里能覆盖的键；动作类型永远不出现。
+        ovr = item.get("overrides") if isinstance(item.get("overrides"), dict) else {}
+        self.edit_ovr_text = QLineEdit(str(ovr.get("text") or ""))
+        self.edit_ovr_region = QLineEdit(_rect_text(ovr.get("region")))
+        self.edit_ovr_score = QLineEdit(
+            "" if ovr.get("score_min") in (None, "") else str(ovr.get("score_min")))
+        self.edit_ovr_timeout = QLineEdit(
+            "" if ovr.get("timeout") in (None, "") else str(ovr.get("timeout")))
+        self.chk_ovr_contains = QComboBox()
+        self.chk_ovr_contains.addItems(["（不改）", "包含即可", "必须完全相同"])
+        contains = ovr.get("contains")
+        self.chk_ovr_contains.setCurrentIndex(0 if contains is None else (1 if contains else 2))
+
+        cur_text = ""
+        cur_region = ""
+        for step in (self.block.steps if self.block else []):
+            if step.match is not None and step.match.by == "ocr":
+                cur_text = step.match.text
+                cur_region = _rect_text(step.match.region)
+                break
+        self.edit_ovr_text.setPlaceholderText(
+            f"留空 = 用积木默认「{cur_text}」" if cur_text else "留空 = 不覆盖")
+        self.edit_ovr_region.setPlaceholderText(
+            f"左,上,右,下 —— 留空 = 用积木默认{(' ' + cur_region) if cur_region else ''}")
+        self.edit_ovr_score.setPlaceholderText("0~1 —— 留空 = 用积木默认")
+        self.edit_ovr_timeout.setPlaceholderText("秒 —— 留空 = 用积木默认")
+
+        self.chk_disabled = QCheckBox("在本流程里临时禁用")
+
+        # --- 这块积木「这一次」到底能调什么 ---------------------------------
+        # 照引擎 blocks.OVERRIDABLE：wait 只有 seconds，tap 才有 text/region…
+        # 不按能力裁剪的话，「等待 N 秒」也会显示「本次识别文字」这种填了没用的行。
+        from .presets import describe_overridable
+
+        caps = describe_overridable(self.game, str(item.get("block") or ""))
+        self.edit_ovr_seconds = QLineEdit()
+        raw_seconds = ovr.get("seconds")
+        if raw_seconds is not None:
+            self.edit_ovr_seconds.setText(str(raw_seconds))
+        self.edit_ovr_seconds.setPlaceholderText("秒 —— 留空 = 用积木默认")
+
+        has_match = bool({"text", "region", "score_min", "contains"} & set(caps))
+        rows_added = 0
+        form.addRow("本流程里叫", self.edit_name)
+        if has_match:
+            form.addRow(_form_separator())
+        if "text" in caps:
+            form.addRow("<b>本次识别文字</b>", self.edit_ovr_text)
+            rows_added += 1
+        if "region" in caps:
+            form.addRow("<b>本次限定区域</b>", self.edit_ovr_region)
+            rows_added += 1
+        if "score_min" in caps:
+            form.addRow("本次置信度", self.edit_ovr_score)
+            rows_added += 1
+        if "contains" in caps:
+            form.addRow("匹配方式", self.chk_ovr_contains)
+            rows_added += 1
+        if "seconds" in caps:
+            form.addRow("<b>本次等待秒数</b>", self.edit_ovr_seconds)
+            rows_added += 1
+        if "timeout" in caps:
+            form.addRow("本次超时", self.edit_ovr_timeout)
+            rows_added += 1
+        form.addRow(_form_separator())
+        if "file" in caps:
+            form.addRow("产出文件名", self.edit_file)
+            rows_added += 1
+        if "after_wait" in caps:
+            form.addRow("点完等多久", self.spin_wait)
+            rows_added += 1
+        form.addRow("找不到时", self.box_missing)
+        if "crop" in caps:
+            form.addRow("裁切区域", self.edit_crop)
+            rows_added += 1
+        if "masks" in caps:
+            form.addRow("遮罩区域", self.edit_masks)
+            rows_added += 1
+        form.addRow("前置条件", self.edit_when)
+        form.addRow("", self.chk_disabled)
+        layout.addWidget(form_widget)
+
+        tip = QLabel(
+            "下面只列<b>这块积木这次真能调</b>的参数（按它的动作类型）："
+            "「等待」只能改秒数，「点击 / 检查」才能改识别文字和区域。"
+            "动作类型由积木定义，这里改不了。")
+        tip.setObjectName("Dim")
+        tip.setTextFormat(Qt.RichText)
+        tip.setWordWrap(True)
+        layout.addWidget(tip)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("保存")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def invalid_fields(self) -> list[str]:
+        """填了但格式不对的字段（保存前拦下来，不能静默丢弃）。"""
+        bad: list[str] = []
+        if self.edit_crop.text().strip() and _parse_rect(self.edit_crop.text()) is None:
+            bad.append("裁切区域")
+        if self.edit_masks.text().strip() and _parse_masks(self.edit_masks.text()) is None:
+            bad.append("遮罩区域")
+        if self.edit_when.text().strip() and _parse_match(self.edit_when.text()) is None:
+            bad.append("前置条件")
+        if self.edit_ovr_region.text().strip() and _parse_rect(self.edit_ovr_region.text()) is None:
+            bad.append("本次限定区域")
+        score = self.edit_ovr_score.text().strip()
+        if score:
+            try:
+                value = float(score)
+                if not 0 <= value <= 1:
+                    bad.append("本次置信度")
+            except ValueError:
+                bad.append("本次置信度")
+        timeout_text = self.edit_ovr_timeout.text().strip()
+        if timeout_text:
+            try:
+                value = float(timeout_text)
+                if not 0 < value <= 120:
+                    bad.append("本次超时")
+            except ValueError:
+                bad.append("本次超时")
+        seconds_text = self.edit_ovr_seconds.text().strip()
+        if seconds_text:
+            try:
+                value = float(seconds_text)
+                if not 0 < value <= 600:
+                    bad.append("本次等待秒数")
+            except ValueError:
+                bad.append("本次等待秒数")
+        return bad
+
+    def overrides_patch(self) -> dict:
+        """本次要覆盖的参数（engine 的 ``BlockCall.overrides``）。
+
+        只放真正填了的项；动作类型（action/steps）永远不出现——引擎会直接
+        拒绝，等于把积木换成另一种动作。
+        """
+        ovr: dict = {}
+        text = self.edit_ovr_text.text().strip()
+        if text:
+            ovr["text"] = text
+        region = _parse_rect(self.edit_ovr_region.text())
+        if region:
+            ovr["region"] = region
+        score = self.edit_ovr_score.text().strip()
+        if score:
+            try:
+                ovr["score_min"] = round(float(score), 3)
+            except ValueError:
+                pass
+        timeout_text = self.edit_ovr_timeout.text().strip()
+        if timeout_text:
+            try:
+                ovr["timeout"] = round(float(timeout_text), 3)
+            except ValueError:
+                pass
+        contains_index = self.chk_ovr_contains.currentIndex()
+        if contains_index:
+            ovr["contains"] = contains_index == 1
+        seconds_text = self.edit_ovr_seconds.text().strip()
+        if seconds_text:
+            try:
+                ovr["seconds"] = round(float(seconds_text), 3)
+            except ValueError:
+                pass
+        return ovr
+
+    def accept(self) -> None:  # noqa: D401 - Qt 槽函数
+        """保存前校验：格式不对就提示并留在对话框里。"""
+        bad = self.invalid_fields()
+        if bad:
+            hint = ""
+            QMessageBox.warning(
+                self, "格式不对",
+                "下面这些填了但格式认不出，请改好再保存（或清空表示不用）：\n\n· "
+                + "\n· ".join(bad)
+                + "\n\n<b>前置条件</b> 写 OCR:文字 或 coords:x,y\n"
+                  "<b>区域</b> 写 左,上,右,下（如 100,200,600,900）"
+                + hint)
+            return
+        super().accept()
+
+    def result_patch(self) -> dict:
+        """要写回流程项的字段（空值 = 删掉该覆盖，回落到积木默认）。"""
+        patch: dict = {}
+        name = self.edit_name.text().strip()
+        origin = self.block.label if self.block else ""
+        if name and name != origin:
+            patch["label"] = name
+        file_name = self.edit_file.text().strip()
+        if file_name:
+            patch["file"] = file_name
+        wait = float(self.spin_wait.value())
+        if wait >= 0:
+            patch["after_wait"] = round(wait, 3)
+        missing = ["", "retry", "skip", "stop"][self.box_missing.currentIndex()]
+        if missing:
+            patch["on_missing"] = missing
+        crop = _parse_rect(self.edit_crop.text())
+        if crop:
+            patch["crop"] = crop
+        masks = _parse_masks(self.edit_masks.text())
+        if masks:
+            patch["masks"] = masks
+        when = _parse_match(self.edit_when.text())
+        if when:
+            patch["when"] = when
+        ovr = self.overrides_patch()
+        if ovr:
+            patch["overrides"] = ovr
+        patch["disabled"] = bool(self.chk_disabled.isChecked())
+        return patch
+
+
+def _form_separator() -> QWidget:
+    """QFormLayout 里的整行分隔线（QFormLayout 没有 addSeparator）。"""
+    holder = QWidget()
+    box = QHBoxLayout(holder)
+    box.setContentsMargins(0, 4, 0, 4)
+    box.addWidget(Separator())
+    return holder
+
+
+def _rect_text(value) -> str:
+    if isinstance(value, (list, tuple)) and len(value) == 4:
+        return ",".join(str(int(v)) for v in value)
+    return ""
+
+
+def _masks_text(value) -> str:
+    if isinstance(value, list):
+        rows = [_rect_text(row) for row in value if _rect_text(row)]
+        return "; ".join(rows)
+    return ""
+
+
+def _match_text(value) -> str:
+    if not isinstance(value, dict):
+        return ""
+    by = str(value.get("by") or "")
+    if by == "ocr":
+        return f"OCR:{value.get('text', '')}"
+    if by == "coords":
+        return f"coords:{value.get('x', 0)},{value.get('y', 0)}"
+    return ""
+
+
+def _parse_rect(text: str):
+    """``左,上,右,下`` → ``[int, int, int, int]``；格式不对返回 None。"""
+    parts = [p.strip() for p in _normalise(text).split(",")]
+    if len(parts) != 4:
+        return None
+    try:
+        values = [int(float(p)) for p in parts]
+    except ValueError:
+        return None
+    if not (values[0] < values[2] and values[1] < values[3]):
+        return None
+    return values
+
+
+def _normalise(text: str) -> str:
+    """全角标点/空格统一成半角，用户从别处复制粘贴时也能认。"""
+    raw = str(text or "")
+    for full, half in (("：", ":"), ("，", ","), ("；", ";"), ("　", " "),
+                       ("（", "("), ("）", ")")):
+        raw = raw.replace(full, half)
+    return raw.strip()
+
+
+def _parse_masks(text: str):
+    rows = [_parse_rect(chunk) for chunk in _normalise(text).split(";") if chunk.strip()]
+    rows = [r for r in rows if r is not None]
+    return rows or None
+
+
+def _parse_match(text: str):
+    raw = _normalise(text)
+    if not raw:
+        return None
+    lowered = raw.lower()
+    if lowered.startswith("ocr:"):
+        body = raw.split(":", 1)[1].strip()
+        return Match(by="ocr", text=body).as_dict() if body else None
+    if lowered.startswith("coords:"):
+        body = raw.split(":", 1)[1].strip()
+        parts = [p.strip() for p in body.split(",")]
+        if len(parts) == 2:
+            try:
+                return Match(by="coords", x=int(float(parts[0])), y=int(float(parts[1]))).as_dict()
+            except ValueError:
+                return None
+    return None

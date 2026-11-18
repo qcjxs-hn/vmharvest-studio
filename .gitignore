@@ -1,0 +1,22 @@
+# --- 构建产物（可重新生成，绝不入库）---
+dist/
+build/
+*.spec
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# --- 临时调试脚本与截图（_t 下都是开发期产物）---
+_t/
+
+# --- 运行时数据 ---
+# data/studio.json 是用户的工作区配置（含游戏/流程/键位，属于本机状态）
+data/
+# 根目录这份是早期示例，正式的示例在 packaging/example-workspace.json
+/studio.json
+*.bak
+*.bak_*
+*.log
+
+# --- 推送产物 ---
+exports/

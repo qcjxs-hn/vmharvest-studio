@@ -1,0 +1,541 @@
+{
+  "schema": 3,
+  "saved": "2026-11-17 11:34:03",
+  "games": [
+    {
+      "_id": "4ced84de22",
+      "key": "mhxzx",
+      "name": "梦幻新诛仙：轻享",
+      "package": "com.pwrd.mzlite.laohu",
+      "activity": "com.pwrd.mzlite.LaunchActivity",
+      "width": 720,
+      "height": 1280,
+      "servers": [
+        "一梦诛仙",
+        "瑶光映雪"
+      ],
+      "fields": [],
+      "accent": "#7B61FF",
+      "icon": "⚔️",
+      "emulator": "mumu",
+      "note": "键位坐标来自 app 实测通过的 flow.json（bag_entry 672,474）",
+      "keys": [
+        {
+          "_id": "51660270ae",
+          "action": "menu_button",
+          "label": "主菜单按钮",
+          "key": "b",
+          "kind": "coords",
+          "x": 680,
+          "y": 460,
+          "note": "",
+          "color": "#5B8DEF"
+        },
+        {
+          "_id": "b62469a875",
+          "action": "bag_entry",
+          "label": "背包入口",
+          "key": "b",
+          "kind": "coords",
+          "x": 672,
+          "y": 474,
+          "note": "MuMu 里也可以按 B",
+          "color": "#22C55E"
+        },
+        {
+          "_id": "79d6321671",
+          "action": "pet_entry",
+          "label": "战宠入口",
+          "key": "p",
+          "kind": "coords",
+          "x": 369,
+          "y": 553,
+          "note": "MuMu 里也可以按 P",
+          "color": "#F59E0B"
+        },
+        {
+          "_id": "e5c0ef546e",
+          "action": "appearance_entry",
+          "label": "外观入口",
+          "key": "h",
+          "kind": "coords",
+          "x": 114,
+          "y": 785,
+          "note": "MuMu 里也可以按 H",
+          "color": "#EC4899"
+        },
+        {
+          "_id": "a0abe1fbb4",
+          "action": "welfare_entry",
+          "label": "福利入口",
+          "key": "b",
+          "kind": "coords",
+          "x": 366,
+          "y": 1123,
+          "note": "",
+          "color": "#06B6D4"
+        },
+        {
+          "_id": "5a79d71185",
+          "action": "main_back_button",
+          "label": "返回按钮",
+          "key": "b",
+          "kind": "coords",
+          "x": 60,
+          "y": 1230,
+          "note": "",
+          "color": "#A855F7"
+        },
+        {
+          "_id": "948d2cef4d",
+          "action": "esc",
+          "label": "关闭面板",
+          "key": "esc",
+          "kind": "key",
+          "x": 0,
+          "y": 0,
+          "note": "按 ESC 关面板（vmharvest 实测最快）",
+          "color": "#EF4444"
+        }
+      ],
+      "coord_keys": {
+        "main_back_arrow": [
+          60,
+          1230
+        ]
+      },
+      "steps": [],
+      "blocks": [
+        {
+          "key": "open_menu",
+          "label": "打开主菜单",
+          "icon": "☰",
+          "color": "#64748B",
+          "description": "先点出主菜单，后面的面板入口都在它上面",
+          "use": "",
+          "file": "",
+          "steps": [
+            {
+              "name": "开菜单",
+              "action": "tap",
+              "match": {
+                "by": "key",
+                "key": "menu_button"
+              },
+              "expect": {
+                "by": "ocr",
+                "text": "修仙道"
+              },
+              "when": {
+                "by": "ocr",
+                "text": "背包"
+              },
+              "timeout": 10.0,
+              "on_missing": "skip",
+              "after_wait": 1.5
+            }
+          ],
+          "_id": "471b487e3a"
+        },
+        {
+          "key": "open_bag",
+          "label": "背包",
+          "icon": "包",
+          "color": "#5B8DEF",
+          "description": "点主菜单上的「背包」并截图",
+          "use": "open_menu",
+          "file": "02_inventory.png",
+          "steps": [
+            {
+              "name": "点背包",
+              "action": "tap",
+              "match": {
+                "by": "key",
+                "key": "bag_entry"
+              },
+              "expect": {
+                "by": "ocr",
+                "text": "整理"
+              },
+              "when": {
+                "by": "ocr",
+                "text": "修仙道"
+              },
+              "timeout": 10.0,
+              "on_missing": "skip",
+              "after_wait": 2.5
+            }
+          ],
+          "_id": "072d511430",
+          "expect": {
+            "by": "ocr",
+            "text": "整理"
+          },
+          "when": {
+            "by": "ocr",
+            "text": "修仙道"
+          }
+        },
+        {
+          "key": "open_pets",
+          "label": "战宠",
+          "icon": "宠",
+          "color": "#22C55E",
+          "description": "点主菜单上的「战宠」并截图",
+          "use": "open_menu",
+          "file": "05_pets.png",
+          "steps": [
+            {
+              "name": "点战宠",
+              "action": "tap",
+              "match": {
+                "by": "key",
+                "key": "pet_entry"
+              },
+              "expect": {
+                "by": "ocr",
+                "text": "战宠"
+              },
+              "when": {
+                "by": "ocr",
+                "text": "修仙道"
+              },
+              "timeout": 10.0,
+              "on_missing": "skip",
+              "after_wait": 2.5
+            }
+          ],
+          "_id": "db294cc014",
+          "expect": {
+            "by": "ocr",
+            "text": "战宠"
+          },
+          "when": {
+            "by": "ocr",
+            "text": "修仙道"
+          }
+        },
+        {
+          "key": "open_appearance",
+          "label": "外观",
+          "icon": "衣",
+          "color": "#F59E0B",
+          "description": "点主菜单上的「外观」并截图",
+          "use": "open_menu",
+          "file": "07_appearance.png",
+          "steps": [
+            {
+              "name": "点外观",
+              "action": "tap",
+              "match": {
+                "by": "key",
+                "key": "appearance_entry"
+              },
+              "expect": {
+                "by": "ocr",
+                "text": "外观"
+              },
+              "when": {
+                "by": "ocr",
+                "text": "修仙道"
+              },
+              "timeout": 10.0,
+              "on_missing": "skip",
+              "after_wait": 2.5
+            }
+          ],
+          "_id": "505e989553",
+          "expect": {
+            "by": "ocr",
+            "text": "外观"
+          },
+          "when": {
+            "by": "ocr",
+            "text": "修仙道"
+          }
+        },
+        {
+          "key": "open_welfare",
+          "label": "福利",
+          "icon": "礼",
+          "color": "#EC4899",
+          "description": "点主菜单上的「福利」并截图",
+          "use": "open_menu",
+          "file": "12_welfare.png",
+          "steps": [
+            {
+              "name": "点福利",
+              "action": "tap",
+              "match": {
+                "by": "key",
+                "key": "welfare_entry"
+              },
+              "expect": {
+                "by": "ocr",
+                "text": "福利"
+              },
+              "when": {
+                "by": "ocr",
+                "text": "修仙道"
+              },
+              "timeout": 10.0,
+              "on_missing": "skip",
+              "after_wait": 2.5
+            }
+          ],
+          "_id": "22d8b22c89",
+          "expect": {
+            "by": "ocr",
+            "text": "福利"
+          },
+          "when": {
+            "by": "ocr",
+            "text": "修仙道"
+          }
+        },
+        {
+          "key": "back_to_main",
+          "label": "回到主界面",
+          "icon": "↩",
+          "color": "#64748B",
+          "description": "按 ESC 关闭面板（vmharvest 实测比点返回箭头快，也不怕坐标漂移）",
+          "use": "",
+          "file": "",
+          "steps": [
+            {
+              "name": "按 ESC 关闭",
+              "action": "tap",
+              "match": {
+                "by": "press",
+                "key": "esc"
+              },
+              "timeout": 10.0,
+              "on_missing": "skip",
+              "after_wait": 1.8
+            }
+          ],
+          "_id": "06282510d1",
+          "expect": {
+            "by": "ocr",
+            "text": "背包",
+            "region": [
+              600,
+              520,
+              719,
+              610
+            ]
+          }
+        }
+      ],
+      "flows": [
+        {
+          "key": "full",
+          "label": "完整（背包+战宠+外观+福利）",
+          "description": "@core 片段 + 福利",
+          "enabled": true,
+          "extends": "",
+          "color": "#7B61FF",
+          "items": [
+            {
+              "kind": "fragment",
+              "block": "@core",
+              "id": "f1c3a2be1a"
+            },
+            {
+              "kind": "block",
+              "block": "open_welfare",
+              "disabled": false,
+              "id": "c84ab8cef9"
+            },
+            {
+              "kind": "block",
+              "block": "back_to_main",
+              "disabled": false,
+              "id": "da8e75f6e9"
+            }
+          ],
+          "_id": "bde7c37188"
+        },
+        {
+          "key": "lite",
+          "label": "精简（背包+外观）",
+          "description": "只开两个面板",
+          "enabled": true,
+          "extends": "",
+          "color": "#22C55E",
+          "items": [
+            {
+              "kind": "block",
+              "block": "open_bag",
+              "disabled": false,
+              "id": "b83fff363f"
+            },
+            {
+              "kind": "block",
+              "block": "back_to_main",
+              "disabled": false,
+              "id": "8b956faeee"
+            },
+            {
+              "kind": "block",
+              "block": "open_appearance",
+              "disabled": false,
+              "id": "9265344556"
+            },
+            {
+              "kind": "block",
+              "block": "back_to_main",
+              "disabled": false,
+              "id": "f9dffa1bc6"
+            }
+          ],
+          "_id": "20189d669d"
+        },
+        {
+          "key": "appearance_only",
+          "label": "只要外观",
+          "description": "在精简基础上去掉背包",
+          "enabled": true,
+          "extends": "",
+          "color": "#F59E0B",
+          "items": [
+            {
+              "kind": "block",
+              "block": "open_bag",
+              "disabled": true,
+              "id": "eaa3952003"
+            },
+            {
+              "kind": "block",
+              "block": "back_to_main",
+              "disabled": true,
+              "id": "2070561f51"
+            },
+            {
+              "kind": "block",
+              "block": "open_appearance",
+              "id": "b06c4a9041"
+            },
+            {
+              "kind": "block",
+              "block": "back_to_main",
+              "id": "5e07970305"
+            }
+          ],
+          "_id": "d84cabc5fc"
+        }
+      ],
+      "fragments": {
+        "core": [
+          "open_bag",
+          "back_to_main",
+          "open_pets",
+          "back_to_main",
+          "open_appearance",
+          "back_to_main"
+        ]
+      },
+      "active_flow": "full",
+      "advance": [
+        {
+          "by": "ocr",
+          "text": "登录",
+          "region": [
+            250,
+            660,
+            470,
+            745
+          ]
+        },
+        {
+          "by": "ocr",
+          "text": "踏入仙途",
+          "region": [
+            150,
+            940,
+            570,
+            1080
+          ]
+        },
+        {
+          "by": "ocr",
+          "text": "再续仙缘",
+          "region": [
+            150,
+            940,
+            570,
+            1080
+          ]
+        }
+      ],
+      "dismiss": [],
+      "account": {},
+      "login": {},
+      "created": "2026-11-17 11:34:03",
+      "updated": "2026-11-17 11:34:03"
+    }
+  ],
+  "targets": [
+    {
+      "_id": "8b46f0097b",
+      "name": "本机模拟器",
+      "kind": "desktop",
+      "enabled": true,
+      "device_id": "pc-local",
+      "serial": "emulator-5554",
+      "window_title": "MuMu安卓设备-1",
+      "dispatch_url": "http://127.0.0.1:19000/internal/mobile",
+      "release_dir": "",
+      "publish_url": ""
+    },
+    {
+      "_id": "685247da24",
+      "name": "脚本热更（19010）",
+      "kind": "app",
+      "enabled": true,
+      "device_id": "mhxzx-phone-01",
+      "serial": "",
+      "window_title": "",
+      "dispatch_url": "http://10.132.1.26:19010",
+      "release_dir": "",
+      "publish_url": ""
+    },
+    {
+      "_id": "9df7d948b4",
+      "name": "云端调度器",
+      "kind": "dispatcher",
+      "enabled": true,
+      "device_id": "mhxzx-phone-01",
+      "serial": "emulator-5556",
+      "window_title": "",
+      "dispatch_url": "http://127.0.0.1:19000/internal/mobile",
+      "release_dir": "",
+      "publish_url": ""
+    },
+    {
+      "_id": "b4bd5790fd",
+      "name": "模拟器键位",
+      "kind": "emulator",
+      "enabled": true,
+      "device_id": "mumu-01",
+      "serial": "emulator-5554",
+      "window_title": "MuMu安卓设备-1",
+      "dispatch_url": "http://127.0.0.1:19000/internal/mobile",
+      "release_dir": "",
+      "publish_url": ""
+    }
+  ],
+  "settings": {
+    "adb_path": "adb",
+    "adb_port": 5037,
+    "ocr_url": "http://127.0.0.1:8000",
+    "ocr_provider": "service",
+    "hold_ms": 60,
+    "mode": "adb",
+    "output_root": "exports",
+    "dispatcher_url": "http://127.0.0.1:19000",
+    "vmharvest_dir": "E:\\deepseek\\vmharvest",
+    "auto_validate": true,
+    "theme": "midnight"
+  }
+}

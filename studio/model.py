@@ -1,0 +1,1574 @@
+"""vmharvest-studio 核心数据层。
+
+一份「工作区」= 用户所有配置的唯一真相来源：
+
+    workspace.json
+      ├─ games[]     游戏（一个游戏一份配置：包名、分辨率、按键、积木、流程）
+      │    ├─ keys[]      按键映射（动作名 → 键盘键 / 坐标）
+      │    ├─ steps[]     动作步骤
+      │    ├─ blocks[]    积木（可复用的动作组）
+      │    └─ flows[]     流程（积木的有序组合）
+      ├─ targets[]   推送目标（桌面 exe / 调度器 / 模拟器 / Android app）
+      └─ settings    全局设置（adb、OCR、调度器地址…）
+
+设计原则（与 vmharvest 保持一致）
+----------------------------------
+* **配置不是代码**：一切可改的东西都在 JSON 里，程序本身不含游戏知识。
+* **按键与流程分离**：换游戏只换按键表，流程结构通常不用动。
+* **推之前先校验**：校验失败绝不下发，避免把坏配置送到设备上。
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import shutil
+import tempfile
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Iterable, Sequence
+
+SCHEMA = 3
+
+# ---------------------------------------------------------------------------
+# 取值域：与 vmharvest/vmharvest/rules.py 严格对齐，导入导出不会丢字段
+# ---------------------------------------------------------------------------
+
+KEY_NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,47}")
+GAME_KEY_RE = re.compile(r"[a-z0-9_\-]{2,32}")
+PKG_RE = re.compile(r"[A-Za-z0-9_.]+")
+SHOT_RE = re.compile(r"[A-Za-z0-9_.\-]+\.png")
+#: 调度器（9004）对业务图的命名硬要求：数字前缀 + 小写字母数字下划线
+DELIVERY_SHOT_RE = re.compile(r"[0-9]{2}_[a-z0-9_]+\.png")
+
+ACTIONS = ("tap", "long_press", "shot", "swipe", "swipe_to", "scroll_shots",
+           "wait", "key", "input", "check", "navigate")
+MATCH_KINDS = ("ocr", "coords", "key", "press", "id")
+ON_MISSING = ("retry", "skip", "stop")
+DIRECTIONS = ("up", "down", "left", "right")
+NAMED_KEYS = ("back", "home", "enter", "del")
+MODES = ("adb", "key-post", "key-window", "auto", "readonly", "self", "accessibility")
+
+#: 动作的中文名与简短说明，GUI 的积木库与候选阶段都从这里取文案
+ACTION_LABELS: dict[str, tuple[str, str]] = {
+    "tap": ("点击 / 按键", "点坐标、按文字、按模拟器键位"),
+    "long_press": ("长按", "按住某个位置不放"),
+    "shot": ("截图", "截一张业务图，文件名进上报清单"),
+    "swipe": ("滑动", "从 A 划到 B"),
+    "swipe_to": ("定向滑动", "按方向滑一段距离"),
+    "scroll_shots": ("滚动连拍", "一边滚一边截，到底自动停"),
+    "wait": ("等待", "停顿固定秒数"),
+    "key": ("系统键", "按下 back / home / enter"),
+    "input": ("输入文字", "往输入框里打字"),
+    "check": ("检查", "只看不点：命中则继续，否则按 on_missing"),
+    "navigate": ("返回导航", "连按返回直到回到目标画面"),
+}
+
+MATCH_LABELS: dict[str, tuple[str, str]] = {
+    "press": ("模拟器键位", "按 MuMu 里配好的 B=背包 这类映射"),
+    "ocr": ("文字识别", "OCR 找到文字再点，最稳但最慢"),
+    "coords": ("屏幕坐标", "固定坐标点按，最快"),
+    "key": ("坐标键", "从坐标表里按键名取坐标"),
+    "id": ("控件 ID", "按 resource-id 找控件"),
+}
+
+#: match 里各定位方式独有的字段（切换定位方式时其它字段保留但导出时丢弃）
+_MATCH_FIELDS = {
+    "ocr": ("text", "contains", "region", "score_min"),
+    "coords": ("x", "y"),
+    "key": ("key",),
+    "press": ("key",),
+    "id": ("resource_id",),
+}
+_MATCH_COMMON = ("by", "region", "score_min")
+
+
+# ---------------------------------------------------------------------------
+# 基础工具
+# ---------------------------------------------------------------------------
+def new_id(prefix: str = "") -> str:
+    value = uuid.uuid4().hex[:10]
+    return f"{prefix}{value}" if prefix else value
+
+
+def _apply_item(items: list[dict[str, Any]], raw: Any) -> list[dict[str, Any]]:
+    """把一条流程项套用到 items 上，语义与 vmharvest ``FlowBook._apply`` 一致。
+
+    * ``{block, disabled: true}`` → 只把**同名**的那项标记为禁用（找不到就忽略）
+    * ``{remove: name}``          → 删掉该项
+    * ``{replace: {...}}``        → 替换同名项（找不到就追加）
+    * ``{action: ...}``           → 追加一个内联控制步骤
+    * 其它（字符串 / 片段引用）    → 追加
+    """
+    if isinstance(raw, str):
+        if raw.startswith("@"):
+            return [*items, {"kind": "fragment", "block": raw, "id": new_id()}]
+        return [*items, {"kind": "block", "block": raw, "disabled": False, "id": new_id()}]
+    if not isinstance(raw, dict):
+        return items
+    kind = raw.get("kind")
+    if kind == "fragment" or (kind == "block" and str(raw.get("block", "")).startswith("@")):
+        return [*items, {**raw, "kind": "fragment", "id": raw.get("id") or new_id()}]
+    if raw.get("disabled") is True and kind in (None, "block"):
+        target = str(raw.get("block") or "")
+        for index, item in enumerate(items):
+            if item.get("kind", "block") == "block" and item.get("block") == target:
+                items[index] = {**item, "disabled": True}
+                break
+        return items
+    if "remove" in raw:
+        target = str(raw["remove"])
+        return [i for i in items if not (i.get("kind", "block") == "block" and i.get("block") == target)]
+    if "replace" in raw:
+        call = raw["replace"]
+        name = str(call.get("block") if isinstance(call, dict) else call).lstrip("@")
+        for index, item in enumerate(items):
+            if item.get("block") == name:
+                items[index] = {"kind": "block", "block": name,
+                                "disabled": bool(call.get("disabled")) if isinstance(call, dict) else False,
+                                "id": item.get("id") or new_id()}
+                return items
+        return [*items, {"kind": "block", "block": name, "disabled": False, "id": new_id()}]
+    if raw.get("action"):
+        return [*items, {"kind": "step", "step": dict(raw), "id": new_id()}]
+    return [*items, {**raw, "kind": "block", "id": raw.get("id") or new_id()}]
+
+
+def now_iso() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def slugify(text: str, fallback: str = "item") -> str:
+    """把任意文字变成合法的 key（小写字母数字下划线）。"""
+    raw = str(text or "").strip().lower()
+    raw = re.sub(r"[^a-z0-9_]+", "_", raw)
+    raw = re.sub(r"_+", "_", raw).strip("_")
+    if not raw:
+        raw = fallback
+    if not raw[0].isalpha():
+        raw = f"{fallback}_{raw}"
+    return raw[:48]
+
+
+def unique_key(base: str, taken: Iterable[str]) -> str:
+    taken_set = set(taken)
+    if base not in taken_set:
+        return base
+    index = 2
+    while f"{base}_{index}" in taken_set:
+        index += 1
+    return f"{base}_{index}"
+
+
+class ValidationError(ValueError):
+    """校验错误：每条带出错位置，GUI 可直接拿来高亮。"""
+
+    def __init__(self, message: str, where: str = "") -> None:
+        self.where = where
+        super().__init__(f"{where}：{message}" if where else message)
+
+
+@dataclass
+class Issue:
+    """一条校验问题。level: error 会阻止推送，warn 只提示。"""
+
+    level: str
+    where: str
+    message: str
+    hint: str = ""
+
+    def as_dict(self) -> dict[str, str]:
+        return {"level": self.level, "where": self.where,
+                "message": self.message, "hint": self.hint}
+
+
+# ---------------------------------------------------------------------------
+# 数据模型（统一用 dataclass + as_dict / from_dict，便于原子写入和迁移）
+# ---------------------------------------------------------------------------
+@dataclass
+class Match:
+    """定位方式。只保留 ``by`` 对应分支的字段，其它字段原样保存避免来回丢数据。"""
+
+    by: str = "press"
+    text: str = ""
+    contains: bool = True
+    region: list[int] | None = None
+    score_min: float = 0.6
+    x: int | None = None
+    y: int | None = None
+    resource_id: str = ""
+    key: str = ""
+    #: 原脚本里的 ``"//"`` 注释（导入别人的脚本时保留）
+    comment: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {"by": self.by}
+        if self.by == "ocr":
+            data["text"] = self.text
+            if not self.contains:
+                data["contains"] = False
+            if self.region:
+                data["region"] = list(self.region)
+            if abs(self.score_min - 0.6) > 1e-6:
+                data["score_min"] = round(float(self.score_min), 3)
+        elif self.by == "coords":
+            data["x"] = int(self.x or 0)
+            data["y"] = int(self.y or 0)
+            if self.region:
+                data["region"] = list(self.region)
+        elif self.by in ("key", "press"):
+            data["key"] = self.key
+            if self.region:
+                data["region"] = list(self.region)
+        elif self.by == "id":
+            data["resource_id"] = self.resource_id
+            if self.region:
+                data["region"] = list(self.region)
+        return data
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> "Match":
+        if isinstance(raw, str):
+            return cls(by="ocr", text=raw)
+        raw = dict(raw or {})
+        region = raw.get("region")
+        return cls(
+            by=str(raw.get("by") or "ocr"),
+            text=str(raw.get("text") or ""),
+            contains=bool(raw.get("contains", True)),
+            region=[int(v) for v in region] if isinstance(region, (list, tuple)) and len(region) == 4 else None,
+            score_min=float(raw.get("score_min", 0.6) or 0.6),
+            x=int(raw["x"]) if raw.get("x") is not None else None,
+            y=int(raw["y"]) if raw.get("y") is not None else None,
+            resource_id=str(raw.get("resource_id") or ""),
+            key=str(raw.get("key") or ""),
+            comment=str(raw.get("//") or ""),
+        )
+
+    @classmethod
+    def wrapped(cls, raw: Any) -> "Match":
+        """读取 ``advance`` 里的一项：``{"//": 说明, "match": {...}}`` 或裸 match。"""
+        if isinstance(raw, dict) and isinstance(raw.get("match"), dict):
+            match = cls.from_dict(raw["match"])
+            match.comment = str(raw.get("//") or raw.get("comment") or "")
+            return match
+        return cls.from_dict(raw)
+
+    def summary(self, key_labels: dict[str, str] | None = None) -> str:
+        """一句话描述，用于流程卡片与校验提示。"""
+        if self.by == "press":
+            label = (key_labels or {}).get(self.key) or self.key
+            return f"键位 {self.key.upper()}" + (f"（{label}）" if label != self.key else "")
+        if self.by == "key":
+            return f"坐标键 {self.key}"
+        if self.by == "coords":
+            return f"坐标 ({self.x},{self.y})"
+        if self.by == "id":
+            short = self.resource_id.rsplit("/", 1)[-1]
+            return f"控件 {short}"
+        region = f" @{self.region}" if self.region else ""
+        return f"文字「{self.text}」{region}"
+
+    def validate(self, where: str, issues: list[Issue]) -> None:
+        if self.by not in MATCH_KINDS:
+            issues.append(Issue("error", where, f"定位方式 {self.by!r} 不支持",
+                                f"可选：{' / '.join(MATCH_KINDS)}"))
+            return
+        if self.by == "ocr":
+            if not self.text.strip():
+                issues.append(Issue("error", where, "文字定位没有填文字"))
+            if not 0 <= self.score_min <= 1:
+                issues.append(Issue("error", where, "置信度需在 0~1"))
+        elif self.by == "coords":
+            if self.x is None or self.y is None or self.x < 0 or self.y < 0:
+                issues.append(Issue("error", where, "坐标必须是非负整数"))
+        elif self.by in ("key", "press"):
+            if not KEY_NAME_RE.fullmatch(self.key or ""):
+                issues.append(Issue("error", where, f"键名不合法：{self.key!r}",
+                                    "小写字母开头，仅 a-z 0-9 _"))
+        elif self.by == "id":
+            if not self.resource_id.strip():
+                issues.append(Issue("error", where, "控件 ID 不能为空"))
+        if self.region and len(self.region) == 4:
+            left, top, right, bottom = self.region
+            if not (left < right and top < bottom):
+                issues.append(Issue("error", where, "区域需要 left<right 且 top<bottom"))
+
+
+@dataclass
+class Step:
+    """一步动作。字段与 vmharvest 的 Step 一一对应。"""
+
+    id: str = field(default_factory=lambda: new_id())
+    name: str = ""
+    action: str = "tap"
+    match: Match | None = None
+    expect: Match | None = None
+    when: Match | None = None
+    from_point: list[int] | None = None
+    to_point: list[int] | None = None
+    duration_ms: int = 300
+    text: str = ""
+    key: str = "back"
+    seconds: float = 1.0
+    file: str = ""
+    masks: list[list[int]] = field(default_factory=list)
+    crop: list[int] | None = None
+    timeout: float = 10.0
+    retries: int = 3
+    after_wait: float = 0.5
+    on_missing: str = "retry"
+    reason: str = ""
+    jitter: int = 0
+    #: 相对匹配到的文字框中心的位移 ``[dx, dy]``，语义与引擎 ``Step.offset`` 一致。
+    #: 用于点「文字旁边那个 OCR 认不出的控件」——典型是协议复选框的方框：
+    #: 文字能识别，方框认不出，就按文字定位再往左挪一点。
+    offset: list[int] | None = None
+    direction: str = "up"
+    distance: float = 0.5
+    nav_keys: list[str] = field(default_factory=lambda: ["back"])
+    max_steps: int = 4
+    scroll_max: int = 4
+    scroll_same: int = 2
+    #: 原脚本里写的 ``"//"`` 注释，原样保留（导入别人的脚本时别丢信息）
+    comment: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {"name": self.name or self.action, "action": self.action}
+        if self.match is not None:
+            data["match"] = self.match.as_dict()
+        if self.expect is not None:
+            data["expect"] = self.expect.as_dict()
+        if self.when is not None:
+            data["when"] = self.when.as_dict()
+        if self.action in ("swipe", "scroll_shots"):
+            data["from"] = list(self.from_point or [0, 0])
+            data["to"] = list(self.to_point or [0, 0])
+        if self.action == "scroll_shots":
+            data["file"] = self.file or f"{slugify(self.name, 'shot')}_{{n}}.png"
+            data["max"] = int(self.scroll_max)
+            data["same"] = int(self.scroll_same)
+            data["duration_ms"] = int(self.duration_ms)
+        if self.action == "swipe_to":
+            data["direction"] = self.direction
+            data["distance"] = round(float(self.distance), 3)
+            data["duration_ms"] = int(self.duration_ms)
+        if self.action == "swipe":
+            data["duration_ms"] = int(self.duration_ms)
+        if self.action == "input":
+            data["text"] = self.text
+        if self.action == "key":
+            data["key"] = self.key
+        if self.action == "navigate":
+            data["keys"] = list(self.nav_keys)
+            data["max_steps"] = int(self.max_steps)
+        if self.action == "wait":
+            data["seconds"] = round(float(self.seconds), 3)
+        if self.action == "shot":
+            data["file"] = self.file or f"{slugify(self.name, 'shot')}.png"
+            if self.masks:
+                data["masks"] = [list(m) for m in self.masks]
+            if self.crop:
+                data["crop"] = list(self.crop)
+        if self.action == "stop":
+            data["reason"] = self.reason
+        # timeout 是 vmharvest 的必填字段（默认 10.0），这里一律写出来，
+        # 这样别人读到的脚本字段完整、和我们读回去的结果完全一样。
+        data["timeout"] = round(float(self.timeout), 3)
+        if self.on_missing != "retry":
+            data["on_missing"] = self.on_missing
+        if self.retries != 3:
+            data["retries"] = int(self.retries)
+        if abs(self.after_wait - 0.5) > 1e-6:
+            data["after_wait"] = round(float(self.after_wait), 3)
+        if self.jitter:
+            data["jitter"] = int(self.jitter)
+        if self.offset:
+            data["offset"] = [int(self.offset[0]), int(self.offset[1])]
+        if self.comment:
+            data["//"] = self.comment
+        return data
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "Step":
+        raw = dict(raw or {})
+        step = cls(
+            name=str(raw.get("name") or raw.get("action") or "步骤"),
+            action=str(raw.get("action") or "tap"),
+        )
+        if "match" in raw:
+            step.match = Match.from_dict(raw["match"])
+        if "expect" in raw:
+            step.expect = Match.from_dict(raw["expect"])
+        if "when" in raw:
+            step.when = Match.from_dict(raw["when"])
+        if "from" in raw:
+            step.from_point = [int(v) for v in raw["from"]][:2]
+        if "to" in raw:
+            step.to_point = [int(v) for v in raw["to"]][:2]
+        step.duration_ms = int(raw.get("duration_ms", 300))
+        step.text = str(raw.get("text") or "")
+        step.key = str(raw.get("key") or "back")
+        step.seconds = float(raw.get("seconds", 1.0))
+        step.file = str(raw.get("file") or "")
+        step.masks = [[int(v) for v in row] for row in raw.get("masks", []) if isinstance(row, (list, tuple))]
+        if raw.get("crop"):
+            step.crop = [int(v) for v in raw["crop"]]
+        step.timeout = float(raw.get("timeout", 10.0))
+        step.retries = int(raw.get("retries", 3))
+        step.after_wait = float(raw.get("after_wait", 0.5))
+        step.on_missing = str(raw.get("on_missing", "retry"))
+        step.reason = str(raw.get("reason") or "")
+        step.jitter = int(raw.get("jitter", 0))
+        raw_offset = raw.get("offset")
+        if isinstance(raw_offset, (list, tuple)) and len(raw_offset) == 2:
+            step.offset = [int(raw_offset[0]), int(raw_offset[1])]
+        step.direction = str(raw.get("direction") or "up")
+        step.distance = float(raw.get("distance", 0.5))
+        if isinstance(raw.get("keys"), list):
+            step.nav_keys = [str(v) for v in raw["keys"]]
+        step.max_steps = int(raw.get("max_steps", 4))
+        step.scroll_max = int(raw.get("max", 4))
+        step.scroll_same = int(raw.get("same", 2))
+        step.comment = str(raw.get("//") or "")
+        return step
+
+    def validate(self, where: str, issues: list[Issue]) -> None:
+        if not self.name.strip():
+            issues.append(Issue("error", where, "步骤没有名字"))
+        if self.action not in ACTIONS and self.action != "stop":
+            issues.append(Issue("error", where, f"动作 {self.action!r} 不支持",
+                                f"可选：{' / '.join(ACTIONS)}"))
+            return
+        if self.on_missing not in ON_MISSING:
+            issues.append(Issue("error", where, f"on_missing={self.on_missing!r} 不支持"))
+        if self.action in ("tap", "long_press", "shot", "check", "stop") and self.match is None:
+            issues.append(Issue("error", where, f"{ACTION_LABELS.get(self.action, (self.action,))[0]} 缺少定位方式"))
+        if self.match is not None:
+            self.match.validate(where, issues)
+        if self.expect is not None:
+            self.expect.validate(f"{where}（完成判定）", issues)
+        if self.action == "swipe" and (not self.from_point or not self.to_point):
+            issues.append(Issue("error", where, "滑动需要起点和终点"))
+        if self.action == "wait" and not 0 < self.seconds <= 600:
+            issues.append(Issue("error", where, "等待秒数需在 0~600"))
+        if self.action == "shot" and self.file and not SHOT_RE.fullmatch(self.file):
+            issues.append(Issue("error", where, f"截图文件名不合法：{self.file}",
+                                "只能字母数字和 _ . -，必须以 .png 结尾"))
+        if self.action == "scroll_shots":
+            if "{n}" not in (self.file or ""):
+                issues.append(Issue("error", where, "滚动连拍的文件名需要 {n} 占位"))
+            if not 1 <= self.scroll_max <= 20:
+                issues.append(Issue("error", where, "滚动连拍 max 需在 1~20"))
+            if not 1 <= self.scroll_same <= self.scroll_max:
+                issues.append(Issue("error", where, f"连续相同张数需在 1~{self.scroll_max}"))
+        if self.action == "swipe_to":
+            if self.direction not in DIRECTIONS:
+                issues.append(Issue("error", where, f"方向 {self.direction!r} 不支持"))
+            if not 0.05 <= self.distance <= 0.95:
+                issues.append(Issue("error", where, "滑动距离需在 0.05~0.95"))
+        if not 0 <= self.jitter <= 40:
+            issues.append(Issue("error", where, "随机抖动需在 0~40"))
+        if self.offset is not None:
+            if (not isinstance(self.offset, (list, tuple)) or len(self.offset) != 2):
+                issues.append(Issue("error", where, "相对位移必须是 [dx, dy] 两个整数"))
+            else:
+                try:
+                    dx, dy = int(self.offset[0]), int(self.offset[1])
+                except (TypeError, ValueError):
+                    issues.append(Issue("error", where, "相对位移必须是整数"))
+                else:
+                    if abs(dx) > 2000 or abs(dy) > 2000:
+                        issues.append(Issue("error", where, "相对位移超出合理范围",
+                                            "偏移是以像素为单位的，通常几十到几百"))
+                    elif (dx, dy) == (0, 0):
+                        issues.append(Issue("warn", where, "相对位移是 [0,0]，等于没写"))
+        if not 0 < self.timeout <= 120:
+            issues.append(Issue("error", where, "超时需在 0~120 秒"))
+
+
+@dataclass
+class Block:
+    """积木：可复用的动作组。"""
+
+    id: str = field(default_factory=lambda: new_id())
+    key: str = "block"
+    label: str = ""
+    icon: str = "▶"
+    color: str = "#5B8DEF"
+    steps: list[Step] = field(default_factory=list)
+    file: str = ""
+    expect: Match | None = None
+    when: Match | None = None
+    use: str = ""
+    description: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "key": self.key, "label": self.label or self.key, "icon": self.icon,
+            "color": self.color, "description": self.description,
+            "use": self.use, "file": self.file,
+            "steps": [s.as_dict() for s in self.steps],
+            "_id": self.id,
+        }
+        if self.expect is not None:
+            data["expect"] = self.expect.as_dict()
+        if self.when is not None:
+            data["when"] = self.when.as_dict()
+        return data
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "Block":
+        return cls(
+            id=str(raw.get("_id") or new_id()),
+            key=str(raw.get("key") or "block"),
+            label=str(raw.get("label") or raw.get("key") or ""),            icon=str(raw.get("icon") or "▶"),
+            color=str(raw.get("color") or "#5B8DEF"),
+            steps=[Step.from_dict(s) for s in raw.get("steps", [])],
+            file=str(raw.get("file") or ""),
+            expect=Match.from_dict(raw["expect"]) if raw.get("expect") else None,
+            # flow.json 里页面前置条件叫 requires，内部叫 when
+            when=Match.from_dict(raw.get("requires") or raw["when"])
+            if (raw.get("requires") or raw.get("when")) else None,
+            use=str(raw.get("use") or ""),
+            description=str(raw.get("description") or ""),
+        )
+
+    def validate(self, where: str, issues: list[Issue], all_keys: set[str]) -> None:
+        if not KEY_NAME_RE.fullmatch(self.key or ""):
+            issues.append(Issue("error", where, f"积木 key 不合法：{self.key!r}",
+                                "小写字母开头，仅 a-z 0-9 _"))
+        if self.file and not SHOT_RE.fullmatch(self.file):
+            issues.append(Issue("error", where, f"产出文件名不合法：{self.file}"))
+        if self.use and self.use not in all_keys:
+            issues.append(Issue("error", where, f"引用了不存在的积木：{self.use}"))
+        for index, step in enumerate(self.steps):
+            step.validate(f"{where} · 步骤 {index + 1}", issues)
+        if self.expect is not None:
+            self.expect.validate(f"{where}（完成判定）", issues)
+
+
+@dataclass
+class Flow:
+    """流程：积木的有序组合。items 里每项要么是积木引用，要么是内联控制步骤。"""
+
+    id: str = field(default_factory=lambda: new_id())
+    key: str = "flow"
+    label: str = ""
+    description: str = ""
+    enabled: bool = True
+    items: list[dict[str, Any]] = field(default_factory=list)
+    #: extends：继承另一个流程（原样透传；本应用里编辑 items 就是最终结果）
+    extends: str = ""
+    #: 该流程产出的业务图文件名（按出现顺序推导，可在 GUI 里看）
+    color: str = "#7B61FF"
+
+    def block_keys(self) -> list[str]:
+        return [str(i.get("block")) for i in self.items if i.get("kind") == "block"]
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"key": self.key, "label": self.label or self.key,
+                "description": self.description, "enabled": self.enabled,
+                "extends": self.extends,
+                "color": self.color, "items": copy.deepcopy(self.items), "_id": self.id}
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "Flow":
+        items = []
+        for item in raw.get("items", []):
+            if isinstance(item, str):
+                # 原始写法：'@片段' 或积木名
+                items.append({"kind": "fragment" if item.startswith("@") else "block",
+                              "block": item, "disabled": False, "id": new_id()})
+                continue
+            if not isinstance(item, dict):
+                continue
+            entry = dict(item)
+            entry.setdefault("id", new_id())
+            entry.setdefault("kind", "block")
+            items.append(entry)
+        return cls(
+            id=str(raw.get("_id") or new_id()),
+            key=str(raw.get("key") or "flow"),
+            label=str(raw.get("label") or raw.get("key") or ""),
+            description=str(raw.get("description") or ""),
+            enabled=bool(raw.get("enabled", True)),
+            items=items,
+            extends=str(raw.get("extends") or ""),
+            color=str(raw.get("color") or "#7B61FF"),
+        )
+
+    def validate(self, where: str, issues: list[Issue], block_keys: set[str]) -> None:
+        if not KEY_NAME_RE.fullmatch(self.key or ""):
+            issues.append(Issue("error", where, f"流程 key 不合法：{self.key!r}"))
+        active = [i for i in self.items if not i.get("disabled")]
+        if self.enabled and not active:
+            issues.append(Issue("error", where, "流程里没有启用的项目", "从左侧积木库拖一块进来"))
+        for index, item in enumerate(self.items):
+            if item.get("kind") != "block":
+                continue
+            if item.get("block") not in block_keys:
+                issues.append(Issue("error", f"{where} · 第 {index + 1} 项",
+                                    f"引用了不存在的积木：{item.get('block')}"))
+
+
+@dataclass
+class OcrSetting:
+    """OCR 模式：写进 ``flow.json`` 的 ``ocr`` 段，推一次就生效。
+
+    契约（与 vmharvest-agent-pc 的 ``ocr.py::OcrSettings.from_flow`` 对齐）::
+
+        "ocr": {
+          "mode": "builtin",              // builtin | remote | off
+          "remote_url": "http://127.0.0.1:8000",
+          "timeout_ms": 30000,
+          "min_score": 0.5
+        }
+
+    * ``builtin`` —— 软件内置（exe/app 自带模型，完全离线）
+    * ``remote``  —— 调远程 HTTP 服务（多台设备共用一份，省内存）
+    * ``off``     —— 不做识别
+
+    exe 和 app **都**认这个段；本地配置里的 ocr_url 只作为 remote 的兜底地址。
+    """
+
+    mode: str = "remote"
+    remote_url: str = "http://127.0.0.1:8000"
+    timeout_ms: int = 30000
+    min_score: float = 0.5
+
+    #: 与 vmharvest-agent-pc 的 ``ocr.MODES`` 保持一致（含 auto）
+    MODES = ("auto", "builtin", "remote", "off")
+    LABELS = {
+        "auto": "自动（远程优先，内置兜底）",
+        "builtin": "软件内置（离线）",
+        "remote": "远程服务",
+        "off": "关闭",
+    }
+
+    def as_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {"mode": self.mode}
+        # 地址总是保留：切到 builtin 只是为了不调它，切回来时不该丢配置
+        data["remote_url"] = self.remote_url
+        data["timeout_ms"] = int(self.timeout_ms)
+        data["min_score"] = round(float(self.min_score), 3)
+        return data
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> "OcrSetting":
+        raw = raw if isinstance(raw, dict) else {}
+        mode = str(raw.get("mode") or "").strip().lower()
+        if mode not in cls.MODES:
+            # 兼容 {"enabled": true} 这种简写
+            if isinstance(raw.get("enabled"), bool):
+                mode = "builtin" if raw["enabled"] else "off"
+            else:
+                mode = "remote"
+        try:
+            timeout_ms = max(1000, int(raw.get("timeout_ms") or 30000))
+        except (TypeError, ValueError):
+            timeout_ms = 30000
+        try:
+            min_score = min(1.0, max(0.0, float(raw.get("min_score") or 0.0)))
+        except (TypeError, ValueError):
+            min_score = 0.5
+        return cls(
+            mode=mode,
+            remote_url=str(raw.get("remote_url") or "http://127.0.0.1:8000").rstrip("/"),
+            timeout_ms=timeout_ms,
+            min_score=min_score,
+        )
+
+    def validate(self, issues: list[Issue], where: str = "OCR") -> None:
+        if self.mode not in self.MODES:
+            issues.append(Issue("error", where, f"OCR 模式 {self.mode!r} 不支持",
+                                "可选：auto / builtin / remote / off"))
+            return
+        if self.mode in ("remote", "auto") and not self.remote_url.strip():
+            issues.append(Issue("error", where,
+                                f"{self.LABELS[self.mode]} 模式必须填远程服务地址"))
+        if self.mode == "off":
+            issues.append(Issue("warn", where,
+                                "OCR 已关闭：靠文字判定的步骤（到没到那一页、关哪个弹窗）会失效"))
+        if not 1000 <= self.timeout_ms <= 120000:
+            issues.append(Issue("error", where, "OCR 超时需在 1000~120000 毫秒"))
+
+
+@dataclass
+class KeyBinding:
+    """按键映射的一行：屏幕坐标（写进 flow.json 的 ``keymap``），或纯键盘键。
+
+    协议（script-sync-protocol v1 / handoff）规定键位就是 ``keymap``：
+    ``{"bag_entry": [672, 474]}``——坐标。所以这里的一行默认是坐标；
+    ``kind="key"`` 只是给人看的备注，推送时**不会**写进 keymap（它没有坐标）。
+    """
+
+    id: str = field(default_factory=lambda: new_id())
+    action: str = "bag_entry"
+    label: str = "背包入口"
+    key: str = "b"             # 模拟器里绑的键盘键（备注用）
+    kind: str = "coords"       # coords（进 keymap）| key（仅备注）
+    x: int = 0
+    y: int = 0
+    note: str = ""
+    color: str = "#5B8DEF"
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"_id": self.id, "action": self.action, "label": self.label,
+                "key": self.key, "kind": self.kind, "x": self.x, "y": self.y,
+                "note": self.note, "color": self.color}
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "KeyBinding":
+        return cls(
+            id=str(raw.get("_id") or new_id()),
+            action=str(raw.get("action") or "action"),
+            label=str(raw.get("label") or raw.get("action") or ""),
+            key=str(raw.get("key") or ""),
+            kind=str(raw.get("kind") or "coords"),
+            x=int(raw.get("x") or 0),
+            y=int(raw.get("y") or 0),
+            note=str(raw.get("note") or ""),
+            color=str(raw.get("color") or "#5B8DEF"),
+        )
+
+    @property
+    def display(self) -> str:
+        if self.kind == "coords":
+            return f"({self.x},{self.y})"
+        return (self.key or "?").upper()
+
+    def validate(self, where: str, issues: list[Issue], width: int = 0, height: int = 0) -> None:
+        if not KEY_NAME_RE.fullmatch(self.action or ""):
+            issues.append(Issue("error", where, f"键位名不合法：{self.action!r}",
+                                "小写字母开头，仅 a-z 0-9 _"))
+        if self.kind == "key":
+            good = len(self.key) == 1 or self.key.lower() in ("back", "home", "enter", "del", "esc")
+            if not good:
+                issues.append(Issue("error", where, f"按键值不合法：{self.key!r}",
+                                    "写单字符如 b，或 back/home/enter/del/esc"))
+            return
+        if self.x < 0 or self.y < 0:
+            issues.append(Issue("error", where, "坐标不能为负"))
+        elif width and height and (self.x > width or self.y > height):
+            issues.append(Issue("error", where,
+                                f"坐标 ({self.x},{self.y}) 超出了画面 {width}×{height}"))
+
+
+@dataclass
+class Game:
+    """一个游戏的完整配置。"""
+
+    id: str = field(default_factory=lambda: new_id())
+    key: str = "game"
+    name: str = "新游戏"
+    package: str = "com.example.game"
+    activity: str = ""
+    width: int = 720
+    height: int = 1280
+    servers: list[str] = field(default_factory=list)
+    #: game.fields：任务里要填的字段（区服/角色名…），原样保留
+    fields: list[dict[str, Any]] = field(default_factory=list)
+    accent: str = "#5B8DEF"
+    icon: str = "🎮"
+    emulator: str = "mumu"
+    note: str = ""
+    keys: list[KeyBinding] = field(default_factory=list)
+    coord_keys: dict[str, list[int]] = field(default_factory=dict)
+    steps: list[Step] = field(default_factory=list)
+    blocks: list[Block] = field(default_factory=list)
+    flows: list[Flow] = field(default_factory=list)
+    #: 片段：可复用的积木序列，流程里用 "@名字" 引用（协议里的 fragments）
+    fragments: dict[str, list[Any]] = field(default_factory=dict)
+    active_flow: str = ""
+    advance: list[Match] = field(default_factory=list)
+    dismiss: list[dict[str, Any]] = field(default_factory=list)
+    #: 多账号：怎么看当前账号、怎么切换（解析后原样写回 flow.json）
+    account: dict[str, Any] = field(default_factory=dict)
+    #: 登录段（解析后原样写回 flow.json）
+    login: dict[str, Any] = field(default_factory=dict)
+    #: OCR 模式（写进 flow.json 的 ocr 段；None = 不写，让客户端用本地配置）
+    ocr: "OcrSetting | None" = field(default_factory=OcrSetting)
+    created: str = field(default_factory=now_iso)
+    updated: str = field(default_factory=now_iso)
+
+    # --- 查询 ---------------------------------------------------------
+    def key_labels(self) -> dict[str, str]:
+        return {k.action: k.label for k in self.keys}
+
+    def key_options(self) -> list[str]:
+        return [k.action for k in self.keys]
+
+    def press_keys(self) -> dict[str, str]:
+        """能当键盘键用的（kind=key）。"""
+        return {k.action: k.key for k in self.keys if k.kind == "key"}
+
+    def keymap_coords(self) -> dict[str, list[int]]:
+        """写进 flow.json 的 ``keymap``：键位名 → 坐标。"""
+        coords = {k.action: [int(k.x), int(k.y)] for k in self.keys if k.kind == "coords"}
+        # 坐标表里手动加的也算，但不覆盖同名键位
+        for name, value in self.coord_keys.items():
+            coords.setdefault(name, [int(value[0]), int(value[1])])
+        return coords
+
+    def block_by_key(self, key: str) -> Block | None:
+        return next((b for b in self.blocks if b.key == key), None)
+
+    def block_by_id(self, ident: str) -> Block | None:
+        return next((b for b in self.blocks if b.id == ident), None)
+
+    def flow_by_key(self, key: str) -> Flow | None:
+        return next((f for f in self.flows if f.key == key), None)
+
+    def flow_by_id(self, ident: str) -> Flow | None:
+        return next((f for f in self.flows if f.id == ident), None)
+
+    def active(self) -> Flow | None:
+        return self.flow_by_key(self.active_flow) or (self.flows[0] if self.flows else None)
+
+    def resolved_items(self, flow: Flow) -> list[dict[str, Any]]:
+        """把流程展开成积木项：先套 ``extends``，再展开 ``"@片段"``。
+
+        顺序必须和 vmharvest 一致（``flows.py::_build`` → ``_apply``）：
+        先拿父流程的 items，再按顺序套用本流程自己的 ``blocks`` 列表——其中
+        ``{block, disabled:true}`` **只把同名的那一项标记为禁用**，不新增项。
+        所以「只要外观」写成 extends=lite + 禁用 open_bag 之后，back_to_main
+        仍然在（否则外观面板关不掉）。
+
+        片段里可以再引用片段，做一次性展开；找不到的原样保留（校验会报错）。
+        """
+        base: list[dict[str, Any]] = []
+        seen_extends: set[str] = set()
+
+        def pull(name: str) -> list[dict[str, Any]]:
+            parent = self.flow_by_key(name)
+            if parent is None or name in seen_extends:
+                return []
+            seen_extends.add(name)
+            items = pull(parent.extends) if parent.extends else []
+            items = [dict(i) for i in items]
+            for raw in parent.items:
+                items = _apply_item(items, raw)
+            return items
+
+        base = pull(flow.extends) if flow.extends else []
+        seen_extends.add(flow.key)
+        for raw in flow.items:
+            base = _apply_item(base, raw)
+
+        # 片段展开
+        result: list[dict[str, Any]] = []
+
+        def push(raw: Any, depth: int = 0) -> None:
+            if depth > 6:
+                return
+            if isinstance(raw, str):
+                if raw.startswith("@"):
+                    body = self.fragments.get(raw[1:])
+                    if isinstance(body, list):
+                        for entry in body:
+                            push(entry, depth + 1)
+                        return
+                result.append({"kind": "block", "block": raw.lstrip("@"), "id": new_id()})
+                return
+            if isinstance(raw, dict):
+                item = dict(raw)
+                item.setdefault("kind", "block")
+                item.setdefault("id", new_id())
+                result.append(item)
+
+        for item in base:
+            if item.get("kind") == "fragment" or (
+                    item.get("kind") == "block" and str(item.get("block", "")).startswith("@")):
+                push("@" + str(item.get("block", "")).lstrip("@"))
+            else:
+                push(item)
+        return result
+
+    def shots_of_flow(self, flow: Flow) -> list[str]:
+        """按流程顺序推导会产出的业务图文件名（展开积木、片段、``use``）。
+
+        与 vmharvest 的展开规则一致：积木自己的 ``steps`` 里的截图、以及积木
+        级 ``file``（展开时额外补的那一步截图）都算产出。
+
+        **保留重复**：同名出现两次意味着后一张会覆盖前一张，调用方要能看见
+        （``shots_of_flow`` 返回前会去重，而 ``validate`` 用未去重的列表判断）。
+        """
+        names: list[str] = []
+
+        def emit_block(block_key: str, depth: int = 0,
+                       override_file: str = "") -> None:
+            block = self.block_by_key(block_key)
+            if block is None or depth > 6:
+                return
+            if block.use:
+                emit_block(block.use, depth + 1)
+            for step in block.steps:
+                if step.action == "shot":
+                    names.append(step.file or f"{slugify(step.name, 'shot')}.png")
+                elif step.action == "scroll_shots":
+                    template = step.file or "shot_{n}.png"
+                    names.extend(template.format(n=n) for n in range(1, step.scroll_max + 1))
+            # 流程项参数优先于积木自身的产出图（与引擎 _expand_one 一致）
+            produced = override_file or block.file
+            if produced:
+                names.append(produced)
+
+        for item in self.resolved_items(flow):
+            if item.get("disabled") or item.get("kind") != "block":
+                continue
+            emit_block(str(item.get("block")),
+                       override_file=str(item.get("file") or ""))
+        return names
+
+    def shot_names_of_flow(self, flow: "Flow") -> list[str]:
+        """去重后的产出图清单（``shots_of_flow`` 的别名，语义更明确）。"""
+        return self.shots_of_flow(flow)
+
+    def _raw_shots_of_flow(self, flow: "Flow") -> list[str]:
+        """未去重的产出图清单（保留重复，用于校验重名）。"""
+        names: list[str] = []
+
+        def emit_block(block_key: str, depth: int = 0,
+                       override_file: str = "") -> None:
+            block = self.block_by_key(block_key)
+            if block is None or depth > 6:
+                return
+            if block.use:
+                emit_block(block.use, depth + 1)
+            for step in block.steps:
+                if step.action == "shot":
+                    names.append(step.file or f"{slugify(step.name, 'shot')}.png")
+                elif step.action == "scroll_shots":
+                    template = step.file or "shot_{n}.png"
+                    names.extend(template.format(n=n) for n in range(1, step.scroll_max + 1))
+            # 流程项参数优先于积木自身的产出图（与引擎 _expand_one 一致）
+            produced = override_file or block.file
+            if produced:
+                names.append(produced)
+
+        for item in self.resolved_items(flow):
+            if item.get("disabled") or item.get("kind") != "block":
+                continue
+            emit_block(str(item.get("block")),
+                       override_file=str(item.get("file") or ""))
+        return names
+
+    def expanded_steps(self, flow: "Flow | None" = None) -> list[Step]:
+        """把流程展开成扁平步骤列表（与 vmharvest 的 steps() 同构）。
+
+        ``flow`` 省略时用默认流程；界面上编辑的是哪条就传哪条。
+
+        vmharvest 的展开规则是：积木先展开 ``use``，再依次展开自己的 ``steps``，
+        最后如果积木带 ``file``（产图），**多补一步截图**。这里必须一模一样，
+        否则界面显示的步数会和真正跑的对不上。
+        """
+        if flow is None:
+            flow = self.active()
+        if flow is None:
+            return []
+        result: list[Step] = []
+        # 延迟导入：presets 依赖 model，模块级导入会成环
+        from .presets import OVERRIDABLE_BY_ACTION
+
+        def apply_overrides(body: list[Step], overrides: dict[str, Any]) -> None:
+            """把流程项的 ``overrides`` 落到本次展开的副本上（对齐引擎实现）。
+
+            引擎 ``blocks._apply_overrides`` 的规则：
+            * 只改副本，不影响积木定义；
+            * 按键所在动作各自校验——``tap`` 才允许 ``text``/``region``；
+            * 覆盖必须真的落到某一步上。
+
+            不在这里做的话，界面预览会显示积木的**原始**文字（「点背包」），
+            而实际推出去的是覆盖后的（「点击短信登录」）——用户会以为推错了。
+            """
+            if not overrides:
+                return
+            for step in body:
+                allowed = OVERRIDABLE_BY_ACTION.get(step.action, set())
+                for name, value in overrides.items():
+                    if name not in allowed:
+                        continue
+                    if name in ("text", "region", "score_min", "contains"):
+                        if step.match is None:
+                            continue
+                        if name == "text":
+                            step.match.text = str(value)
+                        elif name == "contains":
+                            step.match.contains = bool(value)
+                        elif name == "score_min":
+                            step.match.score_min = float(value)
+                        else:
+                            step.match.region = [int(v) for v in value]
+                    elif name in ("masks", "crop"):
+                        if name == "crop":
+                            step.crop = [int(v) for v in value]
+                        else:
+                            step.masks = [[int(v) for v in row] for row in value]
+                    elif name == "timeout":
+                        step.timeout = float(value)
+                    elif name == "after_wait":
+                        step.after_wait = float(value)
+                    elif name == "duration_ms":
+                        step.duration_ms = int(value)
+                    elif name == "seconds":
+                        step.seconds = float(value)
+                    elif name == "file":
+                        step.file = str(value)
+                    elif name == "key":
+                        step.key = str(value)
+
+        def emit(block_key: str, depth: int = 0, label_override: str = "",
+                 overrides: dict[str, Any] | None = None) -> None:
+            """与 vmharvest ``BlockLibrary._expand_one`` 逐条对齐。"""
+            block = self.block_by_key(block_key)
+            if block is None or depth > 6:
+                return
+            # 流程项自己的名字优先（引擎：call.label or block.label）
+            label = label_override or block.label or block.key
+            requires = block.when
+            if block.use:
+                emit(block.use, depth + 1)
+            body = [Step.from_dict(step.as_dict()) for step in block.steps]
+            # 前置检查：requires 存在且第一步没写 when 时，插一个 check
+            if requires is not None and (not body or body[0].when is None):
+                guard = Step(name=f"{label}-检查", action="check",
+                             match=Match.from_dict(requires.as_dict()), timeout=8.0,
+                             on_missing="skip")
+                body.insert(0, guard)
+            # 应用本次覆盖（只改副本）
+            apply_overrides(body, overrides or {})
+            # 展示名也跟着 overrides.text 走，否则卡片和步骤名对不上
+            shown = str((overrides or {}).get("text") or "") or label
+            for step in body:
+                if overrides and "text" in overrides and step.match is not None:
+                    # 点「背包」→ 点「短信登录」：名字跟着识别文字走，和用户预期一致
+                    step.name = re.sub(r"「[^」]*」", f"「{overrides['text']}」", step.name) \
+                        if "「" in step.name else step.name
+            result.extend(body)
+            # 有产出图 → 补一步 shot；没产出图但有完成判定 → 补一步 check
+            if block.file:
+                shot = Step(name=shown, action="shot", file=block.file, timeout=10.0,
+                            on_missing="skip")
+                match = block.expect or requires or (body[0].match if body else None)
+                shot.match = Match.from_dict(match.as_dict()) if match is not None else None
+                result.append(shot)
+            elif block.expect is not None:
+                result.append(Step(name=f"{label}-确认", action="check",
+                                   match=Match.from_dict(block.expect.as_dict()),
+                                   timeout=8.0, on_missing="skip"))
+
+        for item in self.resolved_items(flow):
+            if item.get("disabled"):
+                continue
+            if item.get("kind") == "block":
+                overrides = item.get("overrides")
+                emit(str(item.get("block")),
+                     label_override=str(item.get("label") or ""),
+                     overrides=overrides if isinstance(overrides, dict) else None)
+            elif item.get("step"):
+                result.append(Step.from_dict(item["step"]))
+        return result
+
+    # --- 序列化 -------------------------------------------------------
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "_id": self.id, "key": self.key, "name": self.name,
+            "package": self.package, "activity": self.activity,
+            "width": self.width, "height": self.height,
+            "servers": list(self.servers), "fields": copy.deepcopy(self.fields),
+            "accent": self.accent, "icon": self.icon,
+            "emulator": self.emulator, "note": self.note,
+            "keys": [k.as_dict() for k in self.keys],
+            "coord_keys": {k: list(v) for k, v in self.coord_keys.items()},
+            "steps": [s.as_dict() for s in self.steps],
+            "blocks": [b.as_dict() for b in self.blocks],
+            "flows": [f.as_dict() for f in self.flows],
+            "fragments": copy.deepcopy(self.fragments),
+            "active_flow": self.active_flow,
+            "advance": [m.as_dict() for m in self.advance],
+            "dismiss": copy.deepcopy(self.dismiss),
+            "account": copy.deepcopy(self.account),
+            "login": copy.deepcopy(self.login),
+            "ocr": self.ocr.as_dict() if self.ocr is not None else None,
+            "created": self.created, "updated": self.updated,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "Game":
+        return cls(
+            id=str(raw.get("_id") or new_id()),
+            key=str(raw.get("key") or "game"),
+            name=str(raw.get("name") or "未命名游戏"),
+            package=str(raw.get("package") or ""),
+            activity=str(raw.get("activity") or ""),
+            width=int(raw.get("width") or 720),
+            height=int(raw.get("height") or 1280),
+            servers=[str(s) for s in raw.get("servers", [])],
+            fields=copy.deepcopy(raw.get("fields") or []),
+            accent=str(raw.get("accent") or "#5B8DEF"),
+            icon=str(raw.get("icon") or "🎮"),
+            emulator=str(raw.get("emulator") or "mumu"),
+            note=str(raw.get("note") or ""),
+            keys=[KeyBinding.from_dict(k) for k in raw.get("keys", [])],
+            coord_keys={str(k): [int(v) for v in val] for k, val in (raw.get("coord_keys") or {}).items()},
+            steps=[Step.from_dict(s) for s in raw.get("steps", [])],
+            blocks=[Block.from_dict(b) for b in raw.get("blocks", [])],
+            flows=[Flow.from_dict(f) for f in raw.get("flows", [])],
+            fragments=copy.deepcopy(raw.get("fragments") or {}),
+            active_flow=str(raw.get("active_flow") or ""),
+            advance=[Match.wrapped(m) for m in raw.get("advance", [])],
+            dismiss=copy.deepcopy(raw.get("dismiss") or []),
+            account=copy.deepcopy(raw.get("account") or {}),
+            login=copy.deepcopy(raw.get("login") or {}),
+            ocr=OcrSetting.from_dict(raw["ocr"]) if raw.get("ocr") is not None else None,
+            created=str(raw.get("created") or now_iso()),
+            updated=str(raw.get("updated") or now_iso()),
+        )
+
+    # --- 校验 ---------------------------------------------------------
+    def validate(self) -> list[Issue]:
+        issues: list[Issue] = []
+        if not GAME_KEY_RE.fullmatch(self.key or ""):
+            issues.append(Issue("error", "游戏信息", f"游戏 key 不合法：{self.key!r}",
+                                "小写字母数字下划线短横线，2~32 位"))
+        if not self.name.strip():
+            issues.append(Issue("error", "游戏信息", "游戏名称不能为空"))
+        if not PKG_RE.fullmatch(self.package or ""):
+            issues.append(Issue("error", "游戏信息", f"包名不合法：{self.package!r}"))
+        if not (100 <= self.width <= 4096 and 100 <= self.height <= 4096):
+            issues.append(Issue("error", "游戏信息", "分辨率需在 100~4096"))
+        if not self.flows:
+            issues.append(Issue("error", "流程", "至少需要一个流程"))
+        if self.ocr is not None:
+            self.ocr.validate(issues)
+        if not self.blocks:
+            issues.append(Issue("warn", "积木", "还没有任何积木，流程只能走内联步骤"))
+
+        seen_actions: set[str] = set()
+        for index, binding in enumerate(self.keys):
+            binding.validate(f"键位 {binding.label or binding.action} #{index + 1}", issues,
+                             self.width, self.height)
+            if binding.action in seen_actions:
+                issues.append(Issue("error", f"键位 {binding.action}", "键位名重复"))
+            seen_actions.add(binding.action)
+
+        block_keys: set[str] = set()
+        for index, block in enumerate(self.blocks):
+            if block.key in block_keys:
+                issues.append(Issue("error", f"积木 {block.key}", "积木 key 重复"))
+            block_keys.add(block.key)
+        for block in self.blocks:
+            block.validate(f"积木 {block.label or block.key}", issues, block_keys)
+        # use 成环检测
+        state: dict[str, int] = {}
+
+        def visit(name: str, trail: list[str]) -> None:
+            if state.get(name) == 2:
+                return
+            if state.get(name) == 1:
+                cycle = " → ".join([*trail[trail.index(name):], name])
+                issues.append(Issue("error", f"积木 {name}", f"积木循环引用：{cycle}"))
+                return
+            state[name] = 1
+            block = self.block_by_key(name)
+            if block is not None and block.use and block.use in block_keys:
+                visit(block.use, [*trail, name])
+            state[name] = 2
+
+        for block in self.blocks:
+            visit(block.key, [])
+
+        flow_keys: set[str] = set()
+        for flow in self.flows:
+            if flow.key in flow_keys:
+                issues.append(Issue("error", f"流程 {flow.key}", "流程 key 重复"))
+            flow_keys.add(flow.key)
+            flow.validate(f"流程 {flow.label or flow.key}", issues, block_keys)
+            # 片段引用必须存在
+            for item in flow.items:
+                name = str(item.get("block") or "")
+                if item.get("kind") == "fragment" or name.startswith("@"):
+                    frag = name.lstrip("@")
+                    if frag not in self.fragments:
+                        issues.append(Issue(
+                            "error", f"流程 {flow.label}",
+                            f"引用了不存在的片段：@{frag}",
+                            "在「流程编排」里新建片段，或去掉这个引用"))
+
+        # 键位引用检查。
+        #
+        # 引擎的真实规则（vmharvest/rules.py::_check_known_keys）**只校验
+        # ``by: "key"`` 必须在 keymap 里**；``by: "press"`` 走的是模拟器的
+        # PC 键盘（esc/back/tab…由 keywindow 直接发），不受 keymap 约束。
+        # 所以这里只拦 key，press 只在键位表**声称**支持它却又没配坐标时提示。
+        press_actions = {k.action for k in self.keys if k.kind == "key"}
+        keymap_names = set(self.keymap_coords())
+        #: 引擎 keywindow 内置、无需用户配置就能按的键
+        BUILTIN_PRESS_KEYS = {
+            "esc", "back", "home", "enter", "del", "tab", "space",
+            "left", "up", "right", "down", "pgup", "pgdn", "end",
+        }
+        warned_press: set[str] = set()
+        for block in self.blocks:
+            for index, step in enumerate(block.steps):
+                for where_suffix, m in (("", step.match), ("（完成判定）", step.expect),
+                                        ("（前置条件）", step.when)):
+                    if m is None:
+                        continue
+                    if m.by == "key" and m.key not in keymap_names:
+                        issues.append(Issue(
+                            "error", f"积木 {block.label} · 步骤 {index + 1}{where_suffix}",
+                            f"keymap 里没有这个键位：{m.key}",
+                            "去「按键映射」页添加它的坐标"))
+                    if (m.by == "press" and m.key not in BUILTIN_PRESS_KEYS
+                            and m.key not in press_actions and m.key not in warned_press):
+                        warned_press.add(m.key)
+                        issues.append(Issue(
+                            "warn", f"积木 {block.label} · 步骤 {index + 1}{where_suffix}",
+                            f"按的是模拟器键位 {m.key}，但它不在键位表里",
+                            "若模拟器里确实没绑这个键，运行时会按不动；"
+                            "去「按键映射」页补一行 kind=键盘键 的键位即可"))
+
+        if self.active_flow and self.active_flow not in flow_keys:
+            issues.append(Issue("warn", "流程", f"默认流程 {self.active_flow} 不存在，推送时用第一个"))
+
+        # 每条流程展开后的截图文件名必须唯一——vmharvest 加载期就会拒绝重名，
+        # 因为后一张会覆盖前一张。本应用必须在推送前就拦住，别等引擎报错。
+        for flow in self.flows:
+            names = self._raw_shots_of_flow(flow)
+            duplicated = sorted({n for n in names if names.count(n) > 1})
+            if not duplicated:
+                continue
+            # 找出是哪几块积木产出了同名文件，方便用户定位
+            owners: dict[str, list[str]] = {}
+            for item in self.resolved_items(flow):
+                if item.get("disabled") or item.get("kind") != "block":
+                    continue
+                block = self.block_by_key(str(item.get("block")))
+                if block is None:
+                    continue
+                # 收集这块积木自己（含 use 前置）会产出的文件名
+                chain: list[Block] = []
+                cursor: Block | None = block
+                depth = 0
+                while cursor is not None and depth < 7:
+                    chain.append(cursor)
+                    cursor = self.block_by_key(cursor.use) if cursor.use else None
+                    depth += 1
+                local: list[str] = []
+                for link in chain:
+                    for step in link.steps:
+                        if step.action == "shot" and step.file:
+                            local.append(step.file)
+                        elif step.action == "scroll_shots" and step.file:
+                            local.extend(step.file.format(n=n)
+                                         for n in range(1, max(1, step.scroll_max) + 1))
+                    if link.file:
+                        local.append(link.file)
+                # 流程项自己的产出图覆盖也算
+                if item.get("file"):
+                    local.append(str(item.get("file")))
+                for produced in local:
+                    if produced and produced in duplicated:
+                        owners.setdefault(produced, []).append(
+                            str(item.get("label") or block.label or block.key))
+            detail = "；".join(
+                f"{name}（{('、'.join(owners.get(name, []))) or '多处'}）"
+                for name in duplicated)
+            issues.append(Issue(
+                "error", f"流程 {flow.label or flow.key}",
+                f"截图文件名重复，后一张会覆盖前一张：{detail}",
+                "同一积木在同一流程里用了两次、或积木的产出图和它内部步骤的截图同名。"
+                "改其中一处的文件名，或在流程项参数里覆盖产出文件名"))
+
+        flow = self.active()
+        if flow is not None and flow.enabled and not self.shots_of_flow(flow):
+            issues.append(Issue("warn", "流程",
+                                f"流程「{flow.label}」没有产出任何业务图，调度器会拒收空成功单"))
+
+        # 业务图命名：调度器 9004 要求 [0-9]{2}_[a-z0-9_]+\.png，
+        # 不合规的图会在交结果时被判 invalid_images。这里提前提醒。
+        for flow in self.flows:
+            for name in self.shots_of_flow(flow):
+                if not DELIVERY_SHOT_RE.fullmatch(name):
+                    issues.append(Issue(
+                        "warn", f"流程 {flow.label}",
+                        f"业务图「{name}」不符合调度器命名规则",
+                        "需形如 02_inventory.png：两位数字前缀 + 小写字母数字下划线"))
+                    break
+        return issues
+
+    def errors(self) -> list[Issue]:
+        return [i for i in self.validate() if i.level == "error"]
+
+
+@dataclass
+class Target:
+    """推送目标：配置要送到哪里去执行。"""
+
+    id: str = field(default_factory=lambda: new_id())
+    name: str = "本机"
+    kind: str = "desktop"          # desktop | dispatcher | emulator | app
+    enabled: bool = True
+    device_id: str = ""
+    serial: str = ""
+    window_title: str = ""
+    dispatch_url: str = "http://127.0.0.1:19000/internal/mobile"
+    #: app 目标：静态发布根目录（里面是 releases/）
+    release_dir: str = ""
+    #: app 目标：手机里填的地址，只用来提示
+    publish_url: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"_id": self.id, "name": self.name, "kind": self.kind,
+                "enabled": self.enabled, "device_id": self.device_id,
+                "serial": self.serial, "window_title": self.window_title,
+                "dispatch_url": self.dispatch_url, "release_dir": self.release_dir,
+                "publish_url": self.publish_url}
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "Target":
+        return cls(
+            id=str(raw.get("_id") or new_id()),
+            name=str(raw.get("name") or "目标"),
+            kind=str(raw.get("kind") or "desktop"),
+            enabled=bool(raw.get("enabled", True)),
+            device_id=str(raw.get("device_id") or ""),
+            serial=str(raw.get("serial") or ""),
+            window_title=str(raw.get("window_title") or ""),
+            dispatch_url=str(raw.get("dispatch_url") or "http://127.0.0.1:19000/internal/mobile"),
+            release_dir=str(raw.get("release_dir") or ""),
+            publish_url=str(raw.get("publish_url") or ""),
+        )
+
+
+@dataclass
+class Settings:
+    adb_path: str = "adb"
+    adb_port: int = 5037
+    ocr_url: str = "http://127.0.0.1:8000"
+    ocr_provider: str = "service"
+    hold_ms: int = 60
+    mode: str = "adb"
+    output_root: str = "exports"
+    dispatcher_url: str = "http://127.0.0.1:19000"
+    vmharvest_dir: str = r"E:\deepseek\vmharvest"
+    auto_validate: bool = True
+    theme: str = "midnight"
+
+    def as_dict(self) -> dict[str, Any]:
+        return dict(self.__dict__)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "Settings":
+        base = cls()
+        for key, value in (raw or {}).items():
+            if hasattr(base, key):
+                current = getattr(base, key)
+                try:
+                    setattr(base, key, type(current)(value) if current is not None else value)
+                except (TypeError, ValueError):
+                    pass
+        return base
+
+
+@dataclass
+class Workspace:
+    games: list[Game] = field(default_factory=list)
+    targets: list[Target] = field(default_factory=list)
+    settings: Settings = field(default_factory=Settings)
+    path: Path | None = None
+    version: int = SCHEMA
+
+    @property
+    def name(self) -> str:
+        return self.path.stem if self.path else "未命名工作区"
+
+    def game(self, ident: str) -> Game | None:
+        return next((g for g in self.games if g.id == ident or g.key == ident), None)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "schema": SCHEMA,
+            "saved": now_iso(),
+            "games": [g.as_dict() for g in self.games],
+            "targets": [t.as_dict() for t in self.targets],
+            "settings": self.settings.as_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any], path: Path | None = None) -> "Workspace":
+        return cls(
+            games=[Game.from_dict(g) for g in raw.get("games", [])],
+            targets=[Target.from_dict(t) for t in raw.get("targets", [])],
+            settings=Settings.from_dict(raw.get("settings") or {}),
+            path=path,
+            version=int(raw.get("schema") or SCHEMA),
+        )
+
+    # --- 文件读写（原子写：先写临时文件再替换，断电不会写坏） ---------
+    def load(self, path: Path | str) -> "Workspace":
+        target = Path(path)
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8-sig"))
+        except OSError as error:
+            raise ValidationError(f"工作区文件无法读取：{error}") from error
+        except ValueError as error:
+            raise ValidationError(f"工作区文件不是合法 JSON：{error}") from error
+        data = Workspace.from_dict(raw, target)
+        self.__dict__.update(data.__dict__)
+        return self
+
+    def save(self, path: Path | str | None = None) -> Path:
+        target = Path(path) if path else self.path
+        if target is None:
+            raise ValidationError("还没有指定工作区文件")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        self.path = target
+        payload = json.dumps(self.as_dict(), ensure_ascii=False, indent=2)
+        fd, tmp = tempfile.mkstemp(prefix=".ws-", suffix=".json", dir=str(target.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            # Windows 上 os.replace 可覆盖已存在的目标，且是原子的
+            os.replace(tmp, target)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        return target
+
+
+# ---------------------------------------------------------------------------
+# 示例工作区：新用户第一次打开就有能跑的东西
+# ---------------------------------------------------------------------------
+def demo_workspace() -> Workspace:
+    """内置「梦幻新诛仙」示例：结构与 app 实际解析通过的 flow.json 一致。
+
+    键位是对外约定里的坐标 keymap（``bag_entry: [672, 474]``），界面点按走
+    ``key`` 定位；``press`` 只在把「动作 → 键盘键」也填了的时候才用得上。
+    """
+    game = Game(
+        key="mhxzx",
+        name="梦幻新诛仙：轻享",
+        package="com.pwrd.mzlite.laohu",
+        activity="com.pwrd.mzlite.LaunchActivity",
+        width=720, height=1280,
+        servers=["一梦诛仙", "瑶光映雪"],
+        accent="#7B61FF", icon="⚔️", emulator="mumu",
+        note="键位坐标来自 app 实测通过的 flow.json（bag_entry 672,474）",
+    )
+    game.coord_keys = {"main_back_arrow": [60, 1230]}
+    # 键位表：名字 → 坐标。这就是 flow.json 的 keymap
+    key_rows = [
+        ("menu_button", "主菜单按钮", 680, 460),
+        ("bag_entry", "背包入口", 672, 474),
+        ("pet_entry", "战宠入口", 369, 553),
+        ("appearance_entry", "外观入口", 114, 785),
+        ("welfare_entry", "福利入口", 366, 1123),
+        ("main_back_button", "返回按钮", 60, 1230),
+    ]
+    palette = ["#5B8DEF", "#22C55E", "#F59E0B", "#EC4899", "#06B6D4", "#A855F7", "#EF4444"]
+    for index, (name, label, x, y) in enumerate(key_rows):
+        game.keys.append(KeyBinding(action=name, label=label, kind="coords", x=x, y=y,
+                                    color=palette[index % len(palette)]))
+    # 方便用模拟器键位试跑：只是备注，不会写进 keymap
+    for name, key in (("bag_entry", "b"), ("appearance_entry", "h"), ("pet_entry", "p")):
+        binding = next(k for k in game.keys if k.action == name)
+        binding.key = key
+        binding.note = f"MuMu 里也可以按 {key.upper()}"
+    # vmharvest 2026-11-16：关面板改用 ESC（比点返回箭头快，且不怕坐标漂移）
+    game.keys.append(KeyBinding(action="esc", label="关闭面板", kind="key", key="esc",
+                                note="按 ESC 关面板（vmharvest 实测最快）",
+                                color="#EF4444"))
+
+    # 打开主菜单：所有面板共用的前置积木
+    game.blocks.append(Block(
+        key="open_menu", label="打开主菜单", icon="☰", color="#64748B",
+        description="先点出主菜单，后面的面板入口都在它上面",
+        steps=[Step(name="开菜单", action="tap",
+                    match=Match(by="key", key="menu_button"),
+                    when=Match(by="ocr", text="背包"),
+                    expect=Match(by="ocr", text="修仙道"),
+                    after_wait=1.5, on_missing="skip")],
+    ))
+    panels = [
+        ("open_bag", "背包", "包", "bag_entry", "整理", "02_inventory.png"),
+        ("open_pets", "战宠", "宠", "pet_entry", "战宠", "05_pets.png"),
+        ("open_appearance", "外观", "衣", "appearance_entry", "外观", "07_appearance.png"),
+        ("open_welfare", "福利", "礼", "welfare_entry", "福利", "12_welfare.png"),
+    ]
+    for index, (key, label, icon, entry, expect_text, file) in enumerate(panels):
+        game.blocks.append(Block(
+            key=key, label=label, icon=icon, color=palette[index % len(palette)],
+            file=file, use="open_menu",
+            description=f"点主菜单上的「{label}」并截图",
+            expect=Match(by="ocr", text=expect_text),
+            when=Match(by="ocr", text="修仙道"),
+            steps=[Step(name=f"点{label}", action="tap",
+                        match=Match(by="key", key=entry),
+                        when=Match(by="ocr", text="修仙道"),
+                        expect=Match(by="ocr", text=expect_text),
+                        after_wait=2.5, on_missing="skip")],
+        ))
+    game.blocks.append(Block(
+        key="back_to_main", label="回到主界面", icon="↩", color="#64748B",
+        description="按 ESC 关闭面板（vmharvest 实测比点返回箭头快，也不怕坐标漂移）",
+        expect=Match(by="ocr", text="背包", region=[600, 520, 719, 610]),
+        steps=[Step(name="按 ESC 关闭", action="tap",
+                    match=Match(by="press", key="esc"),
+                    after_wait=1.8, on_missing="skip")],
+    ))
+
+    def seq(names: Sequence[Any]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for name in names:
+            if isinstance(name, str) and name.startswith("@"):
+                out.append({"kind": "fragment", "block": name, "id": new_id()})
+            else:
+                out.append({"kind": "block", "block": name, "disabled": False, "id": new_id()})
+        return out
+
+    # 片段：三个面板 + 返回，被两条流程共用
+    game.fragments = {"core": ["open_bag", "back_to_main", "open_pets", "back_to_main",
+                               "open_appearance", "back_to_main"]}
+    game.flows = [
+        Flow(key="full", label="完整（背包+战宠+外观+福利）",
+             description="@core 片段 + 福利", color="#7B61FF",
+             items=seq(["@core", "open_welfare", "back_to_main"])),
+        Flow(key="lite", label="精简（背包+外观）", description="只开两个面板",
+             color="#22C55E",
+             items=seq(["open_bag", "back_to_main", "open_appearance", "back_to_main"])),
+        Flow(key="appearance_only", label="只要外观", description="在精简基础上去掉背包",
+             color="#F59E0B",
+             items=[{"kind": "block", "block": "open_bag", "disabled": True, "id": new_id()},
+                    {"kind": "block", "block": "back_to_main", "disabled": True, "id": new_id()},
+                    {"kind": "block", "block": "open_appearance", "id": new_id()},
+                    {"kind": "block", "block": "back_to_main", "id": new_id()}]),
+    ]
+    game.active_flow = "full"
+    game.advance = [
+        Match(by="ocr", text="登录", region=[250, 660, 470, 745]),
+        Match(by="ocr", text="踏入仙途", region=[150, 940, 570, 1080]),
+        Match(by="ocr", text="再续仙缘", region=[150, 940, 570, 1080]),
+    ]
+    targets = [
+        Target(name="本机模拟器", kind="desktop", device_id="pc-local",
+               serial="emulator-5554", window_title="MuMu安卓设备-1"),
+        Target(name="脚本热更（19010）", kind="app", device_id="mhxzx-phone-01",
+               dispatch_url="http://10.132.1.26:19010"),
+        Target(name="云端调度器", kind="dispatcher", device_id="mhxzx-phone-01",
+               serial="emulator-5556"),
+        Target(name="模拟器键位", kind="emulator", device_id="mumu-01",
+               window_title="MuMu安卓设备-1", serial="emulator-5554"),
+    ]
+    return Workspace(games=[game], targets=targets)

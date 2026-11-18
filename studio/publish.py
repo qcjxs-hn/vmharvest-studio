@@ -1,0 +1,915 @@
+"""发布层：把配置校验后送到真正的执行端。
+
+三条推送路线
+------------
+
+====================  ==================================================
+目标                 做什么
+====================  ==================================================
+``app``               生成脚本热更发布包：``releases/<version>/flow.json``
+                    + ``releases/latest.json``（协议 v1，原子替换）。
+                     手机 app 定时拉 ``latest.json`` 自动更新，不用重装。
+``desktop``           导出 vmharvest 的 ``*.flow.json`` + ``config.local.json``
+                    + ``run.bat``，本机双击即跑。
+``dispatcher``        导出同样的规则包 + 心跳，证明设备能带这份配置上线。
+``emulator``          把「动作 → 键位」写进模拟器按键映射（MuMu/雷电/夜神）。
+====================  ==================================================
+
+不管推哪条路，**先校验**：有 error 一律不推。
+
+与外部的约定
+------------
+``flow.json`` 的结构是对外协议定死的（见 vmharvest-android 的
+``docs/script-sync-protocol.md`` §5）：
+
+    schema / game / keymap / advance / dismiss / account / login /
+    blocks / flows / flow / fragments
+
+所以这里的导出**只写这些段**，键位只改 ``keymap``，排序只改 ``flows[x].blocks``。
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import io
+import json
+import os
+import platform
+import re
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+import zipfile
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable
+from urllib import error as urlerror
+from urllib import request as urlrequest
+
+from .model import (Block, Flow, Game, Issue, KeyBinding, Match, OcrSetting, Step,
+                    Target, Workspace, new_id, now_iso, slugify)
+
+LogFn = Callable[[str], None]
+
+#: 协议版本（latest.json 的 schema）
+SYNC_SCHEMA = 1
+VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+# ---------------------------------------------------------------------------
+# 1. flow.json（协议 §5，结构固定）
+# ---------------------------------------------------------------------------
+def block_to_json(block: Block) -> dict[str, Any]:
+    """一块积木 → ``blocks.<key>``。
+
+    vmharvest 的 Block 支持 ``use`` / ``file`` / ``masks`` / ``crop`` /
+    ``requires`` / ``expect``；我们的 ``when``（页面前置条件）就是 ``requires``。
+    """
+    payload: dict[str, Any] = {
+        "label": block.label or block.key,
+        "steps": [step.as_dict() for step in block.steps],
+    }
+    if block.description:
+        payload["description"] = block.description
+    if block.use:
+        payload["use"] = block.use
+    if block.file:
+        payload["file"] = block.file
+    if block.when is not None:
+        payload["requires"] = block.when.as_dict()
+    if block.expect is not None:
+        payload["expect"] = block.expect.as_dict()
+    return payload
+
+
+def flow_to_json(flow: Flow) -> dict[str, Any]:
+    """一条流程 → ``flows.<key>``。
+
+    * 无参数的普通引用 → 直接写名字（``"open_bag"``），和手写规则一致；
+    * 带参数覆盖（名字 / 产出图 / 等待 / 失败策略 / 裁切 / 遮罩 / 前置条件）
+      → 写成对象，字段与 vmharvest ``BlockCall.parse`` 一一对应；
+    * 禁用的积木写成 ``{block, disabled: true}``。
+    """
+    #: 流程项里可以写进 flow.json 的覆盖参数（动作类型不在其中——它属于积木定义）
+    overrides = ("label", "file", "after_wait", "on_missing", "crop", "masks")
+    items: list[Any] = []
+    for item in flow.items:
+        kind = item.get("kind")
+        if kind == "step" and item.get("step"):
+            items.append(dict(item["step"]))
+            continue
+        name = str(item.get("block") or "").lstrip("@")
+        if not name:
+            continue
+        if kind == "fragment" or str(item.get("block") or "").startswith("@"):
+            items.append(f"@{name}")
+            continue
+        payload: dict[str, Any] = {"block": name}
+        if item.get("disabled"):
+            payload["disabled"] = True
+        for key in overrides:
+            value = item.get(key)
+            if value not in (None, "", []):
+                payload[key] = copy.deepcopy(value)
+        for key in ("when", "skip_if"):
+            value = item.get(key)
+            if isinstance(value, dict) and value:
+                payload[key] = copy.deepcopy(value)
+        # 真正改「这次点什么/在哪找」的覆盖（engine 的 BlockCall.overrides）：
+        # 只改本次展开的副本，动作类型不允许出现在里面
+        ovr = item.get("overrides")
+        if isinstance(ovr, dict) and ovr:
+            payload["overrides"] = copy.deepcopy(ovr)
+        # 一个参数都没有就退回最简写法 "名字"
+        items.append(payload if len(payload) > 1 else name)
+    payload_out: dict[str, Any] = {"label": flow.label or flow.key, "blocks": items}
+    if flow.description:
+        payload_out["description"] = flow.description
+    if flow.extends:
+        payload_out["extends"] = flow.extends
+    return payload_out
+
+
+def game_to_flow_json(game: Game) -> dict[str, Any]:
+    """整份 ``flow.json``：只含协议规定的段。"""
+    active = game.active()
+    flows = {flow.key: flow_to_json(flow) for flow in game.flows}
+    payload: dict[str, Any] = {
+        "schema": 2,
+        "game": {
+            "key": game.key,
+            "name": game.name,
+            "package": game.package,
+            "activity": game.activity,
+            "width": game.width,
+            "height": game.height,
+            "servers": list(game.servers),
+        },
+        # 键位：名字 → 坐标（协议 §5 / handoff）
+        "keymap": game.keymap_coords(),
+        "blocks": {block.key: block_to_json(block) for block in game.blocks},
+        "flows": flows,
+        "flow": active.key if active else (next(iter(flows), "")),
+    }
+    if game.fields:
+        payload["game"]["fields"] = json.loads(json.dumps(game.fields, ensure_ascii=False))
+    # 以下段只在用户确实配置过时才写，避免往协议里塞空壳
+    if game.fragments:
+        payload["fragments"] = json.loads(json.dumps(game.fragments, ensure_ascii=False))
+    if game.advance:
+        rows: list[dict[str, Any]] = []
+        for match in game.advance:
+            entry: dict[str, Any] = {}
+            if match.comment:
+                entry["//"] = match.comment
+            entry["match"] = match.as_dict()
+            rows.append(entry)
+        payload["advance"] = rows
+    if game.dismiss:
+        payload["dismiss"] = json.loads(json.dumps(game.dismiss, ensure_ascii=False))
+    if game.account:
+        payload["account"] = json.loads(json.dumps(game.account, ensure_ascii=False))
+    if game.login:
+        payload["login"] = json.loads(json.dumps(game.login, ensure_ascii=False))
+    # OCR 设置：跟着脚本走，推一次就生效，exe/app 不用重装
+    if game.ocr is not None:
+        payload["ocr"] = game.ocr.as_dict()
+    # 协议里段的顺序不影响解析，但固定顺序 diff 更干净
+    order = ["schema", "game", "account", "login", "dismiss", "advance",
+             "keymap", "blocks", "flows", "flow", "fragments", "ocr"]
+    return {key: payload[key] for key in order if key in payload}
+
+
+def flow_json_text(game: Game) -> str:
+    return json.dumps(game_to_flow_json(game), ensure_ascii=False, indent=2) + "\n"
+
+
+# --- 从已有 flow.json 反向导入（接手别人发出去的脚本） ---------------------
+def game_from_flow_json(raw: dict[str, Any], name: str = "") -> Game:
+    """把一份 ``flow.json`` 读成 Game（反过来也能用）。"""
+    meta = raw.get("game") or {}
+    game = Game(
+        key=str(meta.get("key") or "game"),
+        name=str(meta.get("name") or name or meta.get("key") or "未命名游戏"),
+        package=str(meta.get("package") or ""),
+        activity=str(meta.get("activity") or ""),
+        width=int(meta.get("width") or 720),
+        height=int(meta.get("height") or 1280),
+        servers=[str(s) for s in meta.get("servers", [])],
+        fields=json.loads(json.dumps(meta.get("fields") or [], ensure_ascii=False)),
+    )
+    for name_, value in (raw.get("keymap") or {}).items():
+        try:
+            x, y = int(value[0]), int(value[1])
+        except (IndexError, TypeError, ValueError):
+            continue
+        game.keys.append(KeyBinding(action=str(name_), label=str(name_), kind="coords", x=x, y=y))
+    game.blocks = [Block.from_dict({**value, "key": key})
+                   for key, value in (raw.get("blocks") or {}).items()]
+    for key, value in (raw.get("flows") or {}).items():
+        items: list[dict[str, Any]] = []
+        for entry in (value or {}).get("blocks") or []:
+            if isinstance(entry, str):
+                if entry.startswith("@"):
+                    items.append({"kind": "fragment", "block": entry, "id": new_id()})
+                else:
+                    items.append({"kind": "block", "block": entry, "id": new_id()})
+            elif isinstance(entry, dict):
+                item: dict[str, Any] = {"kind": "block", "block": str(entry.get("block")),
+                                        "disabled": bool(entry.get("disabled")), "id": new_id()}
+                # 流程项参数覆盖：读不出来就丢，会导致重新推送时悄悄改行为
+                for field_name in ("label", "file", "after_wait", "on_missing",
+                                   "crop", "masks", "when", "skip_if", "overrides"):
+                    if field_name in entry and entry[field_name] not in (None, "", {}):
+                        item[field_name] = copy.deepcopy(entry[field_name])
+                items.append(item)
+        game.flows.append(Flow(key=str(key), label=str((value or {}).get("label") or key),
+                               description=str((value or {}).get("description") or ""),
+                               extends=str((value or {}).get("extends") or ""),
+                               items=items))
+    game.fragments = json.loads(json.dumps(raw.get("fragments") or {}, ensure_ascii=False))
+    game.advance = []
+    for item in raw.get("advance", []):
+        if isinstance(item, dict) and "match" in item:
+            match = Match.from_dict(item["match"])
+        else:
+            match = Match.from_dict(item)
+        game.advance.append(match)
+    game.dismiss = json.loads(json.dumps(raw.get("dismiss") or [], ensure_ascii=False))
+    game.account = json.loads(json.dumps(raw.get("account") or {}, ensure_ascii=False))
+    game.login = json.loads(json.dumps(raw.get("login") or {}, ensure_ascii=False))
+    # OCR 段：导出时会写（见 game_to_flow_json），导入也必须读回来，
+    # 否则在 GUI 里「导入自己的脚本」会把 ocr.mode 静默重置成默认的 remote。
+    if "ocr" in raw:
+        game.ocr = OcrSetting.from_dict(raw.get("ocr"))
+    game.active_flow = str(raw.get("flow") or (game.flows[0].key if game.flows else ""))
+    return game
+
+
+# ---------------------------------------------------------------------------
+# 2. 脚本热更发布包（协议 §1、§2）# ---------------------------------------------------------------------------
+@dataclass
+class ReleaseResult:
+    ok: bool
+    version: str = ""
+    latest_path: Path | None = None
+    flow_path: Path | None = None
+    sha256: str = ""
+    size: int = 0
+    message: str = ""
+    latest: dict[str, Any] = field(default_factory=dict)
+
+
+def next_version(current: str = "", now: datetime | None = None) -> str:
+    """``YYYY.MM.DD.N``：同一天连发就自增末位。"""
+    now = now or datetime.now()
+    head = f"{now.year}.{now.month:02d}.{now.day:02d}"
+    serial = 1
+    if current and current.startswith(head + "."):
+        try:
+            serial = int(current.rsplit(".", 1)[1]) + 1
+        except ValueError:
+            serial = 1
+    return f"{head}.{serial}"
+
+
+def read_latest_version(releases_root: Path) -> str:
+    """读 ``latest.json`` 里的版本号。
+
+    ``releases_root`` 可以是发布根目录（会自动补 ``/releases``），
+    也可以是某个游戏的子目录 ``releases/<game_key>/``。
+    """
+    base = Path(releases_root)
+    # 已经是 …/releases 或 …/releases/<game_key> 就不再往下补
+    if base.name.lower() == "releases" or (base / "latest.json").is_file():
+        target = base
+    else:
+        target = releases_dir(base)
+    try:
+        data = json.loads((target / "latest.json").read_text(encoding="utf-8"))
+        return str(data.get("version") or "")
+    except (OSError, ValueError):
+        return ""
+
+
+def write_atomic(path: Path, data: bytes) -> None:
+    """原子写：先写同目录临时文件再 os.replace（app 可能正好在读）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def releases_dir(root: Path | str) -> Path:
+    """把用户填的发布根目录规范化成 ``…/releases/``（协议 §1）。
+
+    用户可能填 ``E:\\foo``（根）也可能填 ``E:\\foo\\releases``；app 侧是
+    「填到端口自动补 /releases」，这里做同样的宽容处理。
+    """
+    path = Path(root)
+    return path if path.name.lower() == "releases" else path / "releases"
+
+
+def publish_release(game: Game, releases_root: Path, version: str = "",
+                    notes: str = "", min_app_version: int = 1) -> ReleaseResult:
+    """把游戏写成 ``<releases_root>/<game_key>/<version>/flow.json`` 并更新该游戏的 ``latest.json``。
+
+    **按游戏分目录**：一个端口就能同时服务任意多个游戏——每个游戏一份
+    ``latest.json``，采集端按 ``/<game_key>/latest.json`` 拉自己的那份，
+    互不覆盖。同时保留一份 ``<releases_root>/latest.json`` 指向最近发布的
+    游戏，兼容只认旧地址的客户端。
+
+    规则（handoff「必须遵守」）：
+    * ``latest.json`` 原子替换
+    * ``sha256`` 小写十六进制
+    * 版本号符合 ``[A-Za-z0-9][A-Za-z0-9._-]{0,63}``
+    * ``game_key`` 必须等于 ``flow.json`` 的 ``game.key``
+    * 旧版本目录不删
+    """
+    root = releases_dir(releases_root)
+    text = flow_json_text(game)
+    data = text.encode("utf-8")
+
+    # handoff：game_key 必须等于 flow.json 的 game.key，否则 app 拒绝（game_mismatch）。
+    # 这里从**真正要发出去的字节**里读回来核对，而不是信任内存里的对象，
+    # 这样导入别人的脚本后再导出也不会错位。
+    try:
+        written_key = json.loads(data.decode("utf-8"))["game"]["key"]
+    except (ValueError, KeyError, TypeError):
+        return ReleaseResult(False, message="生成的 flow.json 里没有 app 能读的 game.key")
+    if written_key != game.key:
+        return ReleaseResult(
+            False,
+            message=f"game_key 不一致：latest.json 会写 {game.key!r}，"
+                    f"但 flow.json 里是 {written_key!r}（app 会报 game_mismatch）")
+
+    # 每个游戏自己的子目录：releases/<game_key>/
+    game_root = root / game.key
+    if not version:
+        version = next_version(read_latest_version(game_root))
+    if not VERSION_RE.fullmatch(version):
+        return ReleaseResult(False, message=f"版本号不合法：{version!r}（字母数字开头，可含 . _ -）")
+
+    work = game_root / version
+    work.mkdir(parents=True, exist_ok=True)
+    flow_path = work / "flow.json"
+    write_atomic(flow_path, data)
+
+    digest = hashlib.sha256(data).hexdigest()
+    latest = {
+        "schema": SYNC_SCHEMA,
+        "version": version,
+        "game_key": game.key,
+        "min_app_version": int(min_app_version),
+        "notes": (notes or "")[:1000],
+        "published_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "files": [{
+            "path": "flow.json",
+            "size": len(data),
+            "sha256": digest,
+            "required": True,
+        }],
+    }
+    body = json.dumps(latest, ensure_ascii=False, indent=2).encode("utf-8")
+    # 游戏自己的入口：/releases/<game_key>/latest.json
+    latest_path = game_root / "latest.json"
+    write_atomic(latest_path, body)
+    # 兼容入口：/releases/latest.json 指向最近发布的那个游戏
+    write_atomic(root / "latest.json", body)
+    return ReleaseResult(True, version=version, latest_path=latest_path, flow_path=flow_path,
+                         sha256=digest, size=len(data),
+                         message=f"已发布 {version}（{len(data)} 字节）", latest=latest)
+
+
+def verify_release(releases_root: Path, base_url: str = "",
+                   game_key: str = "") -> tuple[bool, str]:
+    """按 app 的逻辑回读一遍：latest.json → 逐项核对 size/sha256。
+
+    ``game_key`` 省略时校验 ``releases/latest.json``（最近发布的那个游戏）；
+    给了就校验 ``releases/<game_key>/latest.json``，也就是采集端真正拉的那份。
+    """
+    root = releases_dir(releases_root)
+    latest_dir = (root / game_key) if game_key else root
+    latest_path = latest_dir / "latest.json"
+    try:
+        latest = json.loads(latest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        return False, f"读不到 latest.json：{error}"
+    if latest.get("schema") != SYNC_SCHEMA:
+        return False, f"schema 不是 {SYNC_SCHEMA}"
+    version = str(latest.get("version") or "")
+    if not VERSION_RE.fullmatch(version):
+        return False, f"版本号不合法：{version}"
+    remote_game = str(latest.get("game_key") or "")
+    if game_key and remote_game != game_key:
+        return False, (f"latest.json 里的 game_key 是 {remote_game!r}，"
+                       f"不是 {game_key!r}（采集端会报 game_mismatch）")
+    # 兼容入口 releases/latest.json 没有 game_key 参数时，按它自己声明的游戏目录找文件
+    if not game_key and remote_game:
+        latest_dir = root / remote_game
+    for item in latest.get("files") or []:
+        path = latest_dir / version / str(item.get("path") or "")
+        try:
+            data = path.read_bytes()
+        except OSError:
+            return False, f"缺少文件 {item.get('path')}"
+        if len(data) != int(item.get("size", -1)):
+            return False, f"{item.get('path')} 大小不符"
+        if hashlib.sha256(data).hexdigest() != str(item.get("sha256")):
+            return False, f"{item.get('path')} sha256 不符"
+    message = f"校验通过：{version}，{len(latest.get('files') or [])} 个文件"
+    if base_url:
+        message += f"；app 里填 {base_url}"
+    return True, message
+
+
+# ---------------------------------------------------------------------------
+# 3. vmharvest 规则包（桌面 exe 用）
+# ---------------------------------------------------------------------------
+@dataclass
+class ExportPackage:
+    files: dict[str, str] = field(default_factory=dict)
+    directory: Path | None = None
+
+    def write(self, directory: Path) -> Path:
+        directory.mkdir(parents=True, exist_ok=True)
+        for name, text in self.files.items():
+            path = directory / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        self.directory = directory
+        return directory
+
+
+def game_to_config(ws: Workspace, game: Game, target: Target) -> dict[str, Any]:
+    active = game.active()
+    # 模拟器键位目标用 key-post：PostMessage 定向投递，不抢焦点、多开可并发
+    # （vmharvest 2026-11-16 新增；ESC 等 FORCE_SEND_KEYS 会自动退回 SendInput）
+    if target.kind == "emulator":
+        mode = "key-post"
+    else:
+        mode = ws.settings.mode
+    config: dict[str, Any] = {
+        "//": f"由 vmharvest-studio 生成于 {now_iso()}；直接改这里会被下次推送覆盖",
+        "vmharvest": {
+            "mode": mode,
+            "rule_key": game.key,
+            "flow_name": active.key if active else "",
+            "serial": target.serial,
+            "window_title": target.window_title,
+            "hold_ms": int(ws.settings.hold_ms),
+            "ocr": ws.settings.ocr_provider,
+            "ocr_url": ws.settings.ocr_url,
+        },
+    }
+    if target.kind == "dispatcher":
+        config["dispatcher"] = {
+            "base_url": target.dispatch_url,
+            "game_id": 9004,
+            "devices": [{
+                "device_id": target.device_id or f"{game.key}-phone-01",
+                "serial": target.serial,
+                "token": "<在调度控制台「云手机配置」里登记后生成>",
+                "flow_name": active.key if active else "",
+                "enabled": True,
+            }],
+        }
+    return config
+
+
+def build_export(ws: Workspace, game: Game, target: Target) -> ExportPackage:
+    active = game.active()
+    launcher = (
+        "@echo off\r\n"
+        "chcp 65001 >nul\r\n"
+        "title vmharvest - {name}\r\n"
+        "cd /d \"%~dp0\"\r\n"
+        "echo [studio] 启动 {name} / 流程 {flow}\r\n"
+        "vmharvest.exe --serve --config config.local.json\r\n"
+        "if errorlevel 1 (\r\n"
+        "  echo.\r\n"
+        "  echo 未找到 vmharvest.exe，回退到 Python 模块方式启动\r\n"
+        "  python -m vmharvest --serve --config config.local.json\r\n"
+        ")\r\n"
+        "pause\r\n"
+    ).format(name=game.name, flow=active.key if active else "")
+    instructions = (
+        f"# {game.name}\n\n"
+        f"由 vmharvest-studio 于 {now_iso()} 导出。\n\n"
+        f"* `{game.key}.flow.json` —— 脚本本体（协议 §5，与推给 app 的**完全同一份**）\n"
+        "* `config.local.json` —— vmharvest 运行参数\n"
+        "* `run.bat` —— 双击启动\n\n"
+        "**桌面 exe 不联网、不能热更**：把整个文件夹拷到目标机器，双击 `run.bat` 即可。\n"
+        f"想并入现有 vmharvest 的规则库，把 `{game.key}.flow.json` 放进它的 `local/rules/` 里\n"
+        "（名字已经是它认的格式，不用改名）。本应用默认不往 vmharvest 目录里写东西。\n"
+    )
+    flow_text = flow_json_text(game)
+    # 只放一份脚本本体：vmharvest 的 local/rules/ 认 `<游戏>.flow.json`，
+    # 所以直接用这个名字，不再额外复制一份 flow.json（两份同内容只会让人改错文件）。
+    files = {
+        f"{game.key}.flow.json": flow_text,
+        "config.local.json": json.dumps(game_to_config(ws, game, target), ensure_ascii=False, indent=2),
+        "run.bat": launcher,
+        "README.md": instructions,
+    }
+    return ExportPackage(files=files)
+
+
+# ---------------------------------------------------------------------------
+# 4. 调度器心跳
+# ---------------------------------------------------------------------------
+@dataclass
+class DispatchProbe:
+    ok: bool
+    status: int = 0
+    message: str = ""
+    body: str = ""
+
+
+def probe_dispatcher(base_url: str, device_id: str, token: str,
+                     timeout: float = 8.0, ready: bool = False) -> DispatchProbe:
+    base = (base_url or "").strip().rstrip("/")
+    if not re.match(r"^https?://", base):
+        return DispatchProbe(False, 0, "调度地址必须以 http:// 或 https:// 开头")
+    if not device_id:
+        return DispatchProbe(False, 0, "缺少设备编号 device_id")
+    if len(token) < 16:
+        return DispatchProbe(False, 0, "设备令牌至少 16 位（调度台登记时生成）")
+    session = re.sub(r"[^a-f0-9]", "", f"{device_id}{int(time.time())}")[:32].ljust(32, "0")
+    url = f"{base}/devices/{device_id}/heartbeat"
+    payload = json.dumps({"session_id": session, "script_version": "vmharvest-studio",
+                          "stage": "studio-push", "ready": bool(ready)}).encode("utf-8")
+    request = urlrequest.Request(url, data=payload, method="POST", headers={
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Cache-Control": "no-store",
+    })
+    try:
+        with urlrequest.urlopen(request, timeout=timeout) as response:
+            text = response.read(64 * 1024).decode("utf-8", "replace")
+            return DispatchProbe(True, response.status, "设备已上线", text)
+    except urlerror.HTTPError as error:
+        detail = ""
+        try:
+            detail = error.read(2048).decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            pass
+        hint = {401: "令牌不对", 404: "设备编号没在调度台登记", 409: "设备当前被占用"}.get(error.code, "")
+        return DispatchProbe(False, error.code, f"HTTP {error.code} {hint}".strip(), detail)
+    except urlerror.URLError as error:
+        return DispatchProbe(False, 0, f"连不上调度器：{error.reason}")
+    except (TimeoutError, OSError) as error:
+        return DispatchProbe(False, 0, f"调度请求失败：{error.__class__.__name__}")
+
+
+# ---------------------------------------------------------------------------
+# 5. 模拟器按键映射
+# ---------------------------------------------------------------------------
+EMULATOR_PROFILES: dict[str, dict[str, Any]] = {
+    "mumu": {
+        "label": "MuMu 模拟器 12",
+        "roots": [r"%APPDATA%\Netease\MuMuPlayer-12.0",
+                  r"%APPDATA%\Netease\MuMuPlayer",
+                  r"%LOCALAPPDATA%\Netease\MuMuPlayer-12.0"],
+        "glob": ["vms/*/*keymap*.json", "**/*keymap*.json"],
+        "format": "mumu-json",
+    },
+    "ld": {
+        "label": "雷电模拟器",
+        "roots": [r"%APPDATA%\..\Local\leidian", r"%USERPROFILE%\leidian"],
+        "glob": ["**/*keymap*.json", "**/keymap.config"],
+        "format": "ld-json",
+    },
+    "nox": {
+        "label": "夜神模拟器",
+        "roots": [r"%LOCALAPPDATA%\Nox", r"%APPDATA%\Nox"],
+        "glob": ["**/*keymap*.json"],
+        "format": "generic-json",
+    },
+    "generic": {
+        "label": "通用（导出 json）",
+        "roots": [],
+        "glob": [],
+        "format": "generic-json",
+    },
+}
+
+
+def _expand(path: str) -> Path:
+    return Path(os.path.expandvars(os.path.expanduser(path)))
+
+
+def emulator_root(kind: str) -> Path | None:
+    profile = EMULATOR_PROFILES.get(kind) or EMULATOR_PROFILES["mumu"]
+    for root in profile["roots"]:
+        candidate = _expand(root)
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def find_emulator_keymaps(kind: str) -> list[Path]:
+    profile = EMULATOR_PROFILES.get(kind) or EMULATOR_PROFILES["mumu"]
+    root = emulator_root(kind)
+    if root is None:
+        return []
+    found: list[Path] = []
+    for pattern in profile["glob"]:
+        for path in root.glob(pattern):
+            if path.is_file() and path not in found:
+                found.append(path)
+    return sorted(found)[:50]
+
+
+def keymap_payload(game: Game, kind: str) -> dict[str, Any]:
+    rows = [{"name": name, "action": name, "x": value[0], "y": value[1],
+             "label": game.key_labels().get(name, name)}
+            for name, value in game.keymap_coords().items()]
+    payload: dict[str, Any] = {
+        "emulator": kind,
+        "game": game.key,
+        "game_name": game.name,
+        "package": game.package,
+        "resolution": [game.width, game.height],
+        "generated": now_iso(),
+        "bindings": rows,
+    }
+    if kind == "mumu":
+        payload["version"] = 1
+    return payload
+
+
+def deploy_keymap(kind: str, game: Game, log: LogFn, dry_run: bool = False) -> tuple[bool, str]:
+    payload = keymap_payload(game, kind)
+    targets = find_emulator_keymaps(kind)
+    if not targets:
+        root = emulator_root(kind)
+        detail = "没有找到按键映射文件" if root else "没有找到模拟器数据目录"
+        log(f"  {detail}，改为导出标准键位表")
+        return False, detail
+    written = 0
+    for path in targets[:5]:
+        backup = path.with_suffix(path.suffix + ".studio-bak")
+        try:
+            if dry_run:
+                log(f"  [预演] 将写入 {path}")
+                continue
+            if not backup.exists():
+                shutil.copy2(path, backup)
+            existing: dict[str, Any] = {}
+            try:
+                existing = json.loads(path.read_text(encoding="utf-8-sig") or "{}")
+            except (OSError, ValueError):
+                existing = {}
+            if not isinstance(existing, dict):
+                log(f"  跳过 {path.name}：不是可识别的键位对象")
+                continue
+            merged = dict(existing)
+            merged["studio_bindings"] = payload["bindings"]
+            merged["studio_generated"] = payload["generated"]
+            path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+            written += 1
+            log(f"  已写入 {path}（备份 {backup.name}）")
+        except OSError as error:
+            log(f"  写入失败 {path}：{error}")
+    return written > 0, f"写入 {written} 个键位文件"
+
+
+# ---------------------------------------------------------------------------
+# 6. adb / 端口
+# ---------------------------------------------------------------------------
+def _no_window_flag() -> int:
+    return 0x08000000 if platform.system() == "Windows" else 0
+
+
+def list_adb_devices(adb: str = "adb", timeout: float = 8.0) -> tuple[bool, str, list[dict[str, str]]]:
+    try:
+        done = subprocess.run([adb, "devices", "-l"], capture_output=True, text=True,
+                              timeout=timeout, creationflags=_no_window_flag())
+    except FileNotFoundError:
+        return False, f"找不到 adb：{adb}", []
+    except (OSError, subprocess.SubprocessError) as error:
+        return False, f"adb 执行失败：{error}", []
+    rows: list[dict[str, str]] = []
+    for line in (done.stdout or "").splitlines()[1:]:
+        line = line.strip()
+        if not line or line.startswith("*"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        row = {"serial": parts[0], "state": parts[1]}
+        for token in parts[2:]:
+            if ":" in token:
+                key, _sep, value = token.partition(":")
+                row[key] = value
+        rows.append(row)
+    return True, f"{len(rows)} 台设备", rows
+
+
+def probe_port(host: str, port: int, timeout: float = 1.5) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def probe_latest(url: str, timeout: float = 6.0) -> tuple[bool, dict[str, Any] | str]:
+    """像 app 那样 GET 一次 latest.json。"""
+    target = (url or "").strip().rstrip("/")
+    if not target:
+        return False, "没有填发布地址"
+    if not target.endswith("/releases"):
+        target += "/releases"
+    try:
+        with urlrequest.urlopen(f"{target}/latest.json", timeout=timeout) as response:
+            body = response.read(2 * 1024 * 1024).decode("utf-8", "replace")
+    except urlerror.HTTPError as error:
+        return False, f"HTTP {error.code}（{target}/latest.json）"
+    except (urlerror.URLError, OSError, TimeoutError) as error:
+        return False, f"连不上：{error}"
+    try:
+        return True, json.loads(body)
+    except ValueError:
+        return False, "latest.json 不是合法 JSON"
+
+
+# ---------------------------------------------------------------------------
+# 7. 打包与统一推送
+# ---------------------------------------------------------------------------
+def make_zip(package: ExportPackage) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, text in package.files.items():
+            archive.writestr(name, text)
+    return buffer.getvalue()
+
+
+@dataclass
+class PushResult:
+    ok: bool
+    steps: list[tuple[str, bool, str]] = field(default_factory=list)
+    directory: Path | None = None
+    zip_bytes: bytes = b""
+    version: str = ""
+
+    def add(self, label: str, ok: bool, detail: str = "") -> None:
+        self.steps.append((label, ok, detail))
+        self.ok = self.ok and ok
+
+    @property
+    def summary(self) -> str:
+        done = sum(1 for _l, ok, _d in self.steps if ok)
+        return f"{done}/{len(self.steps)} 步成功"
+
+
+def validate_before_push(game: Game) -> list[Issue]:
+    return game.errors()
+
+
+def export_target(ws: Workspace, game: Game, target: Target,
+                  output_root: Path, log: LogFn | None = None,
+                  sync_vm: bool = False) -> ExportPackage:
+    """导出到 ``output_root/<游戏key>/``。
+
+    ``sync_vm`` 默认关闭：**不往 vmharvest 目录里写任何东西**。本应用是独立
+    项目，默认只产出到自己的 ``exports/`` 下；用户显式勾选后才会额外复制一份
+    到 vmharvest 的 ``local/rules/``（不碰 vmfarm）。
+    """
+    log = log or (lambda _m: None)
+    directory = output_root / game.key
+    package = build_export(ws, game, target)
+    package.write(directory)
+    log(f"导出 {len(package.files)} 个文件 → {directory}")
+    if sync_vm:
+        vm_root = _expand(ws.settings.vmharvest_dir) if ws.settings.vmharvest_dir else None
+        if vm_root and vm_root.is_dir():
+            rules = vm_root / "local" / "rules"
+            try:
+                rules.mkdir(parents=True, exist_ok=True)
+                for name in (f"flow.json", f"{game.key}.flow.json"):
+                    source = directory / name
+                    if source.is_file():
+                        shutil.copy2(source, rules / name)
+                log(f"已同步到 {rules}")
+            except OSError as error:
+                log(f"同步到 vmharvest 失败（不影响导出）：{error}")
+    return package
+
+
+def push(ws: Workspace, game: Game, target: Target, *,
+         output_root: Path | None = None, token: str = "",
+         dry_run: bool = False, log: LogFn | None = None,
+         deploy_keys: bool = False, sync_vm: bool = False,
+         notes: str = "", version: str = "") -> PushResult:
+    """执行一次推送。返回逐步结果，GUI 直接拿这个画时间线。"""
+    log = log or (lambda _m: None)
+    result = PushResult(ok=True)
+
+    issues = validate_before_push(game)
+    if issues:
+        for issue in issues:
+            log(f"✗ {issue.where}：{issue.message}")
+        result.add("校验配置", False, f"{len(issues)} 个错误")
+        return result
+    result.steps.append(("校验配置", True, "0 个错误"))
+
+    if target.kind == "app":
+        return _push_release(ws, game, target, result, log, dry_run, notes, version,
+                             output_root=output_root)
+
+    # 桌面 exe（vmharvest-agent-pc）和手机 app 走同一套 latest.json 热更协议，
+    # 所以它也要导出规则包（给自己手动跑）+ 写 releases（让采集端自动拉）。
+    if target.kind == "desktop":
+        released = _push_release(ws, game, target, result, log, dry_run, notes, version,
+                                 output_root=output_root)
+        if dry_run:
+            return released
+        # 热更包之外再留一份可直接双击运行的导出包
+        pkg_root = (output_root if output_root is not None
+                    else _expand(ws.settings.output_root or "exports") / "packages")
+        package = export_target(ws, game, target, pkg_root, log, sync_vm=sync_vm)
+        released.directory = pkg_root / game.key
+        released.zip_bytes = make_zip(package)
+        released.steps.append(("导出规则包", True, str(released.directory)))
+        released.steps.append(("打包 zip", True, f"{len(released.zip_bytes) // 1024} KB"))
+        released.steps.append(("生成本地启动入口", True, "run.bat 已就绪"))
+        log(f"✓ 桌面 exe：热更包 + 本地导出包都已生成")
+        return released
+
+    if output_root is None:
+        output_root = _expand(ws.settings.output_root or "exports") / "packages"
+    package = export_target(ws, game, target, output_root, log, sync_vm=sync_vm)
+    result.directory = output_root / game.key
+    result.zip_bytes = make_zip(package)
+    result.steps.append(("导出规则包", True, str(result.directory)))
+    result.steps.append(("打包 zip", True, f"{len(result.zip_bytes) // 1024} KB"))
+
+    if target.kind == "dispatcher":
+        if dry_run:
+            result.add("调度器心跳", True, "预演：跳过")
+        else:
+            probe = probe_dispatcher(target.dispatch_url, target.device_id, token)
+            result.add("调度器心跳", probe.ok, probe.message)
+            log(f"{'✓' if probe.ok else '✗'} 调度器：{probe.message}")
+    elif target.kind == "emulator":
+        kind = game.emulator if game.emulator in EMULATOR_PROFILES else "mumu"
+        if dry_run:
+            result.add("部署模拟器键位", True, "预演：跳过")
+        elif deploy_keys:
+            ok, detail = deploy_keymap(kind, game, log, dry_run=False)
+            result.add("部署模拟器键位", ok, detail)
+        else:
+            result.add("部署模拟器键位", True, "已跳过（可在发布页勾选部署）")
+    else:
+        result.add("生成本地启动入口", True, "run.bat 已就绪")
+    return result
+
+
+def _push_release(ws: Workspace, game: Game, target: Target, result: PushResult,
+                  log: LogFn, dry_run: bool, notes: str, version: str,
+                  output_root: Path | None = None) -> PushResult:
+    """脚本热更：写 releases/<version>/flow.json + latest.json。
+
+    目录优先级：目标上填的「发布目录」> 调用方给的 ``output_root`` > 设置里的
+    导出目录 + ``/script-releases``。
+    """
+    if target.release_dir:
+        root = Path(target.release_dir)
+    elif output_root is not None:
+        root = Path(output_root)
+    else:
+        root = _expand(ws.settings.output_root or "exports") / "script-releases"
+    if dry_run:
+        result.add("生成发布包", True, f"预演：将写到 {releases_dir(root)}")
+        result.add("回读校验", True, "预演：跳过")
+        return result
+    release = publish_release(game, root, version=version, notes=notes)
+    if not release.ok:
+        result.add("生成发布包", False, release.message)
+        log(f"✗ {release.message}")
+        return result
+    result.version = release.version
+    result.add("生成发布包", True, f"{release.version} · flow.json {release.size} 字节")
+    result.add("latest.json", True, f"sha256 {release.sha256[:16]}…（小写）")
+    ok, message = verify_release(root, target.publish_url, game_key=game.key)
+    result.add("回读校验", ok, message)
+    log(f"{'✓' if ok else '✗'} {message}")
+    result.directory = releases_dir(root)
+    return result

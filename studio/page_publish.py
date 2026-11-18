@@ -1,0 +1,1009 @@
+"""页面 5：发布与推送。
+
+一次推送做四件事：校验 → 导出 vmharvest 规则包 → 打 zip → 按目标推送。
+
+目标类型（对应 ``model.Target.kind``）：
+
+* ``desktop``   —— 桌面 exe：写进 vmharvest 的 ``local/rules/``，双击 run.bat 就能跑
+* ``dispatcher`` —— 云手机/调度器：导出 + 心跳，证明设备能带着这份配置上线
+* ``emulator``  —— 模拟器键位：把「动作→键」写进 MuMu/雷电的按键映射
+* ``android``   —— 手机 app：生成配置 zip，app 里导入即可接单采集
+"""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+from PySide6.QtCore import QSize, QThread, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QPainter
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+                               QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel,
+                               QLineEdit, QMessageBox, QProgressBar, QPushButton,
+                               QScrollArea, QSizePolicy, QSpinBox, QVBoxLayout, QWidget)
+
+from . import publish as pub
+from .model import Game, Issue, OcrSetting, Target, Workspace, new_id
+from urllib.parse import urlsplit
+
+from .themes import icon
+from .widgets import Card, EmptyState, LogView, PageHeader, Pill, Separator, hbox
+
+
+# ---------------------------------------------------------------------------
+# 后台推送线程：不卡界面
+# ---------------------------------------------------------------------------
+class PushWorker(QThread):
+    progress = Signal(str, str)          # message, level
+    finished_all = Signal(bool, object)  # ok, PushResult
+
+    def __init__(self, ws: Workspace, game: Game, target: Target, token: str,
+                 dry_run: bool, deploy_keys: bool, sync_vm: bool = False,
+                 notes: str = "", version: str = "") -> None:
+        super().__init__()
+        self.ws = ws
+        self.game = game
+        self.target = target
+        self.token = token
+        self.dry_run = dry_run
+        self.deploy_keys = deploy_keys
+        self.sync_vm = sync_vm
+        self.notes = notes
+        self.version = version
+
+    def run(self) -> None:
+        def log(message: str) -> None:
+            level = "ok" if message.startswith("✓") else (
+                "error" if message.startswith("✗") else "info")
+            self.progress.emit(message, level)
+
+        log(f"开始推送「{self.game.name}」→ {self.target.name}（{self.target.kind}）")
+        try:
+            result = pub.push(self.ws, self.game, self.target, token=self.token,
+                              dry_run=self.dry_run, log=log, deploy_keys=self.deploy_keys,
+                              sync_vm=self.sync_vm, notes=self.notes, version=self.version)
+        except Exception as error:  # noqa: BLE001  推送失败不能让界面崩
+            log(f"✗ 推送中断：{error.__class__.__name__}: {error}")
+            self.finished_all.emit(False, None)
+            return
+        for label, ok, detail in result.steps:
+            log(f"{'✓' if ok else '✗'} {label}：{detail}")
+        self.finished_all.emit(result.ok, result)
+
+
+class TargetCard(QFrame):
+    """推送目标卡片：一行一张，横向排布信息。"""
+
+    clicked = Signal(str)
+    editRequested = Signal(str)
+
+    def __init__(self, target: Target, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.target = target
+        self._active = False
+        self.setFixedHeight(64)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setCursor(Qt.PointingHandCursor)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(12, 8, 10, 8)
+        layout.setSpacing(10)
+        glyph = {"desktop": "monitor", "dispatcher": "cloud",
+                 "emulator": "layers", "app": "phone"}.get(target.kind, "monitor")
+        color = {"desktop": "#5B8DEF", "dispatcher": "#22D3EE",
+                 "emulator": "#F59E0B", "app": "#22C55E"}.get(target.kind, "#5B8DEF")
+        badge = QLabel()
+        badge.setPixmap(icon(glyph, color, 18).pixmap(18, 18))
+        badge.setFixedSize(34, 34)
+        badge.setAlignment(Qt.AlignCenter)
+        c = QColor(color)
+        badge.setStyleSheet(f"background: rgba({c.red()},{c.green()},{c.blue()},0.16);"
+                            "border-radius: 9px;")
+        layout.addWidget(badge)
+
+        column = QVBoxLayout()
+        column.setSpacing(1)
+        name = QLabel(target.name)
+        font = QFont()
+        font.setPixelSize(13)
+        font.setBold(True)
+        name.setFont(font)
+        column.addWidget(name)
+        detail = {"desktop": target.serial or "本机",
+                  "dispatcher": target.device_id or "未填设备编号",
+                  "emulator": target.window_title or "未绑定窗口",
+                  "app": target.publish_url or "exports/script-releases",
+                  }.get(target.kind, target.kind)
+        sub = QLabel(detail)
+        sub.setObjectName("Dim")
+        sub.setToolTip(detail)
+        column.addWidget(sub)
+        layout.addLayout(column, 1)
+        kind_label = {"desktop": "exe", "dispatcher": "云手机",
+                      "emulator": "键位", "app": "app"}.get(target.kind, target.kind)
+        layout.addWidget(Pill(kind_label, color))
+        edit = QPushButton()
+        edit.setObjectName("Ghost")
+        edit.setFixedSize(26, 26)
+        edit.setIcon(icon("settings", "#B9C4D8", 13))
+        edit.setIconSize(QSize(13, 13))
+        edit.setToolTip("编辑这个目标")
+        edit.clicked.connect(lambda: self.editRequested.emit(self.target.id))
+        layout.addWidget(edit)
+
+    def set_active(self, value: bool) -> None:
+        self._active = value
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        rect = self.rect().adjusted(1, 1, -1, -1)
+        if self._active:
+            painter.setBrush(QColor(123, 97, 255, 44))
+            painter.setPen(QColor("#7B61FF"))
+            painter.drawRoundedRect(rect, 12, 12)
+        else:
+            painter.setBrush(QColor(255, 255, 255, 8))
+            painter.setPen(QColor(255, 255, 255, 20))
+            painter.drawRoundedRect(rect, 12, 12)
+        painter.end()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        self.clicked.emit(self.target.id)
+
+
+class TargetDialog(QDialog):
+    """新建/编辑推送目标。"""
+
+    def __init__(self, target: Target | None = None, parent: QWidget | None = None,
+                 settings=None) -> None:
+        super().__init__(parent)
+        self.target = target or Target(id=new_id(), name="")
+        self.setWindowTitle("推送目标" if target else "新建推送目标")
+        self.setMinimumWidth(440)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(12)
+        self.f_name = QLineEdit(self.target.name if target else "")
+        self.f_name.setPlaceholderText("如 本机 exe / 云端调度器")
+        self.f_kind = QComboBox()
+        for label, value in (("桌面 exe（本机运行）", "desktop"),
+                             ("脚本热更（手机 app 自动更新）", "app"),
+                             ("调度器 / 云手机（派单）", "dispatcher"),
+                             ("模拟器键位（写进按键映射）", "emulator")):
+            self.f_kind.addItem(label, value)
+        self.f_kind.setCurrentIndex(max(0, self.f_kind.findData(self.target.kind)))
+        self.f_device = QLineEdit(self.target.device_id)
+        self.f_device.setPlaceholderText("如 mhxzx-phone-01 / pc-local")
+        self.f_serial = QLineEdit(self.target.serial)
+        self.f_serial.setPlaceholderText("如 emulator-5554 或 127.0.0.1:16416")
+        self.f_window = QLineEdit(self.target.window_title)
+        self.f_window.setPlaceholderText("如 MuMu安卓设备-1")
+        self.f_url = QLineEdit(self.target.dispatch_url)
+        self.f_token = QLineEdit()
+        self.f_token.setPlaceholderText("调度台登记时生成的设备令牌（≥16 位）")
+        self.f_release = QLineEdit(self.target.release_dir)
+        self.f_release.setPlaceholderText(r"留空则用 exports\script-releases")
+        self.f_publish = QLineEdit(self.target.publish_url)
+        self.f_publish.setPlaceholderText("手机里填的地址，如 http://10.132.1.26:19010")
+        layout_rows = [
+            ("名称", self.f_name),
+            ("目标类型", self.f_kind),
+            ("设备编号", self.f_device),
+            ("设备地址", self.f_serial),
+            ("模拟器窗口", self.f_window),
+            ("调度地址", self.f_url),
+            ("设备令牌", self.f_token),
+            ("发布目录", self.f_release),
+            ("手机访问地址", self.f_publish),
+        ]
+        #: 字段 -> 它的标签，用来在禁用时一起变暗（否则用户只看到"有些不能填"）
+        captions: dict[int, QLabel] = {}
+        dev = QCheckBox("推送后立即置为就绪（ready）")
+        hint = QLabel("设备令牌只在推送时用在心跳里，不写进任何配置文件。")
+        hint.setObjectName("Dim")
+        hint.setWordWrap(True)
+        self.hint = hint
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(9)
+        for row, (caption, widget) in enumerate(layout_rows):
+            cap = QLabel(caption)
+            cap.setObjectName("Muted")
+            grid.addWidget(cap, row, 0)
+            grid.addWidget(widget, row, 1)
+            captions[id(widget)] = cap
+        self._captions = captions
+        grid.setColumnStretch(1, 1)
+        layout.addLayout(grid)
+        layout.addWidget(dev)
+        layout.addWidget(hint)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("保存")
+        buttons.button(QDialogButtonBox.Ok).setObjectName("Primary")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.f_kind.currentIndexChanged.connect(self._sync_rows)
+        self._sync_rows()
+
+    #: 字段启用规则：目标类型 -> 哪些字段有意义
+    _FIELD_RULES = (
+        # (字段属性名, 类型集合, 该字段是干什么的)
+        ("f_device", ("dispatcher", "desktop", "app"), "调度台登记的设备编号"),
+        ("f_serial", ("desktop", "dispatcher", "emulator"), "安卓设备地址"),
+        ("f_window", ("emulator",), "模拟器窗口标题关键字"),
+        ("f_url", ("dispatcher",), "调度器地址，心跳用"),
+        ("f_token", ("dispatcher",), "调度台签发的设备令牌"),
+        # 桌面 exe（vmharvest-agent-pc）和手机 app 一样走 latest.json 热更
+        ("f_release", ("app", "desktop"), "热更发布目录，写 latest.json 的地方"),
+        ("f_publish", ("app", "desktop"), "采集端 / 手机里填的访问地址"),
+    )
+
+    def _sync_rows(self) -> None:
+        kind = self.f_kind.currentData()
+        disabled_names: list[str] = []
+        for attr, kinds, purpose in self._FIELD_RULES:
+            widget = getattr(self, attr)
+            enabled = kind in kinds
+            widget.setEnabled(enabled)
+            caption = self._captions.get(id(widget))
+            if caption is not None:
+                # 禁用时把标签一起变暗，用户一眼知道这行跟当前类型无关
+                caption.setEnabled(enabled)
+            if not enabled:
+                disabled_names.append(f"· {caption.text() if caption else attr}"
+                                      f"（{purpose}）")
+        # 给一个统一说明，而不是让用户对着灰框猜
+        if disabled_names:
+            self.hint.setText(
+                "当前类型的推送用不上下面这些字段，已置灰：\n"
+                + "\n".join(disabled_names)
+                + "\n换「目标类型」它们会自动可用。")
+        else:
+            self.hint.setText("设备令牌只在推送时用在心跳里，不写进任何配置文件。")
+
+    def result_target(self) -> Target:
+        self.target.name = self.f_name.text().strip() or "未命名目标"
+        self.target.kind = self.f_kind.currentData() or "desktop"
+        self.target.device_id = self.f_device.text().strip()
+        self.target.serial = self.f_serial.text().strip()
+        self.target.window_title = self.f_window.text().strip()
+        self.target.dispatch_url = self.f_url.text().strip()
+        self.target.release_dir = self.f_release.text().strip()
+        self.target.publish_url = self.f_publish.text().strip()
+        return self.target
+
+    def token(self) -> str:
+        return self.f_token.text().strip()
+
+
+class PublishPage(QWidget):
+    #: 页面操作反馈：(文本, 级别)
+    notify = Signal(str, str)
+
+    changed = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.ws: Workspace | None = None
+        self.game: Game | None = None
+        self.current_target: Target | None = None
+        self.worker: PushWorker | None = None
+        self._tokens: dict[str, str] = {}
+        self._target_cards_host: QWidget | None = None
+        self._target_cards: list[TargetCard] = []
+        self._servers: dict[int, object] = {}
+        self._build()
+
+    # ------------------------------------------------------------------
+    def _build(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(26, 22, 26, 18)
+        outer.setSpacing(16)
+        self.header = PageHeader("发布推送", "校验 → 导出规则包 → 按目标下发（exe / 调度器 / 模拟器键位 / app）")
+        self.btn_new_target = QPushButton("＋ 新目标")
+        self.btn_new_target.setObjectName("Ghost")
+        self.btn_new_target.clicked.connect(self.add_target)
+        self.header.add(self.btn_new_target)
+        self.btn_push = QPushButton("推送")
+        self.btn_push.setObjectName("Primary")
+        self.btn_push.setCursor(Qt.PointingHandCursor)
+        self.btn_push.clicked.connect(self.start_push)
+        self.header.add(self.btn_push)
+        outer.addWidget(self.header)
+
+        body = QHBoxLayout()
+        body.setSpacing(16)
+
+        # 左列：目标 + 选项
+        left = QVBoxLayout()
+        left.setSpacing(14)
+        card_card = Card("推送目标", "")
+        self.target_host = QWidget()
+        self.target_layout = QVBoxLayout(self.target_host)
+        self.target_layout.setContentsMargins(0, 0, 4, 0)
+        self.target_layout.setSpacing(6)
+        card_card.add(self.target_host)
+        left.addWidget(card_card)
+
+        # OCR 模式：跟着脚本推给 exe / app，推一次就生效
+        self.ocr_card = Card("OCR 模式", "写进 flow.json，exe 和 app 都认")
+        ocr_row = QHBoxLayout()
+        ocr_row.setSpacing(8)
+        self.ocr_mode = QComboBox()
+        for value in OcrSetting.MODES:
+            self.ocr_mode.addItem(OcrSetting.LABELS[value], value)
+        self.ocr_mode.setToolTip(
+            "内置：exe/app 自带模型，完全离线，不依赖网络\n"
+            "远程：调 http://主机:8000 的 RapidOCR 服务，多台设备共用\n"
+            "关闭：不做文字识别（靠文字判定的步骤会失效）")
+        self.ocr_mode.currentIndexChanged.connect(self._on_ocr_mode_changed)
+        ocr_row.addWidget(self.ocr_mode, 1)
+        self.btn_ocr_probe = QPushButton("测远程")
+        self.btn_ocr_probe.setObjectName("Ghost")
+        self.btn_ocr_probe.clicked.connect(self._probe_ocr)
+        ocr_row.addWidget(self.btn_ocr_probe)
+        self.ocr_card.add_layout(ocr_row)
+
+        self.ocr_url = QLineEdit()
+        self.ocr_url.setPlaceholderText("远程 OCR 地址，如 http://127.0.0.1:8000")
+        self.ocr_url.editingFinished.connect(self._on_ocr_edited)
+        self.ocr_card.add(self.ocr_url)
+
+        self.ocr_hint = QLabel("")
+        self.ocr_hint.setObjectName("Dim")
+        self.ocr_hint.setWordWrap(True)
+        self.ocr_card.add(self.ocr_hint)
+        self.ocr_card.setVisible(False)
+        left.addWidget(self.ocr_card)
+
+        option_card = Card("推送选项", "")
+        self.chk_dry = QCheckBox("预演（只校验和导出，不真发心跳）")
+        self.chk_keys = QCheckBox("同时把键位写进模拟器按键映射")
+        self.chk_keys.setChecked(False)
+        self.chk_open = QCheckBox("推送成功后打开发布目录")
+        self.chk_open.setChecked(False)
+        self.chk_open.setToolTip("会弹出资源管理器，容易被误认为\"只是打开了文件夹\"。\n"
+                                 "默认关闭；要确认产物时再勾。")
+        # 发布服务**不设自动开关**：只在「发布服务」卡片上手动启动/停止，
+        # 开关状态跟着本软件走（关软件就停），不留孤儿进程占端口。
+        self.chk_sync = QCheckBox("额外复制一份到 vmharvest 的 local/rules")
+        self.chk_sync.setToolTip("默认关闭：本应用只写自己的 exports/ 目录。\n"
+                                 "勾选后才会往 vmharvest 目录里写文件（不碰 vmfarm）")
+        for box in (self.chk_dry, self.chk_keys, self.chk_open, self.chk_sync):
+            option_card.add(box)
+        left.addWidget(option_card)
+
+        # 发布服务状态（只有 app 目标才显示）
+        self.serve_card = Card("发布服务", "app 从这里拉 latest.json")
+        serve_row = QHBoxLayout()
+        serve_row.setSpacing(8)
+        self.serve_pill = Pill("未启动", "#8B9AB5")
+        serve_row.addWidget(self.serve_pill)
+        serve_row.addStretch(1)
+        self.btn_serve = QPushButton("启动服务")
+        self.btn_serve.setObjectName("Ghost")
+        self.btn_serve.clicked.connect(self.toggle_server)
+        serve_row.addWidget(self.btn_serve)
+        self.serve_card.add_layout(serve_row)
+        self.serve_url = QLabel("")
+        self.serve_url.setObjectName("Mono")
+        self.serve_url.setWordWrap(True)
+        self.serve_url.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.serve_card.add(self.serve_url)
+        self.serve_hint = QLabel("")
+        self.serve_hint.setObjectName("Dim")
+        self.serve_hint.setWordWrap(True)
+        self.serve_card.add(self.serve_hint)
+        # 手动控制的说明：服务跟着本应用走，关掉应用服务就没了
+        self.serve_note = QLabel(
+            "服务由上面的按钮手动启停，<b>关闭本应用就会停止</b>。"
+            "关掉后采集端/app 会报「连接被拒绝」，下次用之前记得再点一次启动。")
+        self.serve_note.setObjectName("Dim")
+        self.serve_note.setWordWrap(True)
+        self.serve_card.add(self.serve_note)
+        self.serve_card.setVisible(False)
+        left.addWidget(self.serve_card)
+
+
+        version_card = Card("脚本热更（app 目标）", "推送时写 latest.json 用")
+        vform = QHBoxLayout()
+        vform.setSpacing(8)
+        self.f_version = QLineEdit()
+        self.f_version.setPlaceholderText("留空自动生成 YYYY.MM.DD.N")
+        self.f_notes = QLineEdit()
+        self.f_notes.setPlaceholderText("本次改了什么（notes）")
+        vform.addWidget(self.f_version, 1)
+        vform.addWidget(self.f_notes, 2)
+        version_card.add_layout(vform)
+        self.version_hint = QLabel("")
+        self.version_hint.setObjectName("Dim")
+        version_card.add(self.version_hint)
+        left.addWidget(version_card)
+
+        self.validate_card = Card("校验结果", "有错误就不允许推送")
+        self.issues_host = QWidget()
+        self.issues_layout = QVBoxLayout(self.issues_host)
+        self.issues_layout.setContentsMargins(0, 0, 0, 0)
+        self.issues_layout.setSpacing(6)
+        self.validate_card.add(self.issues_host)
+        self.btn_revalidate = QPushButton("重新校验")
+        self.btn_revalidate.setObjectName("Ghost")
+        self.btn_revalidate.clicked.connect(self.refresh_validation)
+        self.validate_card.add(self.btn_revalidate)
+        left.addWidget(self.validate_card)
+        left.addStretch(1)
+        left_widget = QWidget()
+        left_widget.setLayout(left)
+        left_widget.setMinimumWidth(360)
+        left_widget.setMaximumWidth(420)
+        # 左列内容多（目标+选项+版本+校验），放进滚动区，窗口矮也不会被压扁
+        left_scroll = QScrollArea()
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setFrameShape(QFrame.NoFrame)
+        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        left_scroll.setWidget(left_widget)
+        left_scroll.setMinimumWidth(380)
+        left_scroll.setMaximumWidth(440)
+        body.addWidget(left_scroll)
+
+        # 右列：日志 + 产物
+        right = QVBoxLayout()
+        right.setSpacing(14)
+        run_card = Card("推送过程", "")
+        bar = QHBoxLayout()
+        bar.setSpacing(10)
+        self.status_pill = Pill("待推送", "#8B9AB5")
+        bar.addWidget(self.status_pill)
+        bar.addStretch(1)
+        self.btn_cancel = QPushButton("停止")
+        self.btn_cancel.setObjectName("Danger")
+        self.btn_cancel.setEnabled(False)
+        self.btn_cancel.clicked.connect(self._cancel)
+        bar.addWidget(self.btn_cancel)
+        run_card.add_layout(bar)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.setVisible(False)
+        run_card.add(self.progress)
+        self.log = LogView()
+        self.log.setMinimumHeight(230)
+        run_card.add(self.log, 1)
+        right.addWidget(run_card, 3)
+
+        files_card = Card("最近一次导出", "推出去的文件都在这")
+        self.files_host = QWidget()
+        self.files_layout = QVBoxLayout(self.files_host)
+        self.files_layout.setContentsMargins(0, 0, 0, 0)
+        self.files_layout.setSpacing(4)
+        self.files_layout.addWidget(EmptyState("还没有推送过", "选好目标点「推送」"))
+        files_card.add(self.files_host)
+        btn_bar = QHBoxLayout()
+        self.btn_open_dir = QPushButton("打开目录")
+        self.btn_open_dir.setObjectName("Ghost")
+        self.btn_open_dir.clicked.connect(self._open_dir)
+        self.btn_save_zip = QPushButton("另存 zip")
+        self.btn_save_zip.setObjectName("Ghost")
+        self.btn_save_zip.clicked.connect(self._save_zip)
+        btn_bar.addWidget(self.btn_open_dir)
+        btn_bar.addWidget(self.btn_save_zip)
+        btn_bar.addStretch(1)
+        files_card.add_layout(btn_bar)
+        right.addWidget(files_card, 2)
+        body.addLayout(right, 1)
+        outer.addLayout(body, 1)
+        self._last_result = None
+
+    # ------------------------------------------------------------------
+    def bind(self, ws: Workspace | None, game: Game | None) -> None:
+        self.ws = ws
+        self.game = game
+        self._rebuild_targets()
+        self.refresh_validation()
+        self._refresh_version_hint()
+        self._refresh_server_card()
+        self._refresh_ocr_card()
+
+    def _rebuild_targets(self) -> None:
+        """重建目标卡片。
+
+        卡片用**绝对定位**放在一个高度固定为「行数×行高」的容器里：QBoxLayout
+        在高度不足时会把卡片压扁到重叠（实测 4 张挤在 187px 里），而这里每张
+        卡片的 y 都是算出来的，永远不会叠。
+        """
+        holder = self.target_host
+        old = self._target_cards_host
+        if old is not None:
+            old.setParent(None)
+            old.hide()
+            old.deleteLater()
+        targets = list(self.ws.targets) if self.ws else []
+        row_h, gap = 64, 8
+        fresh = QWidget(holder)
+        fresh.setFixedHeight(max(1, len(targets)) * (row_h + gap) - gap if targets else 120)
+        self._target_cards_host = fresh
+        outer = holder.layout()
+        if outer is None:
+            outer = QVBoxLayout(holder)
+            outer.setContentsMargins(0, 0, 0, 0)
+            holder.setLayout(outer)
+        outer.addWidget(fresh)
+        outer.addStretch(1)
+        self._target_cards: list[TargetCard] = []
+
+        if not targets:
+            empty = EmptyState("还没有推送目标", "点右上角「新目标」", fresh)
+            empty.setGeometry(0, 0, 340, 118)
+            empty.show()
+            self.current_target = None
+            fresh.show()
+            return
+        if self.current_target is None or self.current_target.id not in [t.id for t in targets]:
+            self.current_target = targets[0]
+        width = max(300, holder.width() - 8)
+        for index, target in enumerate(targets):
+            card = TargetCard(target, fresh)
+            card.setGeometry(0, index * (row_h + gap), width, row_h)
+            card.clicked.connect(self.select_target)
+            card.editRequested.connect(self.edit_target)
+            card.set_active(self.current_target is not None and target.id == self.current_target.id)
+            card.show()
+            self._target_cards.append(card)
+        fresh.show()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        host = self._target_cards_host
+        if host is None:
+            return
+        width = max(300, self.target_host.width() - 8)
+        for index, card in enumerate(self._target_cards):
+            card.setGeometry(0, index * 72, width, 64)
+
+    def select_target(self, ident: str) -> None:
+        if self.ws is None:
+            return
+        self.current_target = next((t for t in self.ws.targets if t.id == ident), None)
+        self._rebuild_targets()
+        self._refresh_version_hint()
+        self._refresh_server_card()
+        self._refresh_ocr_card()
+
+    # ------------------------------------------------------------------
+    # 发布服务（app 目标才有意义）
+    # ------------------------------------------------------------------
+    def _server_port(self) -> int:
+        target = self.current_target
+        url = (target.publish_url if target is not None else "") or ""
+        try:
+            parts = urlsplit(url)
+            if parts.port:
+                return int(parts.port)
+        except ValueError:
+            pass
+        return 19010
+
+    def _release_root(self) -> Path:
+        target = self.current_target
+        if target is not None and target.release_dir:
+            return Path(pub._expand(target.release_dir))
+        root = Path(self.ws.settings.output_root if self.ws else "exports")
+        if not root.is_absolute():
+            root = Path.cwd() / root
+        return root / "script-releases"
+
+    def _refresh_server_card(self) -> None:
+        target = self.current_target
+        # app 和桌面 exe（vmharvest-agent-pc）都走 latest.json 热更，
+        # 两者都需要这个服务；只有调度器 / 模拟器键位用不上。
+        needs_serve = target is not None and target.kind in ("app", "desktop")
+        self.serve_card.setVisible(needs_serve)
+        if not needs_serve:
+            return
+        port = self._server_port()
+        running = self._servers.get(port)
+        active = running is not None and running.running
+        if active:
+            self.serve_pill.setText("运行中")
+            self.serve_pill.set_color("#22C55E")
+            self.btn_serve.setText("停止服务")
+            self.btn_serve.setObjectName("Danger")
+        else:
+            # 端口上可能还有别人的服务（上次没关干净的 http.server 之类）
+            self.serve_pill.setText("未启动")
+            self.serve_pill.set_color("#8B9AB5")
+            self.btn_serve.setText("启动服务")
+            self.btn_serve.setObjectName("Primary")
+        # 换 objectName 后要重新应用样式表，否则按钮不变色
+        self.btn_serve.style().unpolish(self.btn_serve)
+        self.btn_serve.style().polish(self.btn_serve)
+        url = (target.publish_url or f"http://<本机IP>:{port}").rstrip("/")
+        self.serve_url.setText(f"{url}/releases/latest.json")
+        self.serve_hint.setText(
+            "模拟器里填 http://10.0.2.2:%d；真机填 http://<本机内网IP>:%d" % (port, port))
+
+    def _ensure_server(self, expect_version: str = "") -> tuple[bool, str]:
+        """确保发布服务在跑，并确认端口上返回的就是 ``expect_version``。"""
+        target = self.current_target
+        if target is None or target.kind not in ("app", "desktop"):
+            return True, ""
+        port = self._server_port()
+        root = self._release_root()
+        server = self._servers.get(port)
+        if server is None:
+            from .server import ReleaseServer
+
+            server = ReleaseServer(root, host="0.0.0.0", port=port)
+            self._servers[port] = server
+        else:
+            server.release_dir = root
+        if not server.start():
+            self._refresh_server_card()
+            # 端口被占：最常见的是上一次的应用实例或手动起的 http.server
+            hint = (f"{server.error}\n"
+                    f"端口 {port} 上的旧服务会继续返回**旧脚本**，手机/采集端就永远"
+                    f"报「已是最新」。\n做法：关掉占用该端口的程序，或在目标里换个端口。")
+            return False, hint
+        self._refresh_server_card()
+        ok, message = server.local_check(expect_version=expect_version)
+        if not ok and "旧版本" in message:
+            message += ("\n（该端口被别的进程占用，本应用的服务没能接管。"
+                        "关掉它，或在目标里把端口改成别的。）")
+        return ok, message
+
+    def toggle_server(self) -> None:
+        target = self.current_target
+        if target is None:
+            return
+        port = self._server_port()
+        server = self._servers.get(port)
+        if server is not None and server.running:
+            server.stop()
+            self.log.log(f"发布服务已停止（端口 {port}）", "warn")
+        else:
+            ok, message = self._ensure_server()
+            self.log.log(f"{'✓' if ok else '✗'} {message}", "ok" if ok else "error")
+        self._refresh_server_card()
+
+    def shutdown_servers(self) -> None:
+        for server in list(self._servers.values()):
+            server.stop()
+        self._servers.clear()
+        # 状态灯跟着复位，别让界面显示着「运行中」其实已经停了
+        try:
+            self._refresh_server_card()
+        except RuntimeError:
+            pass      # 关闭过程中控件可能已被销毁
+
+    # ------------------------------------------------------------------
+    # OCR 模式（写进 flow.json，推给 exe / app）
+    # ------------------------------------------------------------------
+    def _refresh_ocr_card(self) -> None:
+        """只有 app / desktop 目标才显示（它们会读 flow.json 的 ocr 段）。"""
+        target = self.current_target
+        show = target is not None and target.kind in ("app", "desktop")
+        self.ocr_card.setVisible(show)
+        if self.game is None or not show:
+            return
+        setting = self.game.ocr or OcrSetting()
+        index = self.ocr_mode.findData(setting.mode)
+        self.ocr_mode.blockSignals(True)
+        self.ocr_mode.setCurrentIndex(max(0, index))
+        self.ocr_mode.blockSignals(False)
+        self.ocr_url.setText(setting.remote_url)
+        need_url = setting.mode in ("remote", "auto")
+        self.ocr_url.setEnabled(need_url)
+        self.btn_ocr_probe.setEnabled(need_url)
+        self._render_ocr_hint(setting)
+
+    def _render_ocr_hint(self, setting: OcrSetting) -> None:
+        parts = [f"当前：<b>{OcrSetting.LABELS.get(setting.mode, setting.mode)}</b>"]
+        if setting.mode == "auto":
+            parts.append(f"先试 <code>{setting.remote_url}</code>，连不上就自动退回内置引擎——"
+                         "最省心，推荐。")
+        elif setting.mode == "builtin":
+            parts.append("不联网、不依赖 8000 端口；模型随 exe/app 一起分发。")
+        elif setting.mode == "remote":
+            parts.append(f"推送后 exe/app 会调 <code>{setting.remote_url}</code>；"
+                         "该地址必须对<b>设备本身</b>可达（模拟器里 127.0.0.1 指模拟器自己）。")
+        else:
+            parts.append("靠文字判定「到没到那一页 / 关哪个弹窗」的步骤会失效，不建议。")
+        self.ocr_hint.setText("<br>".join(parts))
+
+    def _on_ocr_mode_changed(self, _index: int) -> None:
+        if self.game is None:
+            return
+        mode = self.ocr_mode.currentData() or "remote"
+        setting = self.game.ocr or OcrSetting()
+        setting.mode = mode
+        self.game.ocr = setting
+        self._refresh_ocr_card()
+        self.changed.emit()
+        self.notify.emit(f"OCR 模式已改为「{OcrSetting.LABELS.get(mode, mode)}」，"
+                         "推送后生效", "ok")
+
+    def _on_ocr_edited(self) -> None:
+        if self.game is None:
+            return
+        setting = self.game.ocr or OcrSetting()
+        url = self.ocr_url.text().strip().rstrip("/")
+        if url and url != setting.remote_url:
+            setting.remote_url = url
+            setting.mode = "remote"
+            self.game.ocr = setting
+            self._refresh_ocr_card()
+            self.changed.emit()
+            self.notify.emit(f"远程 OCR 地址已改为 {url}", "ok")
+
+    def _probe_ocr(self) -> None:
+        """测一下远程 OCR 是否可达（在本机测得通 ≠ 设备也通，会提示）。"""
+        from urllib import error as urlerror
+        from urllib import request as urlrequest
+
+        url = self.ocr_url.text().strip().rstrip("/")
+        if not url:
+            self.notify.emit("先填远程 OCR 地址", "warn")
+            return
+        try:
+            with urlrequest.urlopen(f"{url}/health", timeout=5) as response:
+                body = response.read(8192).decode("utf-8", "replace")
+            ok = response.status == 200
+            self.notify.emit(f"远程 OCR 可达（HTTP {response.status}）", "ok")
+            self.log.log(f"✓ OCR 健康检查：{url}/health → {body[:120]}", "ok")
+        except urlerror.HTTPError as error:
+            self.notify.emit(f"远程 OCR 返回 HTTP {error.code}", "error")
+        except Exception as error:  # noqa: BLE001
+            self.notify.emit(f"连不上远程 OCR：{error}", "error")
+
+    def _refresh_version_hint(self) -> None:
+        """提示下一个自动版本号。"""
+        try:
+            root = self._release_root()
+            current = pub.read_latest_version(root)
+            nxt = pub.next_version(current)
+            self.version_hint.setText(
+                f"当前已发布：{current or '（无）'}　→　这次将发布：{nxt}"
+                f"　目录：{root}")
+        except Exception as error:  # noqa: BLE001
+            self.version_hint.setText(f"（无法读取发布目录：{error}）")
+
+    # ------------------------------------------------------------------
+    def refresh_validation(self) -> None:
+        while self.issues_layout.count():
+            item = self.issues_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.hide()
+                widget.deleteLater()
+        if self.game is None:
+            self.issues_layout.addWidget(QLabel("未选择游戏"))
+            self.btn_push.setEnabled(False)
+            return
+        issues: list[Issue] = self.game.validate()
+        errors = [i for i in issues if i.level == "error"]
+        warnings = [i for i in issues if i.level == "warn"]
+        head = QHBoxLayout()
+        head.addWidget(Pill(f"{len(errors)} 错误", "#EF4444" if errors else "#22C55E"))
+        head.addWidget(Pill(f"{len(warnings)} 提示", "#F59E0B" if warnings else "#8B9AB5"))
+        head.addStretch(1)
+        holder = QWidget()
+        holder.setLayout(head)
+        self.issues_layout.addWidget(holder)
+        if not issues:
+            ok = QLabel("✓ 配置完整，可以推送")
+            ok.setStyleSheet("color:#22C55E;")
+            self.issues_layout.addWidget(ok)
+        for issue in issues[:12]:
+            row = QWidget()
+            line = QHBoxLayout(row)
+            line.setContentsMargins(0, 0, 0, 0)
+            line.setSpacing(8)
+            color = "#EF4444" if issue.level == "error" else "#F59E0B"
+            dot = QLabel("●")
+            dot.setStyleSheet(f"color:{color}; font-size:10px;")
+            line.addWidget(dot)
+            text = QLabel(f"{issue.where}：{issue.message}")
+            text.setWordWrap(True)
+            text.setStyleSheet(f"color:{color};")
+            line.addWidget(text, 1)
+            self.issues_layout.addWidget(row)
+            if issue.hint:
+                hint = QLabel(f"    {issue.hint}")
+                hint.setObjectName("Dim")
+                hint.setWordWrap(True)
+                self.issues_layout.addWidget(hint)
+        if len(issues) > 12:
+            more = QLabel(f"… 还有 {len(issues) - 12} 条")
+            more.setObjectName("Dim")
+            self.issues_layout.addWidget(more)
+        self.btn_push.setEnabled(not errors and self.current_target is not None)
+
+    # ------------------------------------------------------------------
+    def start_push(self) -> None:
+        if self.ws is None or self.game is None or self.current_target is None:
+            return
+        if self.worker is not None and self.worker.isRunning():
+            return
+        target = self.current_target
+        token = self._tokens.get(target.id, "")
+        if target.kind == "dispatcher" and not self.chk_dry.isChecked() and len(token) < 16:
+            code = self._ask_token(target)
+            if code is None:
+                return
+            token = code
+        self.log.log(f"——— 推送 {time.strftime('%H:%M:%S')} ———", "dim")
+        self.progress.setVisible(True)
+        self.btn_push.setEnabled(False)
+        self.btn_cancel.setEnabled(True)
+        self.status_pill.setText("推送中")
+        self.status_pill.set_color("#7B61FF")
+        self.worker = PushWorker(self.ws, self.game, target, token,
+                                 self.chk_dry.isChecked(), self.chk_keys.isChecked(),
+                                 self.chk_sync.isChecked(),
+                                 notes=self.f_notes.text().strip(),
+                                 version=self.f_version.text().strip())
+        self.worker.progress.connect(self._on_progress)
+        self.worker.finished_all.connect(self._on_finished)
+        self.worker.start()
+
+    def _ask_token(self, target: Target) -> str | None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("设备令牌")
+        dialog.setMinimumWidth(420)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(20, 18, 20, 16)
+        tip = QLabel(f"设备「{target.device_id or '（未填编号）'}」的令牌\n"
+                     "在调度控制台「云手机配置」登记后生成，用于心跳鉴权")
+        tip.setWordWrap(True)
+        tip.setObjectName("Muted")
+        layout.addWidget(tip)
+        field = QLineEdit()
+        field.setPlaceholderText("粘贴设备令牌（≥16 位）")
+        field.setEchoMode(QLineEdit.Password)
+        layout.addWidget(field)
+        show = QCheckBox("显示令牌")
+        show.toggled.connect(lambda checked: field.setEchoMode(
+            QLineEdit.Normal if checked else QLineEdit.Password))
+        layout.addWidget(show)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("使用")
+        buttons.button(QDialogButtonBox.Cancel).setText("跳过")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.Accepted:
+            return None
+        value = field.text().strip()
+        if value:
+            self._tokens[target.id] = value
+        return value
+
+    def _on_progress(self, message: str, level: str) -> None:
+        self.log.log(message, level)
+
+    def _on_finished(self, ok: bool, result) -> None:
+        self.progress.setVisible(False)
+        self.btn_push.setEnabled(True)
+        self.btn_cancel.setEnabled(False)
+        self.status_pill.setText("推送成功" if ok else "推送失败")
+        self.status_pill.set_color("#22C55E" if ok else "#EF4444")
+        self.worker = None
+        self._last_result = result
+        if result is not None and getattr(result, "directory", None):
+            self._render_files(result)
+            if self.chk_open.isChecked() and ok:
+                self._open_dir()
+        if ok and result is not None and getattr(result, "version", ""):
+            self.f_version.clear()
+            self.f_notes.clear()
+            self._refresh_version_hint()
+        # 推送只负责生成文件，**不自动启停服务**——服务完全由「发布服务」卡片上的
+        # 按钮手动控制。推完如果服务没在跑，就提醒一句，别擅自起进程。
+        self._refresh_server_card()
+        target = self.current_target
+        if ok and target is not None and target.kind in ("app", "desktop"):
+            port = self._server_port()
+            running = self._servers.get(port)
+            if running is None or not running.running:
+                self.log.log(
+                    f"提示：发布服务没在运行。采集端拉不到新版本——"
+                    f"点上方「启动服务」把 {port} 端口开起来。", "warn")
+
+    def _render_files(self, result) -> None:
+        while self.files_layout.count():
+            item = self.files_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.hide()
+                widget.deleteLater()
+        directory: Path = result.directory
+        try:
+            names = sorted(p.name for p in directory.iterdir() if p.is_file())
+        except OSError:
+            names = []
+        head = QLabel(str(directory))
+        head.setObjectName("Mono")
+        head.setWordWrap(True)
+        self.files_layout.addWidget(head)
+        for name in names:
+            size = (directory / name).stat().st_size
+            row = QLabel(f"{name}    {size / 1024:.1f} KB")
+            row.setObjectName("Muted")
+            self.files_layout.addWidget(row)
+        if result.zip_bytes:
+            row = QLabel(f"（打包 zip  {len(result.zip_bytes) / 1024:.1f} KB）")
+            row.setObjectName("Dim")
+            self.files_layout.addWidget(row)
+
+    def _open_dir(self) -> None:
+        if not self._last_result or not getattr(self._last_result, "directory", None):
+            return
+        from PySide6.QtGui import QDesktopServices
+        from PySide6.QtCore import QUrl
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._last_result.directory)))
+
+    def _save_zip(self) -> None:
+        if not self._last_result or not getattr(self._last_result, "zip_bytes", b""):
+            QMessageBox.information(self, "还没有产物", "先成功推送一次")
+            return
+        name = f"{self.game.key if self.game else 'package'}.zip"
+        path, _ = QFileDialog.getSaveFileName(self, "另存配置包", name, "ZIP (*.zip)")
+        if not path:
+            return
+        try:
+            Path(path).write_bytes(self._last_result.zip_bytes)
+        except OSError as error:
+            QMessageBox.warning(self, "保存失败", str(error))
+            return
+        QMessageBox.information(self, "已保存", path)
+
+    def _cancel(self) -> None:
+        # QThread 跑到一半不好强杀，标记它不再接收结果；真实推送步骤都是短的
+        self.btn_cancel.setEnabled(False)
+        self.log.log("已请求停止（当前步骤结束后不再继续）", "warn")
+
+    def shutdown(self, wait_ms: int = 5000) -> None:
+        """关窗前调用：停线程 + 停发布服务，避免对象被销毁时还占着端口。"""
+        worker = self.worker
+        if worker is not None and worker.isRunning():
+            worker.wait(wait_ms)
+        self.worker = None
+        self.shutdown_servers()
+
+    # ------------------------------------------------------------------
+    def add_target(self) -> None:
+        dialog = TargetDialog(parent=self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        target = dialog.result_target()
+        if self.ws is None:
+            return
+        self.ws.targets.append(target)
+        code = dialog.token()
+        if code:
+            self._tokens[target.id] = code
+        self.current_target = target
+        self._rebuild_targets()
+        self.refresh_validation()
+        self.changed.emit()
+
+    def edit_target(self, ident: str) -> None:
+        if self.ws is None:
+            return
+        target = next((t for t in self.ws.targets if t.id == ident), None)
+        if target is None:
+            return
+        dialog = TargetDialog(target, parent=self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        dialog.result_target()
+        code = dialog.token()
+        if code:
+            self._tokens[target.id] = code
+        self._rebuild_targets()
+        self.refresh_validation()
+        self.changed.emit()

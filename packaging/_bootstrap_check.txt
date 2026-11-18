@@ -1,0 +1,8 @@
+WindowsPath('E:/deepseek/vmharvest-studio')
+None
+WindowsPath('E:/deepseek/vmharvest-studio/data')
+None
+None
+window ok
+games: ['⚔️  梦幻新诛仙：轻享']
+title: vmharvest-studio

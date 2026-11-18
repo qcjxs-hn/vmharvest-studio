@@ -1,0 +1,466 @@
+"""页面 3：键位映射。
+
+这里维护的就是 ``flow.json`` 里的 ``keymap`` —— **名字 → 屏幕坐标**：
+
+    {"menu_button": [680, 460], "bag_entry": [672, 474], ...}
+
+流程里写 ``{"by": "key", "key": "bag_entry"}`` 就点这个坐标。
+app / 采集引擎完全按这份 keymap 解析，所以这一页只改坐标、不动结构。
+
+旁边那张「坐标表」是给 ``by: key`` 的老写法用的别名表，推送时和 keymap 合并，
+同名时不覆盖主表。
+"""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter
+from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QFormLayout,
+                               QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+                               QMessageBox, QPushButton, QScrollArea, QSpinBox,
+                               QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+
+from . import themes
+from .model import Game, KeyBinding, new_id, slugify, unique_key
+from .widgets import Card, EmptyState, PageHeader, Pill, Separator, hbox
+
+
+class KeyBadge(QFrame):
+    """把一个坐标画成小方块。"""
+
+    def __init__(self, x: int, y: int, color: str = "#7B61FF", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._x, self._y = x, y
+        self._color = QColor(color)
+        self.setFixedSize(74, 34)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        rect = self.rect().adjusted(1, 1, -1, -1)
+        fill = QColor(self._color)
+        fill.setAlpha(38)
+        painter.setBrush(fill)
+        border = QColor(self._color)
+        border.setAlpha(170)
+        painter.setPen(border)
+        painter.drawRoundedRect(rect, 8, 8)
+        font = QFont(painter.font())
+        font.setPixelSize(11)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QColor(self._color).lighter(145))
+        painter.drawText(rect, Qt.AlignCenter, f"{self._x},{self._y}")
+        painter.end()
+
+
+class KeyRow(QFrame):
+    """键位表的一行。"""
+
+    editRequested = Signal(str)
+    deleteRequested = Signal(str)
+    captureRequested = Signal(str)
+
+    def __init__(self, binding: KeyBinding, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.binding = binding
+        self._hover = False
+        self.setFixedHeight(60)
+        self.setMouseTracking(True)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(14, 8, 12, 8)
+        layout.setSpacing(14)
+
+        self.badge = KeyBadge(binding.x, binding.y, binding.color)
+        layout.addWidget(self.badge)
+
+        names = QVBoxLayout()
+        names.setSpacing(2)
+        label = QLabel(f"{binding.label}   <span style='color:#5D6B85'>{binding.action}</span>")
+        label.setTextFormat(Qt.RichText)
+        font = QFont()
+        font.setPixelSize(13)
+        font.setBold(True)
+        label.setFont(font)
+        names.addWidget(label)
+        sub = QLabel(f"keymap: \"{binding.action}\": [{binding.x}, {binding.y}]")
+        sub.setObjectName("Mono")
+        names.addWidget(sub)
+        layout.addLayout(names, 1)
+
+        if binding.note:
+            note = QLabel(binding.note)
+            note.setObjectName("Dim")
+            layout.addWidget(note)
+
+        self.btn_capture = QPushButton("设坐标")
+        self.btn_capture.setObjectName("Ghost")
+        self.btn_capture.setFixedHeight(28)
+        self.btn_capture.setToolTip("弹出坐标输入，改 X/Y")
+        self.btn_capture.clicked.connect(lambda: self.editRequested.emit(self.binding.id))
+        layout.addWidget(self.btn_capture)
+        self.btn_del = QPushButton("×")
+        self.btn_del.setObjectName("Ghost")
+        self.btn_del.setFixedSize(28, 28)
+        self.btn_del.clicked.connect(lambda: self.deleteRequested.emit(self.binding.id))
+        layout.addWidget(self.btn_del)
+        for button in (self.btn_capture, self.btn_del):
+            button.setVisible(False)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hover = True
+        self.set_buttons(True)
+        self.update()
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hover = False
+        self.set_buttons(False)
+        self.update()
+
+    def set_buttons(self, value: bool) -> None:
+        for button in (self.btn_capture, self.btn_del):
+            button.setVisible(value)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        rect = self.rect().adjusted(1, 1, -1, -1)
+        painter.setBrush(QColor(255, 255, 255, 16 if self._hover else 8))
+        painter.setPen(QColor(255, 255, 255, 34 if self._hover else 18))
+        painter.drawRoundedRect(rect, 11, 11)
+        painter.end()
+
+
+class KeysPage(QWidget):
+    #: 页面操作反馈：(文本, 级别)
+    notify = Signal(str, str)
+
+    changed = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.game: Game | None = None
+        self.rows: list[KeyRow] = []
+        self._build()
+
+    def _build(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(26, 22, 26, 18)
+        outer.setSpacing(16)
+        self.header = PageHeader(
+            "键位映射",
+            "键位就是 flow.json 里的 keymap：名字 → 屏幕坐标。流程写 by:key 就点这个点")
+        self.btn_add = QPushButton("＋ 添加键位")
+        self.btn_add.setObjectName("Primary")
+        self.btn_add.setCursor(Qt.PointingHandCursor)
+        self.btn_add.clicked.connect(self.add_binding)
+        self.header.add(self.btn_add)
+        outer.addWidget(self.header)
+
+        body = QHBoxLayout()
+        body.setSpacing(16)
+
+        table_card = Card("", "")
+        table_card.body.setContentsMargins(12, 12, 12, 12)
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        self.summary = QLabel("")
+        self.summary.setObjectName("CardTitle")
+        bar.addWidget(self.summary)
+        bar.addStretch(1)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("搜索…")
+        self.search.setFixedWidth(150)
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(lambda _t: self._rebuild_rows())
+        bar.addWidget(self.search)
+        table_card.add_layout(bar)
+
+        tip = QLabel("改坐标后记得保存；推送时只改 keymap，不会动 blocks / flows 的结构")
+        tip.setObjectName("Dim")
+        tip.setWordWrap(True)
+        table_card.add(tip)
+
+        self.rows_host = QWidget()
+        self.rows_layout = QVBoxLayout(self.rows_host)
+        self.rows_layout.setContentsMargins(0, 0, 4, 0)
+        self.rows_layout.setSpacing(6)
+        self.rows_layout.addStretch(1)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(self.rows_host)
+        table_card.add(scroll, 1)
+        body.addWidget(table_card, 3)
+
+        side = QVBoxLayout()
+        side.setSpacing(14)
+        coord_card = Card("坐标别名表", "by:key 还能用这些名字；同名时不覆盖上面的主表")
+        self.coord_table = QTableWidget(0, 3)
+        self.coord_table.setHorizontalHeaderLabels(["名字", "X", "Y"])
+        self.coord_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.coord_table.verticalHeader().setVisible(False)
+        self.coord_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.coord_table.setMinimumHeight(150)
+        self.coord_table.cellChanged.connect(self._on_coord_edited)
+        coord_card.add(self.coord_table)
+        coord_bar = QHBoxLayout()
+        add_coord = QPushButton("＋ 添加")
+        add_coord.setObjectName("Ghost")
+        add_coord.clicked.connect(self._add_coord)
+        del_coord = QPushButton("删除选中")
+        del_coord.setObjectName("Ghost")
+        del_coord.clicked.connect(self._del_coord)
+        coord_bar.addWidget(add_coord)
+        coord_bar.addWidget(del_coord)
+        coord_bar.addStretch(1)
+        coord_card.add_layout(coord_bar)
+        side.addWidget(coord_card)
+
+        preview_card = Card("推送出去的 keymap", "└ flow.json")
+        self.preview = QLabel("")
+        self.preview.setObjectName("LogView")
+        self.preview.setWordWrap(True)
+        self.preview.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.preview.setMinimumHeight(150)
+        preview_card.add(self.preview)
+        side.addWidget(preview_card)
+        side.addStretch(1)
+        body.addLayout(side, 2)
+        outer.addLayout(body, 1)
+
+    # ------------------------------------------------------------------
+    def bind(self, game: Game | None) -> None:
+        self.game = game
+        self.btn_add.setEnabled(game is not None)
+        self._rebuild_rows()
+        self._refresh_coords()
+        self._refresh_preview()
+
+    def _rebuild_rows(self) -> None:
+        while self.rows_layout.count():
+            item = self.rows_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.setParent(None)
+                widget.hide()
+                widget.deleteLater()
+        self.rows = []
+        if self.game is None:
+            self.rows_layout.addWidget(EmptyState("未选择游戏", "先在「游戏」页选一个"))
+            self.rows_layout.addStretch(1)
+            self.summary.setText("")
+            return
+        needle = self.search.text().strip().lower()
+        shown = 0
+        # 先把"键盘键"（如 ESC 关面板）列出来——它们不进 keymap，但要看得见
+        key_bindings = [k for k in self.game.keys if k.kind == "key"]
+        if key_bindings:
+            caption = QLabel("键盘键（走模拟器键位，不写进 keymap）")
+            caption.setObjectName("Dim")
+            self.rows_layout.addWidget(caption)
+            for binding in key_bindings:
+                if needle and needle not in f"{binding.label} {binding.action}".lower():
+                    continue
+                self.rows_layout.addWidget(self._key_chip(binding))
+                shown += 1
+        for binding in self.game.keys:
+            if binding.kind != "coords":
+                continue
+            if needle and needle not in f"{binding.label} {binding.action}".lower():
+                continue
+            row = KeyRow(binding, self.rows_host)
+            row.editRequested.connect(self._edit_binding)
+            row.deleteRequested.connect(self._delete_binding)
+            self.rows_layout.addWidget(row)
+            self.rows.append(row)
+            shown += 1
+        self.rows_layout.addStretch(1)
+        self.summary.setText(f"{len([k for k in self.game.keys if k.kind == 'coords'])} 个键位")
+        if self.game.keys and shown == 0:
+            self.rows_layout.insertWidget(0, EmptyState("没有匹配的键位", "换个关键词"))
+
+    def _key_chip(self, binding: KeyBinding) -> QWidget:
+        """键盘键一行（ESC 等）：显示键帽，可删。"""
+        row = QWidget()
+        row.setFixedHeight(52)
+        line = QHBoxLayout(row)
+        line.setContentsMargins(14, 8, 12, 8)
+        line.setSpacing(12)
+        badge = QLabel(binding.key.upper() if binding.key else "?")
+        badge.setAlignment(Qt.AlignCenter)
+        badge.setFixedSize(48, 30)
+        color = QColor(binding.color or "#EF4444")
+        badge.setStyleSheet(
+            f"background: rgba({color.red()},{color.green()},{color.blue()},0.18);"
+            f"border: 1px solid rgba({color.red()},{color.green()},{color.blue()},0.65);"
+            "border-radius: 7px; font-weight: 700; font-size: 11px;")
+        line.addWidget(badge)
+        column = QVBoxLayout()
+        column.setSpacing(1)
+        title = QLabel(f"{binding.label}   <span style='color:#5D6B85'>{binding.action}</span>")
+        title.setTextFormat(Qt.RichText)
+        font = QFont()
+        font.setPixelSize(13)
+        font.setBold(True)
+        title.setFont(font)
+        column.addWidget(title)
+        sub = QLabel(binding.note or f'press: "{binding.action}"')
+        sub.setObjectName("Dim")
+        column.addWidget(sub)
+        line.addLayout(column, 1)
+        remove = QPushButton("×")
+        remove.setObjectName("Ghost")
+        remove.setFixedSize(26, 26)
+        remove.setToolTip("删除这个键盘键")
+        remove.clicked.connect(lambda: self._delete_binding(binding.id))
+        line.addWidget(remove)
+        for child in (badge, title, sub, remove):
+            child.show()
+        return row
+
+    def _refresh_coords(self) -> None:
+        self.coord_table.blockSignals(True)
+        self.coord_table.setRowCount(0)
+        main_names = {k.action for k in (self.game.keys if self.game else [])}
+        if self.game is not None:
+            for name, value in self.game.coord_keys.items():
+                if name in main_names:
+                    continue
+                row = self.coord_table.rowCount()
+                self.coord_table.insertRow(row)
+                self.coord_table.setItem(row, 0, QTableWidgetItem(name))
+                self.coord_table.setItem(row, 1, QTableWidgetItem(str(value[0])))
+                self.coord_table.setItem(row, 2, QTableWidgetItem(str(value[1])))
+        self.coord_table.blockSignals(False)
+
+    def _refresh_preview(self) -> None:
+        if self.game is None or not self.game.keymap_coords():
+            self.preview.setText("（没有键位）")
+            return
+        rows = [f'  "{name}": {value}' for name, value in self.game.keymap_coords().items()]
+        self.preview.setText("\"keymap\": {\n" + ",\n".join(rows) + "\n}")
+
+    # ------------------------------------------------------------------
+    def add_binding(self) -> None:
+        if self.game is None:
+            return
+        base = unique_key("panel_entry", [k.action for k in self.game.keys])
+        binding = KeyBinding(action=base, label=f"新键位 {len(self.game.keys) + 1}",
+                             kind="coords", x=self.game.width // 2, y=self.game.height // 2,
+                             color=themes.ACCENTS[len(self.game.keys) % len(themes.ACCENTS)])
+        self.game.keys.append(binding)
+        self._rebuild_rows()
+        self._refresh_preview()
+        self.changed.emit()
+        self.notify.emit(f"已添加键位「{binding.label}」", "ok")
+        self._edit_binding(binding.id)
+
+    def _binding(self, ident: str) -> KeyBinding | None:
+        if self.game is None:
+            return None
+        return next((k for k in self.game.keys if k.id == ident), None)
+
+    def _edit_binding(self, ident: str) -> None:
+        binding = self._binding(ident)
+        if binding is None or self.game is None:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"键位坐标 · {binding.label}")
+        dialog.setMinimumWidth(400)
+        form = QFormLayout(dialog)
+        f_label = QLineEdit(binding.label)
+        f_action = QLineEdit(binding.action)
+        f_x = QSpinBox(); f_x.setRange(0, self.game.width)
+        f_x.setValue(binding.x); f_x.setSuffix(f"  / {self.game.width}")
+        f_y = QSpinBox(); f_y.setRange(0, self.game.height)
+        f_y.setValue(binding.y); f_y.setSuffix(f"  / {self.game.height}")
+        f_note = QLineEdit(binding.note)
+        f_note.setPlaceholderText("备注，如「MuMu 里也可以按 B」")
+        form.addRow("显示名", f_label)
+        form.addRow("keymap 名字", f_action)
+        form.addRow("X", f_x)
+        form.addRow("Y", f_y)
+        form.addRow("备注", f_note)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("保存")
+        buttons.button(QDialogButtonBox.Ok).setObjectName("Primary")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        others = [k.action for k in self.game.keys if k is not binding]
+        action = slugify(f_action.text(), "entry")
+        binding.action = action if action not in others else binding.action
+        binding.label = f_label.text().strip() or binding.action
+        binding.x = f_x.value()
+        binding.y = f_y.value()
+        binding.note = f_note.text().strip()
+        self._rebuild_rows()
+        self._refresh_preview()
+        self.changed.emit()
+        self.notify.emit(f"已更新「{binding.label}」：({binding.x},{binding.y})", "ok")
+
+    def _delete_binding(self, ident: str) -> None:
+        if self.game is None:
+            return
+        binding = self._binding(ident)
+        if binding is None:
+            return
+        used = [b.label for b in self.game.blocks
+                for step in b.steps
+                if step.match is not None and step.match.by == "key" and step.match.key == binding.action]
+        message = f"删除键位「{binding.label}」？"
+        if used:
+            message += f"\n\n有 {len(used)} 块积木在用它：{'、'.join(used[:4])}"
+        if QMessageBox.question(self, "删除键位", message) != QMessageBox.Yes:
+            return
+        self.game.keys = [k for k in self.game.keys if k.id != ident]
+        self._rebuild_rows()
+        self._refresh_preview()
+        self.changed.emit()
+        self.notify.emit(f"已删除键位「{binding.label}」", "ok")
+
+    # --- 坐标别名表 ---------------------------------------------------
+    def _add_coord(self) -> None:
+        if self.game is None:
+            return
+        name = unique_key("coord_key", list(self.game.coord_keys))
+        self.game.coord_keys[name] = [self.game.width // 2, self.game.height // 2]
+        self._refresh_coords()
+        self._refresh_preview()
+        self.changed.emit()
+        self.notify.emit(f"已添加坐标别名 {name}", "ok")
+
+    def _del_coord(self) -> None:
+        if self.game is None:
+            return
+        row = self.coord_table.currentRow()
+        if row < 0:
+            return
+        name = self.coord_table.item(row, 0).text()
+        self.game.coord_keys.pop(name, None)
+        self._refresh_coords()
+        self._refresh_preview()
+        self.changed.emit()
+        self.notify.emit(f"已删除坐标别名 {name}", "ok")
+
+    def _on_coord_edited(self, row: int, column: int) -> None:
+        if self.game is None:
+            return
+        name_item = self.coord_table.item(row, 0)
+        if name_item is None:
+            return
+        name = name_item.text().strip()
+        try:
+            x = int(self.coord_table.item(row, 1).text())
+            y = int(self.coord_table.item(row, 2).text())
+        except (AttributeError, ValueError):
+            return
+        self.game.coord_keys[name] = [max(0, x), max(0, y)]
+        self._refresh_preview()
+        self.changed.emit()
