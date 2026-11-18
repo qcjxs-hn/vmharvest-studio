@@ -1384,3 +1384,140 @@ def test_presets_warn_about_placeholder_values() -> None:
         if has_geo:
             assert "⚠" in block.description, \
                 f"{preset.key} 有坐标/区域，但描述里没提醒要改"
+
+
+# ---------------------------------------------------------------------------
+# 粘贴位置：选中项的上方 / 下方，而不是永远粘到末尾
+# ---------------------------------------------------------------------------
+def _abc_canvas():
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    from studio.flowcanvas import FlowCanvas
+
+    game = demo_workspace().games[0]
+    for k in ("A", "B", "C"):
+        game.blocks.append(Block(key=k, label=k, steps=[
+            Step(name="点", action="tap", match=Match(by="coords", x=1, y=1))]))
+    flow = Flow(key="f", label="f", items=[
+        {"kind": "block", "block": k, "id": f"i{n}"} for n, k in enumerate("ABC")])
+    game.flows = [flow]
+    game.active_flow = "f"
+    canvas = FlowCanvas()
+    canvas.game = game
+    canvas.flow = flow
+    canvas.rebuild()
+    return app, canvas, game, flow
+
+
+def test_paste_below_selected_item() -> None:
+    app, canvas, game, flow = _abc_canvas()
+    canvas._on_card_pressed("i0", "single")
+    canvas.copy_selection()
+    canvas._clipboard[-1]["block"] = "A"
+    canvas._on_card_pressed("i1", "single")     # 选中 B
+    canvas.paste_clipboard(where="below")
+    assert [i.get("block") for i in canvas._items()] == ["A", "B", "A", "C"]
+    app.processEvents()
+
+
+def test_paste_above_selected_item() -> None:
+    app, canvas, game, flow = _abc_canvas()
+    canvas._clipboard = [{"kind": "block", "block": "A"}]
+    canvas._on_card_pressed("i1", "single")     # 选中 B
+    canvas.paste_clipboard(where="above")
+    assert [i.get("block") for i in canvas._items()] == ["A", "A", "B", "C"]
+    app.processEvents()
+
+
+def test_paste_without_selection_goes_to_end() -> None:
+    app, canvas, game, flow = _abc_canvas()
+    canvas._clipboard = [{"kind": "block", "block": "A"}]
+    canvas.selection = []
+    canvas.selected_id = ""
+    canvas.paste_clipboard()
+    assert [i.get("block") for i in canvas._items()] == ["A", "B", "C", "A"]
+    app.processEvents()
+
+
+def test_multiselect_ctrl_and_shift() -> None:
+    app, canvas, game, flow = _abc_canvas()
+    canvas._on_card_pressed("i0", "single")
+    assert canvas.selection == ["i0"]
+    canvas._on_card_pressed("i2", "toggle")
+    assert canvas.selection == ["i0", "i2"]
+    canvas._on_card_pressed("i2", "toggle")      # 再点取消
+    assert canvas.selection == ["i0"]
+    canvas._on_card_pressed("i2", "range")       # 从 i0 连选到 i2
+    assert canvas.selection == ["i0", "i1", "i2"]
+    app.processEvents()
+
+
+def test_auto_scroll_scrolls_in_both_directions() -> None:
+    """拖到可视区上/下边缘外，滚动条要跟着动。
+
+    不创建 MainWindow（关窗后事件循环不退会让整轮测试挂住），
+    只搭一个最小的 QScrollArea 包住画布。
+    """
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QApplication, QScrollArea
+
+    app = QApplication.instance() or QApplication([])
+    from studio import model
+    from studio.flowcanvas import FlowCanvas
+
+    game = model.demo_workspace().games[0]
+    game.blocks = [model.Block(key="b", label="块", steps=[
+        model.Step(name="点", action="tap", match=model.Match(by="coords", x=1, y=1))])]
+    game.flows = [model.Flow(key="f", label="f", items=[
+        {"kind": "block", "block": "b", "id": f"i{n}"} for n in range(30)])]
+    game.active_flow = "f"
+
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    area.resize(400, 300)
+    canvas = FlowCanvas()
+    area.setWidget(canvas)
+    canvas.game = game
+    canvas.flow = game.flows[0]
+    canvas.rebuild()
+    area.show()
+    for _ in range(3):
+        app.processEvents()
+
+    viewport = canvas._viewport()
+    assert viewport is not None
+    bar = area.verticalScrollBar()
+    assert bar.maximum() > 0, "流程要够长才有滚动空间"
+
+    # 往下拖出底边
+    bar.setValue(0)
+    canvas._auto_scroll(QPoint(200, viewport.height() + 40))
+    for _ in range(8):
+        canvas._auto_scroll_tick()
+    canvas._stop_auto_scroll()
+    assert bar.value() > 0, "拖到底部外应该往下滚"
+
+    # 往上拖出顶边
+    bar.setValue(bar.maximum())
+    canvas._auto_scroll(QPoint(200, -40))
+    for _ in range(8):
+        canvas._auto_scroll_tick()
+    canvas._stop_auto_scroll()
+    assert bar.value() < bar.maximum(), "拖到顶部外应该往上滚"
+
+    # 停在中部不该滚动（先把上一步的滚动静干净）
+    canvas._stop_auto_scroll()
+    for _ in range(3):
+        app.processEvents()
+    bar.setValue(10)
+    assert bar.value() == 10, "前提：能停在 10"
+    canvas._auto_scroll(QPoint(200, viewport.height() // 2))
+    assert canvas._auto_timer is None, "中部不应启动自动滚动"
+    canvas._stop_auto_scroll()
+    assert bar.value() == 10
+
+    area.deleteLater()
+    app.processEvents()

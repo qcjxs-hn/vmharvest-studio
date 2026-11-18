@@ -483,6 +483,9 @@ class FlowCanvas(QWidget):
         self._clipboard: list[dict] = []
         #: Shift 连选用的锚点
         self._anchor: str = ""
+        #: 拖动到边缘自动滚动的定时器与方向（像素/次）
+        self._auto_timer: QTimer | None = None
+        self._scroll_delta = 0
         self._drag_y = -1
         self._insert_index = -1
         self.setAcceptDrops(True)
@@ -559,9 +562,12 @@ class FlowCanvas(QWidget):
         if mode == "toggle":
             if item_id in self.selection:
                 self.selection.remove(item_id)
+                # 取消选中**不动锚点**：用户接着 Shift 连选时，
+                # 应该还从原来那个起点算，而不是从刚取消的这项算。
             else:
                 self.selection.append(item_id)
-            self._anchor = item_id
+                if not self._anchor:
+                    self._anchor = item_id
         elif mode == "range" and self._anchor:
             ids = [str(c.item.get("id")) for c in self.cards]
             if self._anchor in ids and item_id in ids:
@@ -620,8 +626,15 @@ class FlowCanvas(QWidget):
     def has_clipboard(self) -> bool:
         return bool(self._clipboard)
 
-    def paste_clipboard(self, index: int | None = None) -> int:
+    def paste_clipboard(self, index: int | None = None,
+                        where: str = "below") -> int:
         """把剪贴板内容粘进当前流程，返回粘了几条。
+
+        ``index=None`` 时按 ``where`` 决定粘在哪：
+
+        * ``"below"`` —— 粘在**当前选中项的下方**（默认，符合直觉）；
+        * ``"above"`` —— 粘在选中项的上方；
+        * 没有选中任何项时粘到末尾。
 
         跨流程、跨游戏都行：流程项只存 ``{block: key}``，粘贴时按 key 找当前
         游戏的积木；当前游戏没有那块积木就跳过并在返回值里少算。
@@ -639,19 +652,36 @@ class FlowCanvas(QWidget):
             pasted.append(entry)
         if not pasted:
             return 0
-        if index is None or index >= len(self._items()):
-            position = len(self.flow.items)
+
+        blocks = self._items()
+        anchor_index = -1
+        if index is None:
+            # 按「选中项」定位：多选时以最后一个选中项为锚
+            anchor_id = self.selected_id or (self.selection[-1] if self.selection else "")
+            anchor_index = self._index_of(anchor_id) if anchor_id else -1
+            if anchor_index >= 0:
+                index = anchor_index + 1 if where == "below" else anchor_index
+        if index is None or index >= len(blocks):
+            position = len(self.flow.items) if not blocks else (
+                self.flow.items.index(blocks[-1]) + 1)
+            target = len(blocks)
         else:
-            blocks = self._items()
-            position = (self.flow.items.index(blocks[max(0, index)])
+            target = max(0, index)
+            position = (self.flow.items.index(blocks[target])
                         if blocks else len(self.flow.items))
         self.flow.items[position:position] = pasted
         self.selection = [str(e["id"]) for e in pasted]
         self._anchor = self.selection[0]
+        self.selected_id = self.selection[-1]
         self.rebuild()
         self.changed.emit()
-        where = "末尾" if index is None or index >= len(self._items()) else f"第 {index + 1} 位"
-        self.hint.emit(f"已粘贴 {len(pasted)} 项到{where}")
+        if not blocks:
+            spot = "末尾"
+        elif anchor_index >= 0:
+            spot = f"第 {anchor_index + 1} 项{'下方' if where == 'below' else '上方'}"
+        else:
+            spot = "末尾"
+        self.hint.emit(f"已粘贴 {len(pasted)} 项到{spot}")
         return len(pasted)
 
     def delete_selection(self) -> int:
@@ -682,7 +712,8 @@ class FlowCanvas(QWidget):
             if not self.has_clipboard():
                 self.hint.emit("剪贴板是空的——先在某个流程里 Ctrl+C")
             else:
-                self.paste_clipboard()
+                # Ctrl+Shift+V = 粘到选中项上方，Ctrl+V = 粘到下方
+                self.paste_clipboard(where="above" if (mods & Qt.ShiftModifier) else "below")
             event.accept()
             return
         if mods & Qt.ControlModifier and key == Qt.Key_A:
@@ -845,6 +876,7 @@ class FlowCanvas(QWidget):
 
     def dragLeaveEvent(self, event) -> None:  # noqa: N802
         self._clear_hints()
+        self._stop_auto_scroll()
         self.update()
 
     def dragMoveEvent(self, event) -> None:  # noqa: N802
@@ -862,10 +894,80 @@ class FlowCanvas(QWidget):
                 target = min(index, len(self.cards) - 1)
                 self.cards[target].set_drop_hint(-1)
             else:
-                # 追加到末尾：线画在最后一张卡片底部
+                # 追加到末尾：线画在最后一根卡片底部
                 self.cards[-1].set_drop_hint(1)
         self.update()
+        self._auto_scroll(event.position().toPoint())
         event.acceptProposedAction()
+
+    # --- 拖到边缘自动滚动 ---------------------------------------------
+    #: 距离可视区上下边缘多少像素开始滚动
+    AUTO_SCROLL_EDGE = 48
+    #: 每次滚动多少像素（越小越平滑）
+    AUTO_SCROLL_STEP = 18
+
+    def _viewport(self):
+        """找到包住本画布的滚动区视口（没有就返回 None）。"""
+        parent = self.parentWidget()
+        while parent is not None:
+            if isinstance(parent, QScrollArea):
+                return parent.viewport()
+            parent = parent.parentWidget()
+        return None
+
+    def _auto_scroll(self, pos: QPoint) -> None:
+        """拖到可见区之外时，自动把滚动条往上/往下带。
+
+        拖动过程中鼠标可能已经移出画布（甚至移出窗口），此时 ``pos`` 会是
+        越界坐标——正好用来判断方向。不带滚轮也能拖到看不见的位置。
+        """
+        viewport = self._viewport()
+        if viewport is None:
+            return
+        # 画布在视口坐标系里的位置
+        local_y = self.mapTo(viewport, pos).y()
+        height = viewport.height()
+        delta = 0
+        if local_y < self.AUTO_SCROLL_EDGE:
+            delta = -self.AUTO_SCROLL_STEP
+            if local_y < 0:
+                # 越往上拖，滚得越快（最多 4 倍）
+                delta *= min(4, 1 + abs(local_y) // 120)
+        elif local_y > height - self.AUTO_SCROLL_EDGE:
+            delta = self.AUTO_SCROLL_STEP
+            if local_y > height:
+                delta *= min(4, 1 + (local_y - height) // 120)
+        if not delta:
+            self._stop_auto_scroll()
+            return
+        self._scroll_delta = delta
+        if self._auto_timer is None:
+            timer = QTimer(self)
+            timer.setInterval(30)
+            timer.timeout.connect(self._auto_scroll_tick)
+            self._auto_timer = timer
+            timer.start()
+
+    def _auto_scroll_tick(self) -> None:
+        viewport = self._viewport()
+        if viewport is None:
+            self._stop_auto_scroll()
+            return
+        scroll_area = viewport.parentWidget()
+        bar = scroll_area.verticalScrollBar() if isinstance(scroll_area, QScrollArea) else None
+        if bar is None:
+            self._stop_auto_scroll()
+            return
+        before = bar.value()
+        bar.setValue(before + self._scroll_delta)
+        if bar.value() == before:
+            # 已经到顶/到底，没必要继续定时
+            self._stop_auto_scroll()
+
+    def _stop_auto_scroll(self) -> None:
+        if self._auto_timer is not None:
+            self._auto_timer.stop()
+            self._auto_timer = None
 
     def dropEvent(self, event) -> None:  # noqa: N802
         if not event.mimeData().hasFormat(MIME_BLOCK) or self.flow is None:
@@ -892,6 +994,7 @@ class FlowCanvas(QWidget):
                     self.insert_fragment(block_key.lstrip("@"), index)
                 else:
                     self.insert_block(block_key, index)
+        self._stop_auto_scroll()
         event.acceptProposedAction()
 
     def _insert_target(self, pos: QPoint) -> tuple[int, int]:
