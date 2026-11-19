@@ -900,12 +900,19 @@ class FlowItemDialog(QDialog):
                 off_x = off_y = 0
         self.spin_ovr_off_x = SafeSpinBox()
         self.spin_ovr_off_x.setRange(-4000, 4000)
+        # 步进一次跳 1 像素太细：偏移量常常是几十像素（-58 这种），
+        # 点几十下才到位。单步 1、长按连跳 5，既能微调也不折磨人；
+        # 想一步到位可以直接在框里输入数字。
+        self.spin_ovr_off_x.setSingleStep(1)
         self.spin_ovr_off_x.setValue(off_x)
         self.spin_ovr_off_x.setSuffix(" px")
+        self.spin_ovr_off_x.setKeyboardTracking(False)
         self.spin_ovr_off_y = SafeSpinBox()
         self.spin_ovr_off_y.setRange(-4000, 4000)
+        self.spin_ovr_off_y.setSingleStep(1)
         self.spin_ovr_off_y.setValue(off_y)
         self.spin_ovr_off_y.setSuffix(" px")
+        self.spin_ovr_off_y.setKeyboardTracking(False)
         self.spin_ovr_off_x.setToolTip(
             "相对识别到的文字框中心，往右为正、往左为负。\n"
             "例：文字在复选框右边 58 像素 → 填 -58")
