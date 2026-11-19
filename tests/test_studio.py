@@ -2116,6 +2116,29 @@ def test_pick_region_restores_enabled_state() -> None:
         picker_mod.RegionPicker.exec = original_exec
 
 
+def test_alive_detects_destroyed_widget() -> None:
+    """``_alive`` 必须能识别已销毁的 Qt 对象。
+
+    崩溃教训：曾经在拾取结束后遍历**拾取前抓到的父链快照**去调
+    ``setEnabled()``。那些窗口若已被销毁，Qt 底层拿到的是 NULL 的 this，
+    在 qwindows.dll+0x5c135 访问冲突，整个进程消失。
+    """
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication, QWidget
+
+    QApplication.instance() or QApplication([])
+    from studio.picker import _alive
+
+    widget = QWidget()
+    assert _alive(widget) is True
+
+    import shiboken6
+
+    shiboken6.delete(widget)
+    assert _alive(widget) is False, "已销毁的对象必须被判为不存活"
+    assert _alive(None) is False
+
+
 # ---------------------------------------------------------------------------
 # 界面重复重建不能泄漏（实测泄漏 5MB/次，编辑几十次后界面卡死）
 # ---------------------------------------------------------------------------

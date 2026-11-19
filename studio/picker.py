@@ -485,6 +485,31 @@ class RegionPicker(QDialog):
         return self._result
 
 
+def _alive(obj) -> bool:
+    """这个 Qt 对象的 C++ 实例还在吗？
+
+    崩溃教训：曾经在 finally 里遍历**拾取前抓到的父链快照**去调
+    ``setEnabled()``，而拾取期间那些窗口可能已经被销毁。对已销毁的
+    对象调 Qt 方法，底层拿到的是 NULL 的 ``this``，在
+    ``qwindows.dll+0x5c135``（``mov rcx,[rbx+0x68]``）处访问冲突，
+    整个进程当场消失——就是那个反复出现的崩溃。
+
+    所以：动任何非当前作用域创建的 Qt 对象之前，先确认它是活的。
+    """
+    if obj is None:
+        return False
+    try:
+        import shiboken6
+
+        return shiboken6.isValid(obj)
+    except Exception:  # noqa: BLE001 —— 没有 shiboken 时退回 RuntimeError 兜底
+        try:
+            obj.objectName()      # 已销毁会抛 RuntimeError
+            return True
+        except RuntimeError:
+            return False
+
+
 def pick_region(game_width: int, game_height: int,
                 hide_widget: QWidget | None = None,
                 window_title: str = "",
@@ -512,8 +537,8 @@ def pick_region(game_width: int, game_height: int,
     was_visible = hide_widget.isVisible() if hide_widget is not None else False
     # 记下隐藏前的"启用"状态：模态对话框在 exec() 期间会把主窗口 disable 掉，
     # 如果拾取过程中发生异常/提前返回，主窗口会永远停在 disabled——
-    # 表现就是"进程活着、界面点不动"（实测遇到过：Windows 上主窗口 enabled=0）。
-    parent_of_hidden = hide_widget.parentWidget() if hide_widget is not None else None
+    # 表现就是"进程活着、界面点不动"。只记这个布尔值，**不要**在这里抓
+    # 父链窗口的引用：拾取期间它们可能被销毁，之后再用就会在 qwindows.dll 里崩。
     was_enabled = hide_widget.isEnabled() if hide_widget is not None else True
     if hide_widget is not None:
         hide_widget.hide()
@@ -546,22 +571,10 @@ def pick_region(game_width: int, game_height: int,
         # 若从 finally 里抛出去就会盖掉真正的返回值。
         if hide_widget is not None and was_visible:
             try:
-                hide_widget.show()
-                # show() 不保证恢复 enabled：模态对话框在 exec() 期间会把
-                # 自己的父链 disable 掉，而 hide/show 这一来一回可能让 Qt
-                # 记错状态，最后主窗口停在 disabled——表现就是
-                # "进程活着、窗口在、但点哪里都没反应"。
-                # 这里显式兜一次：只要我们进来时它是启用的，就一定还原成启用。
-                if was_enabled and not hide_widget.isEnabled():
-                    hide_widget.setEnabled(True)
-                # 父链上的窗口（主窗口）也可能被留在 disabled，一并还原
-                node = parent_of_hidden
-                while node is not None:
-                    if not node.isEnabled():
-                        node.setEnabled(True)
-                    node = node.parentWidget()
-                hide_widget.raise_()
-                hide_widget.activateWindow()
+                if _alive(hide_widget):
+                    hide_widget.show()
+                    if was_enabled and not hide_widget.isEnabled():
+                        hide_widget.setEnabled(True)
             except RuntimeError:
                 pass
 

@@ -1114,7 +1114,7 @@ def _region_row(dialog: QWidget, line: QLineEdit, game: Game,
         "适合全屏游戏：直接把要识别的区域框出来，不用猜数字。")
 
     def _pick() -> None:
-        from .picker import pick_region
+        from .picker import _alive, pick_region
 
         # 先藏本对话框，否则截图里全是自己的界面
         top = dialog.window()
@@ -1122,16 +1122,19 @@ def _region_row(dialog: QWidget, line: QLineEdit, game: Game,
             region = pick_region(int(game.width), int(game.height), hide_widget=top,
                                  window_title=game.name)
         finally:
-            # 拾取器关掉之后，一定要确认这个对话框还能用。
-            # 曾经出现过：拾取完回到这里，界面看着正常但点哪都没反应——
-            # 因为模态链路里主窗口被留在了 disabled 状态。
+            # 拾取器关掉之后确认这个对话框还能用。
+            # 注意先判活：拾取期间对话框可能已被销毁，对已销毁的 Qt 对象
+            # 调方法会在 qwindows.dll 里访问空指针，进程直接消失。
             try:
-                if not top.isEnabled():
-                    top.setEnabled(True)
-                if not top.isVisible():
-                    top.show()
-                top.raise_()
-                top.activateWindow()
+                if _alive(top):
+                    if not top.isEnabled():
+                        top.setEnabled(True)
+                    if not top.isVisible():
+                        top.show()
+                    top.raise_()
+                    top.activateWindow()
+                if not _alive(line):
+                    return
             except RuntimeError:
                 pass
         if region is None:
