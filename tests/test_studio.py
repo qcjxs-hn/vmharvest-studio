@@ -2018,6 +2018,55 @@ def test_region_picker_close_counts_as_cancel() -> None:
     dialog.deleteLater()
 
 
+def test_capture_does_not_freeze_main_thread() -> None:
+    """截图卡住时主线程必须能脱身（独占全屏游戏会让 grabWindow 长时间不返回）。
+
+    曾经抓图在主线程同步执行：主线程一被堵住，Qt 定时器也没机会跑，
+    兜底超时形同虚设——界面就此冻死。现在改成工作线程 + 超时。
+    """
+    import time
+
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QColor, QImage
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    import studio.picker as picker_mod
+
+    original = picker_mod.grab_screen
+    original_bytes = picker_mod.grab_client_bytes
+    try:
+        # 模拟 grabWindow 卡死 30 秒
+        def hang(hwnd):
+            time.sleep(30)
+            return None
+
+        picker_mod.grab_client_bytes = hang
+        picker_mod.find_game_window = lambda *_a, **_k: 12345   # 假装找到了窗口
+        started = time.monotonic()
+        capture = picker_mod._capture_blocking(
+            1370, 771, "x", delay_ms=0, timeout_ms=800)
+        elapsed = time.monotonic() - started
+        assert capture is None
+        assert elapsed < 8, f"截图卡住时主线程被冻结了 {elapsed:.1f}s"
+
+        # 正常路径仍要拿到图
+        def fast(hwnd):
+            return (b"\x20\x30\x40\xff" * (64 * 32), 64, 32)
+
+        picker_mod.grab_client_bytes = fast
+        picker_mod.window_client_rect = lambda hwnd: (0, 0, 64, 32)
+        capture = picker_mod._capture_blocking(
+            1370, 771, "x", delay_ms=0, timeout_ms=3000)
+        assert capture is not None
+        assert (capture.shot_width, capture.shot_height) == (64, 32)
+        assert capture.image.width() == 64
+    finally:
+        picker_mod.grab_screen = original
+        picker_mod.grab_client_bytes = original_bytes
+
+
 # ---------------------------------------------------------------------------
 # 界面重复重建不能泄漏（实测泄漏 5MB/次，编辑几十次后界面卡死）
 # ---------------------------------------------------------------------------

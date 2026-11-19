@@ -165,6 +165,85 @@ def window_client_rect(hwnd: int) -> tuple[int, int, int, int] | None:
             max(1, rect.right - rect.left), max(1, rect.bottom - rect.top))
 
 
+def grab_client_bytes(hwnd: int) -> tuple[bytes, int, int] | None:
+    """用 Win32 BitBlt 把窗口客户区抓成原始 BGRA 字节。
+
+    **为什么不用 QScreen.grabWindow**
+    --------------------------------
+    1. ``grabWindow`` 是 Qt GUI 调用，只能在主线程用；一旦它在某些独占全屏
+       游戏上卡住，主线程连同界面一起冻死，连超时定时器都没机会触发。
+    2. 纯 ctypes 的 BitBlt 可以在任意线程里跑，卡住了也只是那一个线程，
+       主线程照样能超时回收界面。
+
+    返回 ``(bgra_bytes, width, height)``；失败返回 None。
+    """
+    if sys.platform != "win32" or not hwnd:
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG),
+            ("biHeight", wintypes.LONG), ("biPlanes", wintypes.WORD),
+            ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+            ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
+            ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD),
+            ("biClrImportant", wintypes.DWORD),
+        ]
+
+    rect = wintypes.RECT()
+    if not user32.GetClientRect(hwnd, ctypes.byref(rect)):
+        return None
+    width = max(1, rect.right - rect.left)
+    height = max(1, rect.bottom - rect.top)
+    if width * height <= 0:
+        return None
+
+    hdc_window = user32.GetDC(hwnd)
+    if not hdc_window:
+        return None
+    hdc_mem = gdi32.CreateCompatibleDC(hdc_window)
+    bitmap = gdi32.CreateCompatibleBitmap(hdc_window, width, height)
+    try:
+        if not hdc_mem or not bitmap:
+            return None
+        gdi32.SelectObject(hdc_mem, bitmap)
+        # SRCCOPY：直接位块传送，等同于屏幕上看到的内容
+        gdi32.BitBlt(hdc_mem, 0, 0, width, height, hdc_window, 0, 0, 0x00CC0020)
+        header = BITMAPINFOHEADER()
+        header.biSize = ctypes.sizeof(header)
+        header.biWidth = width
+        header.biHeight = -height   # 负值 = 自上而下，和 QImage 行序一致
+        header.biPlanes = 1
+        header.biBitCount = 32
+        header.biCompression = 0    # BI_RGB
+        buffer = ctypes.create_string_buffer(width * height * 4)
+        if not gdi32.GetDIBits(hdc_mem, bitmap, 0, height, buffer,
+                               ctypes.byref(header), 0):
+            return None
+        return (buffer.raw, width, height)
+    finally:
+        if bitmap:
+            gdi32.DeleteObject(bitmap)
+        if hdc_mem:
+            gdi32.DeleteDC(hdc_mem)
+        user32.ReleaseDC(hwnd, hdc_window)
+
+
+def bytes_to_image(data: bytes, width: int, height: int) -> QImage:
+    """把 :func:`grab_client_bytes` 的 BGRA 字节还原成 QImage。
+
+    这一步**必须在主线程做**（QImage 构建本身不碰 GUI，但保持单线程习惯更稳）。
+    必须 ``copy()``：QImage 只是包着 bytes 的视图，原 buffer 一释放就是野指针。
+    """
+    image = QImage(data, width, height, width * 4, QImage.Format_RGB32)
+    return image.copy()
+
+
 def grab_screen(game_width: int, game_height: int,
                 window_title: str = "") -> Capture | None:
     """截取**游戏窗口的客户区**；找不到窗口时退回整个屏幕。
@@ -181,16 +260,13 @@ def grab_screen(game_width: int, game_height: int,
     rect = window_client_rect(hwnd) if hwnd else None
     if rect is not None:
         x, y, width, height = rect
-        # grabWindow(hwnd) 抓的是窗口客户区，正好是我们要的坐标系。
-        # **尺寸以实际截到的图为准**：窗口可能刚被拖拽缩放，GetClientRect
-        # 返回的值和图的实际像素可能差一帧。
-        pixmap = screen.grabWindow(hwnd)
-        if not pixmap.isNull():
-            shot = pixmap.toImage()
-            shot_w = shot.width() if shot.width() > 0 else max(1, width)
-            shot_h = shot.height() if shot.height() > 0 else max(1, height)
+        # **尺寸以实际抓到的像素为准**：窗口可能刚被拖拽缩放，
+        # GetClientRect 返回的值和实际像素可能差一帧。
+        grabbed = grab_client_bytes(hwnd)
+        if grabbed is not None:
+            data, shot_w, shot_h = grabbed
             return Capture(
-                image=shot,
+                image=bytes_to_image(data, shot_w, shot_h),
                 origin=QPoint(x, y),
                 shot_width=shot_w,
                 shot_height=shot_h,
@@ -428,7 +504,7 @@ def pick_region(game_width: int, game_height: int,
 
     picker: RegionPicker | None = None
     try:
-        capture = _capture_blocking(app, game_width, game_height,
+        capture = _capture_blocking(game_width, game_height,
                                     window_title, max(0, delay_ms))
         if not isinstance(capture, Capture):
             return None
@@ -456,30 +532,65 @@ def pick_region(game_width: int, game_height: int,
             except RuntimeError:
                 pass
 
+def _capture_blocking(game_width: int, game_height: int,
+                      window_title: str, delay_ms: int,
+                      timeout_ms: int = 4000) -> Capture | None:
+    """等 ``delay_ms`` 之后截一张图，**主线程全程不会被卡住**。
 
-def _capture_blocking(app, game_width: int, game_height: int,
-                      window_title: str, delay_ms: int) -> Capture | None:
-    """等 ``delay_ms`` 之后截一张图，期间跑一个局部事件循环。
+    为什么要用普通 Python 线程
+    --------------------------
+    ``QScreen.grabWindow()`` 是同步的 Qt GUI 调用，遇到独占全屏 / DirectX
+    游戏会几秒甚至几十秒不返回。它在主线程跑的话，Qt 定时器同样跑在主线程，
+    主线程一被堵住，任何兜底超时都不会触发，界面就此冻死。实测：加了同线程
+    定时器兜底，30 秒的卡顿依然是 30 秒。
 
-    用「循环 + 状态标志」而不是直接 ``loop.quit()``：定时器可能在
-    ``loop.exec()`` 之前就触发（极端情况下），那样 ``quit()`` 会丢失，
-    这个函数就永远不返回了。
+    所以：
+    1. 截图走 grab_client_bytes（纯 ctypes BitBlt），任意线程可用；
+    2. 用 threading.Thread 在后台抓，**不用 QThread**——QThread 卡在原生
+       调用里时，PySide6 销毁它会 abort 整个进程（实测退出码 0xC0000409）；
+    3. 主线程用 thread.join(timeout) 等，超时就放弃，走取消路径。
+
+    后台线程若真卡住了，它只是个 daemon 线程，不影响主界面也不挡退出。
     """
-    from PySide6.QtCore import QEventLoop
+    import threading
+    import time
 
-    state: dict[str, object] = {"done": False, "capture": None}
-    loop = QEventLoop()
+    hwnd = find_game_window(window_title)
+    state: dict[str, object] = {"data": None}
 
-    def do_grab() -> None:
+    def worker() -> None:
         try:
-            state["capture"] = grab_screen(game_width, game_height, window_title)
-        except Exception:  # noqa: BLE001 —— 截图失败就当没截到，不要让主窗口卡住
-            state["capture"] = None
-        state["done"] = True
-        loop.quit()
+            if hwnd:
+                state["data"] = grab_client_bytes(hwnd)
+        except Exception:  # noqa: BLE001 —— 截图失败就当没截到
+            state["data"] = None
 
-    QTimer.singleShot(delay_ms, do_grab)
-    if not state["done"]:
+    if delay_ms > 0:
+        # 等窗口真正隐藏；这一步很短，且必须让主线程把重绘处理完
+        from PySide6.QtCore import QEventLoop, QTimer
+        loop = QEventLoop()
+        QTimer.singleShot(delay_ms, loop.quit)
         loop.exec()
-    capture = state.get("capture")
-    return capture if isinstance(capture, Capture) else None
+
+    thread = threading.Thread(target=worker, daemon=True, name="studio-grab")
+    thread.start()
+    thread.join(max(0.5, timeout_ms / 1000.0))
+    if thread.is_alive():
+        # 放弃等待：daemon 线程随进程结束，不拖住界面
+        return None
+
+    grabbed = state.get("data")
+    if not isinstance(grabbed, tuple) or len(grabbed) != 3:
+        return None
+    data, shot_w, shot_h = grabbed
+    # QImage 在主线程创建，且必须 copy() 脱离 bytes 缓冲
+    origin = window_client_rect(hwnd) if hwnd else None
+    return Capture(
+        image=bytes_to_image(data, shot_w, shot_h),
+        origin=QPoint(origin[0], origin[1]) if origin else QPoint(0, 0),
+        shot_width=shot_w,
+        shot_height=shot_h,
+        game_width=max(1, game_width),
+        game_height=max(1, game_height),
+        window_title=window_title,
+    )
