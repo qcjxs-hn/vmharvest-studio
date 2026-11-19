@@ -226,6 +226,12 @@ def _install_native_dumper(log_path: Path) -> None:
         from . import crashdump
 
         crashdump.install(str(log_path))
+        # 默认不装轨迹：setprofile 会让每次函数调用都回调一次，界面会明显变卡。
+        # 排查崩溃时设环境变量 STUDIO_TRACE=1 打开。
+        import os
+
+        if os.environ.get("STUDIO_TRACE") == "1":
+            crashdump.install_trace(str(log_path))
     except Exception:  # noqa: BLE001 —— 记录器装不上也不能影响启动
         pass
 

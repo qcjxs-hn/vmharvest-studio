@@ -107,6 +107,45 @@ class IMAGEHLP_MODULE64(ctypes.Structure):
 
 _MODULES: list[tuple[int, int, str]] = []
 
+#: 最近执行的 Python 位置（环形缓冲）。崩溃时把这段写出来，
+#: 就能知道"崩之前最后在跑什么"——比只看崩溃点更有用。
+_TRAIL: list[str] = []
+_TRAIL_MAX = 200
+
+
+def install_trace(log_path: str, max_size: int = _TRAIL_MAX) -> None:
+    """记录最近执行过的函数（按行号），供崩溃时回放。
+
+    用 ``sys.setprofile``：开销比 settrace 低，且只在 call/return 时触发。
+    记录内容控制得很短，避免把日志写爆。
+    """
+    import os
+
+    def profiler(frame, event, arg):
+        if event not in ("call", "return"):
+            return
+        trail = _TRAIL
+        if len(trail) >= max_size:
+            del trail[: max_size // 2]
+        filename = frame.f_code.co_filename
+        if "vmharvest-studio" not in filename:
+            return
+        trail.append(f"{'→' if event == 'call' else '←'} "
+                     f"{os.path.basename(filename)}:{frame.f_lineno} "
+                     f"{frame.f_code.co_name}")
+
+    def flush_trail(write) -> None:
+        if not _TRAIL:
+            write("\n[没有轨迹记录]\n")
+            return
+        write("\n----- 崩溃前最后执行的 60 步 -----\n")
+        for line in _TRAIL[-60:]:
+            write(f"  {line}\n")
+        write("----- 轨迹结束 -----\n")
+
+    install.flush = flush_trail           # type: ignore[attr-defined]
+    sys.setprofile(profiler)
+
 
 def _collect_modules() -> None:
     """枚举进程内所有模块的基址和大小，用于把地址折算成 模块+偏移。"""
@@ -203,6 +242,19 @@ def install(log_path: str) -> None:
             with lock:
                 write(f"\n===== 原生崩溃 {CODES.get(code, hex(code))} "
                       f"@ {_describe(addr)} ({hex(addr)}) =====\n")
+                # 地址是 0 时也留下线索：当前 Rip/Rsp/Rbp 在哪，
+                # 以及出错指令的字节（能看出是读还是写、偏移多少）
+                write(f"  Rip={_describe(context.Rip)}  Rsp={hex(context.Rsp)}  "
+                      f"Rbp={hex(context.Rbp)}\n")
+                try:
+                    if context.Rip:
+                        code_bytes = ctypes.string_at(context.Rip, 16)
+                        write(f"  指令字节: {code_bytes.hex()}\n")
+                except Exception:  # noqa: BLE001
+                    pass
+                flush = getattr(install, "flush", None)
+                if callable(flush):
+                    flush(write)
                 frame = STACKFRAME64()
                 frame.AddrPC_Offset = context.Rip
                 frame.AddrFrame_Offset = context.Rbp
