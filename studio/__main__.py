@@ -147,11 +147,71 @@ def _install_faulthandler(log_path: Path) -> None:
     try:
         handle = open(log_path, "a", encoding="utf-8", buffering=1)
         faulthandler.enable(file=handle, all_threads=True)
-        # 同时装一个"卡死探针"：主线程卡住超过 10 秒就把栈打出来
-        faulthandler.dump_traceback_later(600, repeat=True, file=handle,
-                                          exit=False)
+        _HEARTBEAT_LOG = handle
+        _start_heartbeat_watchdog(handle)
     except (OSError, RuntimeError):
         pass
+
+
+def _start_heartbeat_watchdog(handle) -> None:
+    """主线程心跳监控：一旦界面不再响应，立刻把所有线程的栈写进日志。
+
+    为什么需要：崩溃是"界面先卡死，几十秒后才崩"，而且崩溃点在
+    ``app.exec()`` 里，Python 层拿不到任何帧。等它崩了才知道就晚了。
+    这里用一个后台守护线程盯着主线程的"心跳"——主线程每次事件循环转一圈
+    都 +1，后台 3 秒没见到变化就判定卡住并 dump 全部线程栈。
+    这样日志里能留下**卡住当时**的调用栈，而不是崩溃后的空壳。
+    """
+    import sys
+    import threading
+    import time
+    import traceback
+
+    state = {"beat": 0, "reported": False}
+
+    def pump() -> None:
+        # 由主线程定时器驱动：能跑到这里说明事件循环是通的
+        state["beat"] += 1
+        state["reported"] = False
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(1000, pump)
+
+    def watchdog() -> None:
+        last = -1
+        stalled_since = None
+        while True:
+            time.sleep(1.0)
+            beat = state["beat"]
+            if beat == last:
+                if stalled_since is None:
+                    stalled_since = time.time()
+                elif time.time() - stalled_since > 3 and not state["reported"]:
+                    state["reported"] = True
+                    try:
+                        main_id = threading.main_thread().ident
+                        handle.write(
+                            f"\n===== 界面卡住（主线程 {int(time.time()-stalled_since)} 秒无心跳）"
+                            f"  {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n")
+                        frames = sys._current_frames()
+                        # 主线程放最前面：卡住的现场在这里
+                        order = [main_id] + [t for t in frames if t != main_id]
+                        for tid in order:
+                            frame = frames.get(tid)
+                            if frame is None:
+                                continue
+                            tag = "  <<< 主线程（界面线程）" if tid == main_id else ""
+                            handle.write(f"\n--- 线程 {tid}{tag} ---\n")
+                            handle.write("".join(traceback.format_stack(frame)))
+                        handle.flush()
+                    except Exception:  # noqa: BLE001
+                        pass
+            else:
+                last = beat
+                stalled_since = None
+
+    from PySide6.QtCore import QTimer
+    QTimer.singleShot(1000, pump)
+    threading.Thread(target=watchdog, daemon=True, name="studio-watchdog").start()
 
 
 def _bring_to_front(window) -> None:
