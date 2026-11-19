@@ -1955,6 +1955,69 @@ def test_region_picker_has_no_parent_so_it_outlives_main_window() -> None:
         "picker 必须以 parent=None 创建，否则主窗口销毁时会连带崩"
 
 
+def test_region_picker_covers_game_client_area_not_whole_screen() -> None:
+    """拾取器只盖游戏客户区，不能 showFullScreen 铺满整屏。
+
+    铺满整屏时用户分不清"正在框选"还是"软件卡死了"（实际就这么被误报过），
+    而且平白多占一个屏幕的后缓冲。
+    """
+    import inspect
+
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QColor, QImage
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio import picker as picker_mod
+
+    # 只检查真正被调用的语句，注释里解释「不要这么做」不算
+    import re
+
+    source = inspect.getsource(picker_mod.pick_region)
+    code_only = "\n".join(line.split("#", 1)[0] for line in source.splitlines())
+    assert not re.search(r"\.showFullScreen\s*\(", code_only), \
+        "pick_region 不能 showFullScreen()，会铺满整屏"
+
+    image = QImage(1370, 771, QImage.Format_RGB32)
+    image.fill(QColor("#203040"))
+    capture = picker_mod.Capture(image=image, origin=QPoint(2658, 388),
+                                 shot_width=1370, shot_height=771,
+                                 game_width=1370, game_height=771)
+    dialog = picker_mod.RegionPicker(capture)
+    dialog.show()
+    QApplication.processEvents()
+    assert not dialog.isFullScreen()
+    assert dialog.geometry().width() == 1370
+    assert dialog.geometry().height() == 771
+    # 必须有可点的取消出口，不能只靠 Esc
+    assert dialog.btn_cancel.isVisible()
+    assert dialog.btn_cancel.rect().right() <= dialog.width()
+    dialog.deleteLater()
+
+
+def test_region_picker_close_counts_as_cancel() -> None:
+    """点 × 关掉拾取器要等价于取消，否则调用方会一直等下去。"""
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QColor, QImage
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio.picker import Capture, RegionPicker
+
+    image = QImage(800, 600, QImage.Format_RGB32)
+    image.fill(QColor("#203040"))
+    dialog = RegionPicker(Capture(image=image, origin=QPoint(0, 0),
+                                  shot_width=800, shot_height=600,
+                                  game_width=800, game_height=600))
+    dialog.show()
+    QApplication.processEvents()
+    dialog.close()
+    assert dialog.result() == 0, "关闭应当被当成取消（Rejected）"
+    dialog.deleteLater()
+
+
 # ---------------------------------------------------------------------------
 # 界面重复重建不能泄漏（实测泄漏 5MB/次，编辑几十次后界面卡死）
 # ---------------------------------------------------------------------------

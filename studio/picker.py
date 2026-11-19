@@ -36,7 +36,7 @@ from dataclasses import dataclass
 
 from PySide6.QtCore import QPoint, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QKeyEvent, QPainter, QPen
-from PySide6.QtWidgets import QDialog, QLabel, QWidget
+from PySide6.QtWidgets import QDialog, QLabel, QPushButton, QWidget
 
 
 @dataclass
@@ -235,17 +235,22 @@ class RegionPicker(QDialog):
         self._result: list[int] | None = None
 
         self.setWindowTitle("拖一个方框选出区域（Esc 取消）")
+        # 置顶是必要的：拾取器要盖在游戏窗口上让你框选。
+        # 但**只覆盖游戏客户区那一块**，不 showFullScreen()——铺满整屏
+        # 会让用户分不清"我在框选"还是"软件卡了"，而且浪费一整个屏幕的后缓冲。
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setCursor(Qt.CrossCursor)
         self.setMouseTracking(True)
         # 提示条不透明：半透明窗口在这种"全屏截图 + 实时拖框"的场景下
         # 会让 Windows 合成器每帧重做一次图层，实测容易在 qwindows.dll 里崩。
         self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+        self.setAttribute(Qt.WA_DeleteOnClose, False)
 
         self.hint = QLabel(self)
         self.hint.setObjectName("PickerHint")
         self.hint.setText(
-            f"在图上拖一个方框框住目标区域　·　Esc / 右键 取消\n"
+            f"拖一个方框框住目标区域，松手确认\n"
+            f"Esc / 右键 取消　·　{self._cancel_text()}\n"
             f"{capture.describe_mismatch()}")
         # 用不透明背景色，而不是 rgba(...)：理由同上。
         self.hint.setStyleSheet(
@@ -253,8 +258,45 @@ class RegionPicker(QDialog):
             "padding: 8px 14px; font-size: 13px;")
         self.hint.adjustSize()
 
+        # 醒目的「取消」按钮：光靠 Esc 不够，用户第一反应是找可点的东西。
+        self.btn_cancel = QPushButton("取消 (Esc)", self)
+        self.btn_cancel.setObjectName("Danger")
+        self.btn_cancel.setCursor(Qt.PointingHandCursor)
+        self.btn_cancel.setFixedSize(112, 32)
+        self.btn_cancel.setStyleSheet(
+            "QPushButton{background:#EF4444;color:white;border:0;border-radius:6px;"
+            "font-size:13px;font-weight:600;}"
+            "QPushButton:hover{background:#F87171;}")
+        self.btn_cancel.clicked.connect(self.reject)
+
+        # 摆到游戏客户区的位置。pick_region 里也不能再 showFullScreen() 覆盖它。
         geo = capture.origin
         self.setGeometry(geo.x(), geo.y(), capture.shot_width, capture.shot_height)
+        self._place_buttons()
+
+    def _cancel_text(self) -> str:
+        return "点右上角「取消」"
+
+    def _place_buttons(self) -> None:
+        """把提示条和取消按钮放到右上角，不压住要框的区域。"""
+        margin = 12
+        btn = self.btn_cancel
+        btn.move(max(margin, self.width() - btn.width() - margin), margin)
+        btn.raise_()
+        hint_w = min(self.hint.width(), max(200, btn.x() - margin * 2))
+        self.hint.setFixedWidth(hint_w)
+        self.hint.move(margin, margin)
+        self.hint.raise_()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._place_buttons()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        """用户点 × 或 Alt+F4 关闭时当成取消，绝不能让调用方永远等下去。"""
+        if self._result is None:
+            self.reject()
+        super().closeEvent(event)
 
     # --- 绘制 ---------------------------------------------------------
     def paintEvent(self, event) -> None:  # noqa: N802
@@ -393,9 +435,13 @@ def pick_region(game_width: int, game_height: int,
 
         # parent=None：见上面第 1 点
         picker = RegionPicker(capture, None)
-        picker.showFullScreen()
+        # 用 show() 保留 RegionPicker 里算好的几何（只盖住游戏客户区），
+        # 千万别 showFullScreen()——那会铺满整个屏幕，用户分不清"在框选"
+        # 还是"软件卡住了"，而且平白多占一整个屏幕的后缓冲（实测工作集 +700MB）。
+        picker.show()
         picker.raise_()
         picker.activateWindow()
+        picker.setFocus()
         return picker.region() if picker.exec() else None
     finally:
         if picker is not None:
