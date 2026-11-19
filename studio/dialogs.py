@@ -20,7 +20,8 @@ from . import themes
 from .model import (ACTION_LABELS, Block, Game, Match, Match as MatchModel,
                     Step, new_id, slugify)
 from .themes import KIND_COLORS, icon
-from .widgets import Card, EmptyState, hbox, Pill, SafeComboBox, SafeDoubleSpinBox, SafeSpinBox, Separator
+from .widgets import (Card, clear_layout, EmptyState, hbox, Pill, SafeComboBox,
+                      SafeDoubleSpinBox, SafeSpinBox, Separator)
 
 ACTION_ORDER = ["tap", "long_press", "shot", "swipe", "swipe_to", "scroll_shots",
                 "wait", "key", "input", "check", "navigate"]
@@ -189,8 +190,7 @@ class MatchEditor(QWidget):
 
     def _clear(self) -> None:
         for widget in self._widgets:
-            widget.setParent(None)
-            widget.setParent(None)
+            # 不 setParent(None)：那会让控件变成游离顶层窗口，泄漏并拖垮界面
             widget.hide()
             widget.deleteLater()
         self._widgets = []
@@ -424,13 +424,7 @@ class BlockEditor(QDialog):
 
     def _select_step(self, index: int) -> None:
         self.current_index = max(0, index)
-        while self.editor_layout.count():
-            item = self.editor_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.setParent(None)
-                widget.hide()
-                widget.deleteLater()
+        clear_layout(self.editor_layout)
         if not self.block.steps:
             self.editor_layout.addWidget(EmptyState("还没有步骤", "点上方「添加步骤」开始"))
             self.editor_layout.addStretch(1)

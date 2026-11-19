@@ -1953,3 +1953,71 @@ def test_region_picker_has_no_parent_so_it_outlives_main_window() -> None:
     source = inspect.getsource(picker_mod.pick_region)
     assert "RegionPicker(capture, None)" in source, \
         "picker 必须以 parent=None 创建，否则主窗口销毁时会连带崩"
+
+
+# ---------------------------------------------------------------------------
+# 界面重复重建不能泄漏（实测泄漏 5MB/次，编辑几十次后界面卡死）
+# ---------------------------------------------------------------------------
+def test_rebuild_does_not_leak_widgets() -> None:
+    """反复重建流程画布，控件总数必须稳定。
+
+    曾经的写法是 ``card.setParent(None); card.deleteLater()``：摘父之后卡片
+    变成顶层窗口，Qt 回收不掉，每重建一次泄漏 38 张卡片（约 5MB），编辑
+    几十次就吃满 1GB，界面随之卡死。这里守住「控件总数不随重建次数增长」。
+
+    注意：必须在**真实事件循环**里跑。``processEvents()`` 默认不处理
+    DeferredDelete，直接用它会让本测试误报。
+    """
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio.flowcanvas import FlowCanvas
+    from studio.model import demo_workspace
+
+    game = demo_workspace().games[0]
+    canvas = FlowCanvas()
+    canvas.bind(game, game.flows[0])
+
+    def spin(ms: int = 30) -> None:
+        loop = QEventLoop()
+        QTimer.singleShot(ms, loop.quit)
+        loop.exec()
+
+    spin()
+    baseline = len(QApplication.allWidgets())
+    tops_baseline = len(QApplication.topLevelWidgets())
+
+    for _ in range(8):
+        canvas.bind(game, game.flows[0])
+        spin()
+
+    after = len(QApplication.allWidgets())
+    tops_after = len(QApplication.topLevelWidgets())
+    assert after <= baseline, f"重建后控件数从 {baseline} 涨到 {after}，说明没回收"
+    assert tops_after <= tops_baseline, \
+        f"重建产生了游离顶层窗口：{tops_baseline} → {tops_after}"
+    canvas.deleteLater()
+
+
+def test_clear_layout_keeps_widgets_parented() -> None:
+    """clear_layout 不能把控件摘成游离顶层窗口。"""
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
+
+    QApplication.instance() or QApplication([])
+    from studio.widgets import clear_layout
+
+    host = QWidget()
+    layout = QVBoxLayout(host)
+    kids = [QWidget(host) for _ in range(3)]
+    for kid in kids:
+        layout.addWidget(kid)
+
+    tops_before = len(QApplication.topLevelWidgets())
+    clear_layout(layout)
+    assert layout.count() == 0
+    assert len(QApplication.topLevelWidgets()) == tops_before, \
+        "clear_layout 把子控件变成了顶层窗口"
+    host.deleteLater()

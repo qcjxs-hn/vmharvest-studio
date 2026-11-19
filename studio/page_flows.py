@@ -16,7 +16,8 @@ from . import themes
 from .flowcanvas import BlockLibrary, FlowCanvas, FlowTabs
 from .model import Flow, Game, Match, new_id, slugify, unique_key
 from .themes import KIND_COLORS
-from .widgets import Card, EmptyState, hbox, PageHeader, Pill, SafeComboBox, Separator
+from .widgets import (Card, clear_layout, EmptyState, hbox, PageHeader, Pill,
+                      SafeComboBox, Separator)
 
 
 def _icon_button(text: str, glyph: str, primary: bool = False,
@@ -244,13 +245,7 @@ class FlowPage(QWidget):
 
     # ------------------------------------------------------------------
     def _render_right(self) -> None:
-        while self.right_layout.count():
-            item = self.right_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.setParent(None)
-                widget.hide()
-                widget.deleteLater()
+        clear_layout(self.right_layout)
         flow = self.current_flow() if self.game else None
         if self.game is None or flow is None:
             self.right_layout.addWidget(EmptyState("未选择流程", "选一个游戏和一个流程"))

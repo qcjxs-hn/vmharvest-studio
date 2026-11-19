@@ -11,7 +11,8 @@ from PySide6.QtWidgets import (QComboBox, QFileDialog, QFrame, QGridLayout, QHBo
 from . import themes
 from .model import Game, Match, new_id, now_iso, slugify, unique_key
 from .themes import icon
-from .widgets import Card, EmptyState, hbox, PageHeader, Pill, SafeComboBox, SafeSpinBox, Separator
+from .widgets import (Card, clear_layout, EmptyState, hbox, PageHeader, Pill,
+                      SafeComboBox, SafeSpinBox, Separator)
 
 
 class GameCard(QFrame):
@@ -305,13 +306,7 @@ class GamePage(QWidget):
         self.select(target.id if target else "")
 
     def _rebuild_list(self) -> None:
-        while self.list_layout.count():
-            item = self.list_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.setParent(None)
-                widget.hide()
-                widget.deleteLater()
+        clear_layout(self.list_layout)
         if not self.games:
             self.list_layout.addWidget(EmptyState("还没有游戏", "点右上角「新游戏」创建"))
         for game in self.games:
@@ -377,13 +372,7 @@ class GamePage(QWidget):
             self.active_hint.setText("还没有默认流程，去「流程编排」页建一个")
 
     def _rebuild_advance(self) -> None:
-        while self.adv_layout.count():
-            item = self.adv_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.setParent(None)
-                widget.hide()
-                widget.deleteLater()
+        clear_layout(self.adv_layout)
         game = self.current
         if game is None:
             return

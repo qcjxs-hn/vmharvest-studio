@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QLineE
 from . import themes
 from .model import Block, Flow, Game, Step, new_id
 from .themes import KIND_COLORS
+from .widgets import clear_layout
 
 MIME_BLOCK = "application/x-studio-block"
 CARD_HEIGHT = 74
@@ -502,8 +503,18 @@ class FlowCanvas(QWidget):
         self.rebuild()
 
     def rebuild(self) -> None:
+        """重建所有卡片。
+
+        **不要 ``setParent(None)``**：把卡片从父树摘下来会让它变成
+        顶层窗口（Windows 上还给原生句柄），而 ``deleteLater()`` 只投递
+        一个 DeferredDelete 事件——事件一旦被后续的 ``rebuild()`` 挤掉或者
+        没跑到，这些卡片就永远留在 ``QApplication.topLevelWidgets()`` 里。
+        实测每重建一次泄漏 5MB，编辑几十次就是 1GB，界面随之卡成一片。
+        保持父子关系再 ``deleteLater()``，Qt 会随父对象正常回收。
+        """
         for card in self.cards:
-            card.setParent(None)
+            card.hide()
+            card.setParent(self)
             card.deleteLater()
         self.cards = []
         if self.game is None or self.flow is None:
@@ -1292,13 +1303,8 @@ class BlockLibrary(QWidget):
         self._rebuild()
 
     def _rebuild(self) -> None:
-        while self.host_layout.count():
-            item = self.host_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.setParent(None)
-                widget.hide()
-                widget.deleteLater()
+        # 别 setParent(None)：会让控件变成游离顶层窗口（见 widgets.clear_layout）
+        clear_layout(self.host_layout)
         if self.game is None:
             self.host_layout.addStretch(1)
             return
@@ -1406,13 +1412,7 @@ class FlowTabs(QWidget):
         self._rebuild()
 
     def _rebuild(self) -> None:
-        while self.layout.count():
-            item = self.layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.setParent(None)
-                widget.hide()
-                widget.deleteLater()
+        clear_layout(self.layout)
         if self.game is None:
             return
         group: list[QPushButton] = []

@@ -28,7 +28,8 @@ from .model import (Game, InputSetting, Issue, OcrSetting, Target,
 from urllib.parse import urlsplit
 
 from .themes import icon
-from .widgets import Card, EmptyState, hbox, LogView, PageHeader, Pill, SafeComboBox, Separator
+from .widgets import (Card, clear_layout, EmptyState, hbox, LogView, PageHeader,
+                      Pill, SafeComboBox, Separator)
 
 
 # ---------------------------------------------------------------------------
@@ -544,7 +545,7 @@ class PublishPage(QWidget):
         holder = self.target_host
         old = self._target_cards_host
         if old is not None:
-            old.setParent(None)
+            # 保留父子关系，别 setParent(None)——那样它会变成游离顶层窗口泄漏
             old.hide()
             old.deleteLater()
         targets = list(self.ws.targets) if self.ws else []
@@ -841,13 +842,7 @@ class PublishPage(QWidget):
 
     # ------------------------------------------------------------------
     def refresh_validation(self) -> None:
-        while self.issues_layout.count():
-            item = self.issues_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.setParent(None)
-                widget.hide()
-                widget.deleteLater()
+        clear_layout(self.issues_layout)
         if self.game is None:
             self.issues_layout.addWidget(QLabel("未选择游戏"))
             self.btn_push.setEnabled(False)
@@ -983,13 +978,7 @@ class PublishPage(QWidget):
                     f"点上方「启动服务」把 {port} 端口开起来。", "warn")
 
     def _render_files(self, result) -> None:
-        while self.files_layout.count():
-            item = self.files_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.setParent(None)
-                widget.hide()
-                widget.deleteLater()
+        clear_layout(self.files_layout)
         directory: Path = result.directory
         try:
             names = sorted(p.name for p in directory.iterdir() if p.is_file())

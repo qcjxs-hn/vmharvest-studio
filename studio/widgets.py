@@ -312,6 +312,38 @@ class Separator(QFrame):
         self.setFixedHeight(1)
 
 
+def clear_layout(layout) -> None:
+    """清空一个布局里所有控件，并且**保证它们真的会被回收**。
+
+    为什么需要这个函数
+    ------------------
+    常见写法是 ``widget.setParent(None); widget.deleteLater()``。这在 Windows
+    上会留下泄漏：``setParent(None)`` 把控件从父树摘下来，它就变成了一个
+    顶层窗口（还会拿到原生窗口句柄），而 ``deleteLater()`` 只是往事件队列
+    投递一个 DeferredDelete——反复重建界面时这些事件会排队堆积，那些控件
+    就一直挂在 ``QApplication.topLevelWidgets()`` 里释放不掉。
+
+    实测：反复切流程时每次重建泄漏 5 MB（38 张卡片全部变成游离顶层窗口），
+    编辑几十次就吃掉 1 GB，界面随之卡死。正确做法是**保留父子关系**，
+    只隐藏 + deleteLater，让 Qt 走正常的父对象回收路径。
+
+    子布局里的控件也一并处理（递归）。
+    """
+    while layout.count():
+        item = layout.takeAt(0)
+        if item is None:
+            continue
+        widget = item.widget()
+        if widget is not None:
+            widget.hide()
+            widget.deleteLater()
+            continue
+        child = item.layout()
+        if child is not None:
+            clear_layout(child)
+            child.deleteLater()
+
+
 def hbox(*widgets, spacing: int = 8, margins: tuple[int, int, int, int] = (0, 0, 0, 0)) -> QHBoxLayout:
     layout = QHBoxLayout()
     layout.setSpacing(spacing)

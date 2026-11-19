@@ -22,7 +22,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QFo
 
 from . import themes
 from .model import Game, KeyBinding, new_id, slugify, unique_key
-from .widgets import Card, EmptyState, hbox, PageHeader, Pill, SafeSpinBox, Separator
+from .widgets import (Card, clear_layout, EmptyState, hbox, PageHeader, Pill,
+                      SafeSpinBox, Separator)
 
 
 class KeyBadge(QFrame):
@@ -239,14 +240,7 @@ class KeysPage(QWidget):
         self._refresh_preview()
 
     def _rebuild_rows(self) -> None:
-        while self.rows_layout.count():
-            item = self.rows_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.setParent(None)
-                widget.setParent(None)
-                widget.hide()
-                widget.deleteLater()
+        clear_layout(self.rows_layout)
         self.rows = []
         if self.game is None:
             self.rows_layout.addWidget(EmptyState("未选择游戏", "先在「游戏」页选一个"))

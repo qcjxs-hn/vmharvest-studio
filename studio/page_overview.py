@@ -9,7 +9,8 @@ from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel, QPushBu
 from . import publish as pub
 from .model import Game, Workspace
 from .themes import icon
-from .widgets import Card, Dot, PageHeader, Pill, Separator, StatTile, hbox
+from .widgets import (Card, clear_layout, Dot, PageHeader, Pill, Separator,
+                      StatTile, hbox)
 
 
 class EnvWorker(QThread):
@@ -385,13 +386,7 @@ class OverviewPage(QWidget):
         self.tile_blocks.set_value(str(len(game.blocks)) if game else "0", "块可复用积木")
         self.tile_flows.set_value(str(len(game.flows)) if game else "0", "个流程")
         # 流程一览
-        while self.flows_layout.count():
-            item = self.flows_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.setParent(None)
-                widget.hide()
-                widget.deleteLater()
+        clear_layout(self.flows_layout)
         if game is None:
             empty = QLabel("没有游戏")
             empty.setObjectName("Dim")
