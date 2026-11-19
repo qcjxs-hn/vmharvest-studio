@@ -930,7 +930,8 @@ class FlowItemDialog(QDialog):
             form.addRow("<b>本次识别文字</b>", self.edit_ovr_text)
             rows_added += 1
         if "region" in caps:
-            form.addRow("<b>本次限定区域</b>", self.edit_ovr_region)
+            form.addRow("<b>本次限定区域</b>", _region_row(self, self.edit_ovr_region,
+                                                       self.game, "本次限定区域"))
             rows_added += 1
         if "score_min" in caps:
             form.addRow("本次置信度", self.edit_ovr_score)
@@ -1096,6 +1097,43 @@ class FlowItemDialog(QDialog):
             patch["overrides"] = ovr
         patch["disabled"] = bool(self.chk_disabled.isChecked())
         return patch
+
+
+def _region_row(dialog: QWidget, line: QLineEdit, game: Game,
+                what: str = "区域") -> QWidget:
+    """「输入框 + 拾取」组合行。
+
+    全屏游戏下没人知道该填什么数字，所以给一个按钮：截图 → 在图上拖方框 →
+    自动把 ``[左,上,右,下]`` 填回来（已按游戏分辨率换算好）。
+    """
+    holder = QWidget()
+    box = QHBoxLayout(holder)
+    box.setContentsMargins(0, 0, 0, 0)
+    box.setSpacing(6)
+    box.addWidget(line, 1)
+
+    button = QPushButton("拾取")
+    button.setObjectName("Ghost")
+    button.setCursor(Qt.PointingHandCursor)
+    button.setToolTip(
+        "点一下：把本窗口藏起来 → 截一张全屏 → 在图上拖方框 → 自动填回坐标。\n"
+        "适合全屏游戏：直接把要识别的区域框出来，不用猜数字。")
+
+    def _pick() -> None:
+        from .picker import pick_region
+
+        # 先藏本对话框，否则截图里全是自己的界面
+        top = dialog.window()
+        region = pick_region(int(game.width), int(game.height), hide_widget=top,
+                             window_title=game.name)
+        if region is None:
+            return
+        line.setText(",".join(str(v) for v in region))
+        line.setFocus()
+
+    button.clicked.connect(_pick)
+    box.addWidget(button)
+    return holder
 
 
 def _form_separator() -> QWidget:

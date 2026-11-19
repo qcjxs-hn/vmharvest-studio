@@ -1722,3 +1722,68 @@ def test_logout_flow_is_independently_runnable() -> None:
         else:
             # full 末尾必须是下线
             assert steps[-1].name == "点退出"
+
+
+# ---------------------------------------------------------------------------
+# 区域拾取器：坐标必须是「游戏客户区相对坐标」，不是屏幕坐标
+# ---------------------------------------------------------------------------
+def _capture(shot_w, shot_h, game_w, game_h):
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio.picker import Capture
+
+    return Capture(image=None, origin=QPoint(0, 0),
+                   shot_width=shot_w, shot_height=shot_h,
+                   game_width=game_w, game_height=game_h)
+
+
+def test_picker_maps_one_to_one_when_sizes_match() -> None:
+    """截图尺寸 == 游戏分辨率时，拖框范围原样输出。"""
+    from PySide6.QtCore import QRect
+
+    cap = _capture(1370, 771, 1370, 771)
+    assert cap.to_game(QRect(100, 200, 300, 150)) == [100, 200, 400, 350]
+    assert cap.to_game(QRect(0, 0, 1370, 771)) == [0, 0, 1370, 771]
+
+
+def test_picker_scales_when_screenshot_is_double() -> None:
+    """高分屏 2x 缩放时，截图是 2740 宽，要折半回游戏坐标。"""
+    from PySide6.QtCore import QRect
+
+    cap = _capture(2740, 1542, 1370, 771)
+    assert cap.to_game(QRect(200, 400, 600, 300)) == [100, 200, 400, 350]
+
+
+def test_picker_clamps_inside_game_area() -> None:
+    """拖出画面外的部分要被夹住，并且保证 left<right、top<bottom。"""
+    from PySide6.QtCore import QRect
+
+    cap = _capture(1370, 771, 1370, 771)
+    left, top, right, bottom = cap.to_game(QRect(1300, 700, 300, 300))
+    assert 0 <= left < right <= 1370
+    assert 0 <= top < bottom <= 771
+
+
+def test_picker_region_is_valid_for_engine() -> None:
+    """拾取出来的区域必须能通过 studio 的校验（引擎会因非法区域报错）。"""
+    from PySide6.QtCore import QRect
+
+    cap = _capture(1370, 771, 1370, 771)
+    region = cap.to_game(QRect(500, 300, 200, 120))
+    issues: list = []
+    Match(by="ocr", text="x", region=region).validate("t", issues)
+    assert not [i for i in issues if i.level == "error"], issues
+
+
+def test_find_game_window_returns_zero_for_unknown_title() -> None:
+    """找不到窗口时返回 0，调用方据此退回截全屏。"""
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio.picker import find_game_window
+
+    assert find_game_window("绝对不存在的窗口标题zzz") == 0
