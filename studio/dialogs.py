@@ -1110,8 +1110,10 @@ def _region_row(dialog: QWidget, line: QLineEdit, game: Game,
     button.setObjectName("Ghost")
     button.setCursor(Qt.PointingHandCursor)
     button.setToolTip(
-        "点一下：把本窗口藏起来 → 截一张全屏 → 在图上拖方框 → 自动填回坐标。\n"
-        "适合全屏游戏：直接把要识别的区域框出来，不用猜数字。")
+        "点一下：把本窗口挪开 → 截一张游戏画面 → 在图上拖方框 → 自动填回坐标。\n"
+        "适合全屏游戏：直接把要识别的区域框出来，不用猜数字。\n\n"
+        "如果这个按钮会让程序崩溃，可以改用命令行工具截图后手填：\n"
+        "  python tools\\pick_coords.py <游戏窗口标题>")
 
     def _pick() -> None:
         from .picker import _alive, pick_region
