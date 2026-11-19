@@ -617,6 +617,63 @@ class Flow:
 
 
 @dataclass
+class InputSetting:
+    """操作模式：写进 ``flow.json`` 的 ``input`` 段，让采集端按脚本声明的方式操作。
+
+    契约（与 vmharvest-agent-pc 的 ``winwindow.py`` 对齐）::
+
+        "input": {
+          "mode": "send",          // send | post | auto
+          "lock_cursor": true      // 采集期间把光标锁在游戏窗口内
+        }
+
+    * ``send`` —— SendInput 真实鼠标：物理光标会动，必须前台
+    * ``post`` —— PostMessage 后台点击：不抢窗口、光标不动；被拒时**不回退**
+    * ``auto`` —— 先试 post，不行再退回 send（引擎现在就是这样）
+    * ``lock_cursor`` —— 独立开关，true 时采集期间 ClipCursor 锁在客户区
+
+    为什么放在脚本里而不是全局配置：不同游戏、不同窗口**能用的方式不一样**。
+    ``_fy_keys`` 在烽烟破晓上实测必须用 ``send``；别的游戏 post 就够。
+    没写这个段时采集端保持 ``auto``，不影响已有脚本。
+    """
+
+    #: 采集端默认 auto（探测）；这里默认 auto 以保持行为不变
+    mode: str = "auto"
+    lock_cursor: bool = False
+
+    MODES = ("auto", "send", "post")
+    LABELS = {
+        "auto": "自动（先试后台，不行退回真实鼠标）",
+        "send": "真实鼠标（SendInput，要前台）",
+        "post": "后台点击（PostMessage，不抢窗口）",
+    }
+    HINTS = {
+        "auto": "默认。能后台就后台，不行自动改用真实鼠标——最省心。",
+        "send": "物理光标会动、窗口会被拉到前台。"
+                "后台点击被游戏拒绝时（烽烟破晓这类）必须用它。",
+        "post": "不抢窗口、光标不动，可以多开。被拒时**直接报错**，不会偷偷改用真实鼠标。",
+    }
+
+    def as_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {"mode": self.mode}
+        # lock_cursor 只在打开时写：默认不锁，写出来反而会让采集端以为要锁
+        if self.lock_cursor:
+            data["lock_cursor"] = True
+        return data
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> "InputSetting":
+        raw = raw if isinstance(raw, dict) else {}
+        mode = str(raw.get("mode") or "").strip().lower()
+        if mode not in cls.MODES:
+            mode = "auto"
+        return cls(mode=mode, lock_cursor=bool(raw.get("lock_cursor", False)))
+
+    def label(self) -> str:
+        return self.LABELS.get(self.mode, self.mode)
+
+
+@dataclass
 class OcrSetting:
     """OCR 模式：写进 ``flow.json`` 的 ``ocr`` 段，推一次就生效。
 
@@ -793,6 +850,9 @@ class Game:
     login: dict[str, Any] = field(default_factory=dict)
     #: OCR 模式（写进 flow.json 的 ocr 段；None = 不写，让客户端用本地配置）
     ocr: "OcrSetting | None" = field(default_factory=OcrSetting)
+    #: 操作模式（写进 flow.json 的 input 段；None = 不写，采集端保持 auto）
+    #: 字段名避开内置 ``input``，导出时再映射成协议里的 ``input`` 段
+    input_mode: "InputSetting | None" = field(default_factory=InputSetting)
     created: str = field(default_factory=now_iso)
     updated: str = field(default_factory=now_iso)
 
@@ -1095,6 +1155,7 @@ class Game:
             "account": copy.deepcopy(self.account),
             "login": copy.deepcopy(self.login),
             "ocr": self.ocr.as_dict() if self.ocr is not None else None,
+            "input_mode": self.input_mode.as_dict() if self.input_mode is not None else None,
             "created": self.created, "updated": self.updated,
         }
 
@@ -1126,6 +1187,8 @@ class Game:
             account=copy.deepcopy(raw.get("account") or {}),
             login=copy.deepcopy(raw.get("login") or {}),
             ocr=OcrSetting.from_dict(raw["ocr"]) if raw.get("ocr") is not None else None,
+            input_mode=(InputSetting.from_dict(raw["input_mode"])
+                        if raw.get("input_mode") is not None else None),
             created=str(raw.get("created") or now_iso()),
             updated=str(raw.get("updated") or now_iso()),
         )

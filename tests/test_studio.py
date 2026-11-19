@@ -17,8 +17,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from studio import publish as pub  # noqa: E402
-from studio.model import (Block, Flow, Game, KeyBinding, Match, Step,  # noqa: E402
-                          Workspace, demo_workspace, slugify, unique_key)
+from studio.model import (Block, Flow, Game, InputSetting, KeyBinding,  # noqa: E402
+                          Match, Step, Workspace, demo_workspace, slugify,
+                          unique_key)
 
 #: 真实推送过的脚本（优先用本仓库 exports 里的，其次 app 实机那份）
 REAL_FLOW = next(
@@ -1521,3 +1522,55 @@ def test_auto_scroll_scrolls_in_both_directions() -> None:
 
     area.deleteLater()
     app.processEvents()
+
+
+# ---------------------------------------------------------------------------
+# 操作模式（flow.json 的 input 段）
+# ---------------------------------------------------------------------------
+def test_input_mode_default_auto_writes_no_segment() -> None:
+    """默认 auto 时**不写** input 段，保持老脚本"没有这个段"的语义。"""
+    game = demo_workspace().games[0]
+    assert game.input_mode.as_dict() == {"mode": "auto"}
+    assert "input" not in pub.game_to_flow_json(game)
+
+
+def test_input_mode_send_is_published() -> None:
+    game = demo_workspace().games[0]
+    game.input_mode = InputSetting(mode="send")
+    data = pub.game_to_flow_json(game)
+    assert data["input"] == {"mode": "send"}
+
+
+def test_lock_cursor_is_published_only_when_true() -> None:
+    game = demo_workspace().games[0]
+    game.input_mode = InputSetting(mode="post", lock_cursor=False)
+    assert pub.game_to_flow_json(game)["input"] == {"mode": "post"}
+    game.input_mode = InputSetting(mode="post", lock_cursor=True)
+    assert pub.game_to_flow_json(game)["input"] == {"mode": "post", "lock_cursor": True}
+
+
+def test_input_mode_roundtrip() -> None:
+    game = demo_workspace().games[0]
+    game.input_mode = InputSetting(mode="send", lock_cursor=True)
+    back = pub.game_from_flow_json(pub.game_to_flow_json(game))
+    assert back.input_mode.mode == "send"
+    assert back.input_mode.lock_cursor is True
+
+
+def test_input_mode_unknown_value_falls_back_to_auto() -> None:
+    assert InputSetting.from_dict({"mode": "nonsense"}).mode == "auto"
+    assert InputSetting.from_dict({}).mode == "auto"
+    assert InputSetting.from_dict(None).mode == "auto"
+
+
+def test_engine_accepts_input_segment() -> None:
+    """引擎 FlowBook 只读认识的段，多余的 input 不能让它报错。"""
+    pytest.importorskip("vmharvest.flows")
+    from vmharvest.flows import FlowBook
+
+    game = demo_workspace().games[0]
+    game.input_mode = InputSetting(mode="send", lock_cursor=True)
+    data = pub.game_to_flow_json(game)
+    assert "input" in data
+    book = FlowBook.parse(json.loads(json.dumps(data)))
+    assert book.flows, "解析后应该还有流程"

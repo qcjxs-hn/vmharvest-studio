@@ -23,7 +23,8 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QScrollArea, QSizePolicy, QSpinBox, QVBoxLayout, QWidget)
 
 from . import publish as pub
-from .model import Game, Issue, OcrSetting, Target, Workspace, new_id
+from .model import (Game, InputSetting, Issue, OcrSetting, Target,
+                    Workspace, new_id)
 from urllib.parse import urlsplit
 
 from .themes import icon
@@ -359,6 +360,32 @@ class PublishPage(QWidget):
         self.ocr_card.setVisible(False)
         left.addWidget(self.ocr_card)
 
+        # --- 操作模式（写进 flow.json 的 input 段）------------------------
+        self.input_card = Card("操作模式", "写进 flow.json 的 input 段，采集端照做")
+        input_row = QHBoxLayout()
+        input_row.setSpacing(8)
+        self.input_mode = QComboBox()
+        for value in InputSetting.MODES:
+            self.input_mode.addItem(InputSetting.LABELS[value], value)
+        self.input_mode.setToolTip(
+            "send：SendInput 真实鼠标，光标会动、要前台\n"
+            "post：PostMessage 后台点击，不抢窗口、光标不动\n"
+            "auto：先试后台，不行退回真实鼠标（默认）")
+        self.input_mode.currentIndexChanged.connect(self._on_input_mode_changed)
+        input_row.addWidget(self.input_mode, 1)
+        self.input_card.add_layout(input_row)
+
+        self.chk_lock_cursor = QCheckBox("采集期间锁住鼠标（ClipCursor 锁在游戏窗口内）")
+        self.chk_lock_cursor.toggled.connect(self._on_input_edited)
+        self.input_card.add(self.chk_lock_cursor)
+
+        self.input_hint = QLabel("")
+        self.input_hint.setObjectName("Dim")
+        self.input_hint.setWordWrap(True)
+        self.input_card.add(self.input_hint)
+        self.input_card.setVisible(False)
+        left.addWidget(self.input_card)
+
         option_card = Card("推送选项", "")
         self.chk_dry = QCheckBox("预演（只校验和导出，不真发心跳）")
         self.chk_keys = QCheckBox("同时把键位写进模拟器按键映射")
@@ -505,6 +532,7 @@ class PublishPage(QWidget):
         self._refresh_version_hint()
         self._refresh_server_card()
         self._refresh_ocr_card()
+        self._refresh_input_card()
 
     def _rebuild_targets(self) -> None:
         """重建目标卡片。
@@ -680,6 +708,48 @@ class PublishPage(QWidget):
     # ------------------------------------------------------------------
     # OCR 模式（写进 flow.json，推给 exe / app）
     # ------------------------------------------------------------------
+    # --- 操作模式（input 段）------------------------------------------
+    def _refresh_input_card(self) -> None:
+        """只有 app / desktop 目标才显示（它们会读 flow.json 的 input 段）。"""
+        target = self.current_target
+        show = target is not None and target.kind in ("app", "desktop")
+        self.input_card.setVisible(show)
+        if self.game is None or not show:
+            return
+        setting = self.game.input_mode or InputSetting()
+        index = self.input_mode.findData(setting.mode)
+        self.input_mode.blockSignals(True)
+        self.input_mode.setCurrentIndex(max(0, index))
+        self.input_mode.blockSignals(False)
+        self.chk_lock_cursor.blockSignals(True)
+        self.chk_lock_cursor.setChecked(bool(setting.lock_cursor))
+        self.chk_lock_cursor.blockSignals(False)
+        self.input_hint.setText(
+            InputSetting.HINTS.get(setting.mode, "")
+            + ("\n锁鼠标：采集期间光标被限制在游戏窗口内，结束自动解锁。"
+               if setting.lock_cursor else ""))
+
+    def _on_input_mode_changed(self, _index: int) -> None:
+        if self.game is None:
+            return
+        mode = self.input_mode.currentData() or "auto"
+        setting = self.game.input_mode or InputSetting()
+        setting.mode = mode
+        self.game.input_mode = setting
+        self._refresh_input_card()
+        self.changed.emit()
+        self.notify.emit(
+            f"操作模式已改为「{InputSetting.LABELS.get(mode, mode)}」，推送后生效", "ok")
+
+    def _on_input_edited(self) -> None:
+        if self.game is None:
+            return
+        setting = self.game.input_mode or InputSetting()
+        setting.lock_cursor = bool(self.chk_lock_cursor.isChecked())
+        self.game.input_mode = setting
+        self._refresh_input_card()
+        self.changed.emit()
+
     def _refresh_ocr_card(self) -> None:
         """只有 app / desktop 目标才显示（它们会读 flow.json 的 ocr 段）。"""
         target = self.current_target

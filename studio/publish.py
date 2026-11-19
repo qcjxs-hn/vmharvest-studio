@@ -50,8 +50,8 @@ from typing import Any, Callable
 from urllib import error as urlerror
 from urllib import request as urlrequest
 
-from .model import (Block, Flow, Game, Issue, KeyBinding, Match, OcrSetting, Step,
-                    Target, Workspace, new_id, now_iso, slugify)
+from .model import (Block, Flow, Game, InputSetting, Issue, KeyBinding, Match,
+                    OcrSetting, Step, Target, Workspace, new_id, now_iso, slugify)
 
 LogFn = Callable[[str], None]
 
@@ -178,9 +178,15 @@ def game_to_flow_json(game: Game) -> dict[str, Any]:
     # OCR 设置：跟着脚本走，推一次就生效，exe/app 不用重装
     if game.ocr is not None:
         payload["ocr"] = game.ocr.as_dict()
+    # 操作模式：让脚本自己声明采集端该怎么操作（真实鼠标 / 后台点击 / 自动）。
+    # auto 且不锁光标时**不写**——保持老脚本的"没有这个段"语义，不影响别的游戏。
+    if game.input_mode is not None:
+        segment = game.input_mode.as_dict()
+        if segment != {"mode": "auto"}:
+            payload["input"] = segment
     # 协议里段的顺序不影响解析，但固定顺序 diff 更干净
     order = ["schema", "game", "account", "login", "dismiss", "advance",
-             "keymap", "blocks", "flows", "flow", "fragments", "ocr"]
+             "keymap", "blocks", "flows", "flow", "fragments", "ocr", "input"]
     return {key: payload[key] for key in order if key in payload}
 
 
@@ -246,6 +252,9 @@ def game_from_flow_json(raw: dict[str, Any], name: str = "") -> Game:
     # 否则在 GUI 里「导入自己的脚本」会把 ocr.mode 静默重置成默认的 remote。
     if "ocr" in raw:
         game.ocr = OcrSetting.from_dict(raw.get("ocr"))
+    # 同一理由：重新导入时不能把 input 段丢掉，否则下次推送会退回 auto
+    if "input" in raw:
+        game.input_mode = InputSetting.from_dict(raw.get("input"))
     game.active_flow = str(raw.get("flow") or (game.flows[0].key if game.flows else ""))
     return game
 
