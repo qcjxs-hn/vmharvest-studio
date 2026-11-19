@@ -1116,43 +1116,29 @@ def _region_row(dialog: QWidget, line: QLineEdit, game: Game,
     def _pick() -> None:
         from .picker import _alive, pick_region
 
-        # 截图前不能让本对话框挡住画面，但也**不能 hide() 也不能变透明**：
-        #   * hide() 一个模态对话框会打乱 Qt 的"谁该被禁用"的记账，
-        #     嵌套时主窗口会被永久留在 disabled（点不动、连 × 都点不了），
-        #     接着还会在 qwindows.dll+0x5c135 空指针崩溃；
-        #   * setWindowOpacity(0) 让对话框看不见了，可拾取器一关，
-        #     用户就找不到坐标框在哪，表现为"弹窗没了、没法填"。
+        # 拾取前后的窗口操作要**尽可能少**。
         #
-        # 正确做法：**把对话框挪到屏幕一角**，让它既可见、又不在游戏画面上。
-        # 游戏客户区在屏幕右侧（实测 x≈2600），把对话框移到左上角即可。
+        # 反复踩到的崩溃是 qwindows.dll+0x5c135 的 `mov rcx,[rbx+0x68]`
+        # ——传入的对象指针是 NULL，也就是对已销毁的 QWindow 后端做窗口
+        # 操作。所以这里只做"挪开让出画面"和"挪回来"两件事，
+        # 其余 show/raise/activate/setWindowOpacity 一概不碰：
+        # 那些都是额外的风险点，而且并不是必需的。
         top = dialog.window()
         original_pos = None
         try:
             if _alive(top):
                 original_pos = top.pos()
-                # 挪到左上角，避开游戏窗口所在的区域
                 top.move(12, 12)
-                top.raise_()
-                # 让出焦点，保证游戏窗口在前台（截到的画面才是游戏）
                 from PySide6.QtWidgets import QApplication
                 QApplication.processEvents()
             region = pick_region(int(game.width), int(game.height), hide_widget=None,
                                  window_title=game.name)
         finally:
-            try:
-                if original_pos is not None and _alive(top):
+            if original_pos is not None and _alive(top):
+                try:
                     top.move(original_pos)
-                    # 无论透明与否，一律强制恢复成完全不透明
-                    top.setWindowOpacity(1.0)
-                    if not top.isVisible():
-                        top.show()
-                    if not top.isEnabled():
-                        top.setEnabled(True)
-                    top.raise_()
-                    top.activateWindow()
-                    top.setFocus()
-            except RuntimeError:
-                pass
+                except RuntimeError:
+                    pass
         if not _alive(line):
             return
         if region is None:

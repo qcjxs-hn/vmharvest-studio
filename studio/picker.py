@@ -554,13 +554,11 @@ def pick_region(game_width: int, game_height: int,
 
         # parent=None：见上面第 1 点
         picker = RegionPicker(capture, None)
-        # 用 show() 保留 RegionPicker 里算好的几何（只盖住游戏客户区），
-        # 千万别 showFullScreen()——那会铺满整个屏幕，用户分不清"在框选"
-        # 还是"软件卡住了"，而且平白多占一整个屏幕的后缓冲（实测工作集 +700MB）。
-        picker.show()
-        picker.raise_()
-        picker.activateWindow()
-        picker.setFocus()
+        # 只做必要的窗口操作。原来在 exec() 之前还串了
+        # show/raise_/activateWindow/setFocus 四个调用，而 exec() 自己
+        # 就会把对话框显示出来——多余的窗口操作等于额外暴露在
+        # "后端 QWindow 已失效" 的风险下（崩溃点 qwindows.dll+0x5c135
+        # 就是拿到 NULL 的窗口对象）。几何在构造函数里已经设好。
         return picker.region() if picker.exec() else None
     finally:
         if picker is not None:

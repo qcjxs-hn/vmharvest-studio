@@ -246,6 +246,15 @@ def install(log_path: str) -> None:
                 # 以及出错指令的字节（能看出是读还是写、偏移多少）
                 write(f"  Rip={_describe(context.Rip)}  Rsp={hex(context.Rsp)}  "
                       f"Rbp={hex(context.Rbp)}\n")
+                # 崩溃指令是 mov rcx,[rbx+0x68]，所以 rbx / rcx / rdi 的值
+                # 直接告诉我们"是哪个参数变成了 NULL"
+                write(f"  Rbx={hex(context.Rbx)}  Rcx={hex(context.Rcx)}  "
+                      f"Rdx={hex(context.Rdx)}  Rdi={hex(context.Rdi)}  "
+                      f"Rsi={hex(context.Rsi)}\n")
+                write(f"  R8={hex(context.R8)}  R9={hex(context.R9)}  "
+                      f"Rax={hex(context.Rax)}  R12={hex(context.R12)}  "
+                      f"R13={hex(context.R13)}  R14={hex(context.R14)}  "
+                      f"R15={hex(context.R15)}\n")
                 try:
                     if context.Rip:
                         code_bytes = ctypes.string_at(context.Rip, 16)
