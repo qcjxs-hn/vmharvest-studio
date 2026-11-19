@@ -510,6 +510,11 @@ def pick_region(game_width: int, game_height: int,
         return None
 
     was_visible = hide_widget.isVisible() if hide_widget is not None else False
+    # 记下隐藏前的"启用"状态：模态对话框在 exec() 期间会把主窗口 disable 掉，
+    # 如果拾取过程中发生异常/提前返回，主窗口会永远停在 disabled——
+    # 表现就是"进程活着、界面点不动"（实测遇到过：Windows 上主窗口 enabled=0）。
+    parent_of_hidden = hide_widget.parentWidget() if hide_widget is not None else None
+    was_enabled = hide_widget.isEnabled() if hide_widget is not None else True
     if hide_widget is not None:
         hide_widget.hide()
         # 把隐藏这一步真正处理掉，再等 buffered 重绘结束
@@ -542,8 +547,24 @@ def pick_region(game_width: int, game_height: int,
         if hide_widget is not None and was_visible:
             try:
                 hide_widget.show()
+                # show() 不保证恢复 enabled：模态对话框在 exec() 期间会把
+                # 自己的父链 disable 掉，而 hide/show 这一来一回可能让 Qt
+                # 记错状态，最后主窗口停在 disabled——表现就是
+                # "进程活着、窗口在、但点哪里都没反应"。
+                # 这里显式兜一次：只要我们进来时它是启用的，就一定还原成启用。
+                if was_enabled and not hide_widget.isEnabled():
+                    hide_widget.setEnabled(True)
+                # 父链上的窗口（主窗口）也可能被留在 disabled，一并还原
+                node = parent_of_hidden
+                while node is not None:
+                    if not node.isEnabled():
+                        node.setEnabled(True)
+                    node = node.parentWidget()
+                hide_widget.raise_()
+                hide_widget.activateWindow()
             except RuntimeError:
                 pass
+
 
 def _capture_blocking(game_width: int, game_height: int,
                       window_title: str, delay_ms: int,

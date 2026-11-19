@@ -2067,6 +2067,55 @@ def test_capture_does_not_freeze_main_thread() -> None:
         picker_mod.grab_client_bytes = original_bytes
 
 
+def test_pick_region_restores_enabled_state() -> None:
+    """拾取结束后主窗口必须回到可用状态。
+
+    真实故障：拾取完回来，界面看着正常但点哪都没反应——Windows 上主窗口的
+    ``enabled`` 停在 0（被模态链路留在 disabled），进程本身活得好好的。
+    这里模拟"拾取期间主窗口被 disable 了"，验证 finally 会把它修回来。
+    """
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QPoint, QTimer
+    from PySide6.QtGui import QColor, QImage
+    from PySide6.QtWidgets import QApplication, QWidget
+
+    QApplication.instance() or QApplication([])
+    import studio.picker as picker_mod
+
+    def fake_grab(hwnd):
+        return (b"\x20\x30\x40\xff" * (64 * 32), 64, 32)
+
+    original_bytes = picker_mod.grab_client_bytes
+    original_find = picker_mod.find_game_window
+    original_rect = picker_mod.window_client_rect
+    original_exec = picker_mod.RegionPicker.exec
+    try:
+        picker_mod.grab_client_bytes = fake_grab
+        picker_mod.find_game_window = lambda title="": 12345
+        picker_mod.window_client_rect = lambda hwnd: (0, 0, 64, 32)
+
+        host = QWidget()
+        host.show()
+        QApplication.processEvents()
+        assert host.isEnabled()
+
+        def exec_and_disable(self):
+            # 模拟真实现象：拾取期间主窗口被弄成 disabled
+            host.setEnabled(False)
+            QTimer.singleShot(30, self.reject)
+            return original_exec(self)
+
+        picker_mod.RegionPicker.exec = exec_and_disable
+        picker_mod.pick_region(64, 32, hide_widget=host, window_title="x", delay_ms=0)
+        QApplication.processEvents()
+        assert host.isEnabled(), "拾取结束后主窗口必须恢复可用，否则界面点不动"
+    finally:
+        picker_mod.grab_client_bytes = original_bytes
+        picker_mod.find_game_window = original_find
+        picker_mod.window_client_rect = original_rect
+        picker_mod.RegionPicker.exec = original_exec
+
+
 # ---------------------------------------------------------------------------
 # 界面重复重建不能泄漏（实测泄漏 5MB/次，编辑几十次后界面卡死）
 # ---------------------------------------------------------------------------

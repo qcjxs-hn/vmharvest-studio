@@ -1118,8 +1118,22 @@ def _region_row(dialog: QWidget, line: QLineEdit, game: Game,
 
         # 先藏本对话框，否则截图里全是自己的界面
         top = dialog.window()
-        region = pick_region(int(game.width), int(game.height), hide_widget=top,
-                             window_title=game.name)
+        try:
+            region = pick_region(int(game.width), int(game.height), hide_widget=top,
+                                 window_title=game.name)
+        finally:
+            # 拾取器关掉之后，一定要确认这个对话框还能用。
+            # 曾经出现过：拾取完回到这里，界面看着正常但点哪都没反应——
+            # 因为模态链路里主窗口被留在了 disabled 状态。
+            try:
+                if not top.isEnabled():
+                    top.setEnabled(True)
+                if not top.isVisible():
+                    top.show()
+                top.raise_()
+                top.activateWindow()
+            except RuntimeError:
+                pass
         if region is None:
             return
         line.setText(",".join(str(v) for v in region))
