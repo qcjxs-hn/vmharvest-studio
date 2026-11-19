@@ -14,10 +14,17 @@
 
 坐标系
 ------
-截图是「设备像素」，而 ``flow.json`` 里的坐标要的是**游戏画面坐标**。
-两者比例不一致时（高分屏缩放、游戏窗口比屏幕小）必须换算：
+``flow.json`` 里的坐标是**游戏客户区像素**（exe 用 ``ClientToScreen`` 换算成屏幕
+坐标再点击），不是屏幕坐标、也不是截图上的坐标。客户区大小**不固定**：
+玩家可能拖拽缩放窗口、改分辨率、切窗口/全屏，所以不能拿某个固定值当宿写。
 
-    game_x = (shot_x - origin_x) * game_w / shot_w
+于是换算一律按**这次实际截到的尺寸**走：
+
+    game_x = shot_x * game_w / shot_w      （shot_* = 实际截到的客户区尺寸）
+
+``shot_* == game_*`` 时上式就是恒等——这正是「窗口和脚本声明一致」的情况。
+两者不等时必须让用户看见（``Capture.describe_mismatch()``）：可能是窗口被
+缩放过（换算仍然正确，但建议调回声明分辨率），也可能是脚本里的分辨率写错了。
 
 ``Capture`` 负责记住换算参数；``RegionPicker.region()`` 返回已经换算好的值。
 """
@@ -34,25 +41,50 @@ from PySide6.QtWidgets import QDialog, QLabel, QVBoxLayout, QWidget
 
 @dataclass
 class Capture:
-    """一次全屏截图 + 换算到游戏坐标所需的信息。"""
+    """一次游戏窗口客户区截图 + 换算所需的全部信息。
+
+    **不假设窗口尺寸固定**：客户区可能被拖拽缩放、改分辨率、切窗口/全屏，
+    所以这里记的是**这次实际截到的尺寸**，换算一律按实际值走。
+    """
 
     image: QImage
     #: 截图左上角在屏幕上的逻辑坐标（多屏时可能不是 0,0）
     origin: QPoint
-    #: 截图覆盖的逻辑尺寸
+    #: 这次实际截到的客户区尺寸（= game_* 时说明「截图即游戏坐标系」）
     shot_width: int
     shot_height: int
-    #: 目标游戏画面的分辨率（写进 flow.json 的坐标系）
+    #: flow.json 里声明的游戏分辨率（换算目标）
     game_width: int
     game_height: int
+    #: 实际截到的窗口标题，仅用于界面提示
+    window_title: str = ""
+
+    @property
+    def matches_declared_resolution(self) -> bool:
+        """客户区尺寸是否正好等于 flow.json 里声明的分辨率。
+
+        相等时截图坐标就是游戏坐标，不需要任何缩放；不等时要么窗口被缩放过，
+        要么脚本里的分辨率写错了——两种情况都得让用户看见。
+        """
+        return (self.shot_width == self.game_width
+                and self.shot_height == self.game_height)
+
+    def describe_mismatch(self) -> str:
+        if self.matches_declared_resolution:
+            return (f"窗口 {self.shot_width}×{self.shot_height}"
+                    f"（与脚本声明一致）")
+        return (f"⚠ 窗口客户区是 {self.shot_width}×{self.shot_height}，"
+                f"但脚本里写的是 {self.game_width}×{self.game_height}——"
+                f"坐标已按比例换算；如果窗口被缩放过，建议把游戏调到脚本声明的分辨率再拾取")
 
     def to_game(self, region_logical: QRect) -> list[int]:
         """把截图上的矩形换算成游戏坐标 ``[左, 上, 右, 下]``。
 
         ``QRect.right()`` / ``bottom()`` 是**含在内的**（``left+width-1``），
         而 ``flow.json`` 的 ``region`` 是 ``[左, 上, 右, 下]`` 四点边界。
-        这里统一按「边界」语义输出（右 = left+width），再按比例缩放，
-        并夹到画面内、保证 ``左<右``、``上<下``——否则引擎加载期会报错。
+        这里统一按「边界」语义输出（右 = left+width），再按**本次实际截到的
+        客户区尺寸**缩放，并夹到画面内、保证 ``左<右``、``上<下``——
+        否则引擎加载期会报错。
         """
         if self.shot_width <= 0 or self.shot_height <= 0:
             return [0, 0, 1, 1]
@@ -149,18 +181,22 @@ def grab_screen(game_width: int, game_height: int,
     rect = window_client_rect(hwnd) if hwnd else None
     if rect is not None:
         x, y, width, height = rect
-        # grabWindow(hwnd) 抓的是窗口客户区，正好是我们要的坐标系
+        # grabWindow(hwnd) 抓的是窗口客户区，正好是我们要的坐标系。
+        # **尺寸以实际截到的图为准**：窗口可能刚被拖拽缩放，GetClientRect
+        # 返回的值和图的实际像素可能差一帧。
         pixmap = screen.grabWindow(hwnd)
         if not pixmap.isNull():
-            geo = screen.geometry()
-            # DPI 缩放时 grabWindow 返回的图可能比逻辑尺寸大，按逻辑尺寸铺满
+            shot = pixmap.toImage()
+            shot_w = shot.width() if shot.width() > 0 else max(1, width)
+            shot_h = shot.height() if shot.height() > 0 else max(1, height)
             return Capture(
-                image=pixmap.toImage(),
+                image=shot,
                 origin=QPoint(x, y),
-                shot_width=max(1, width),
-                shot_height=max(1, height),
+                shot_width=shot_w,
+                shot_height=shot_h,
                 game_width=max(1, game_width),
                 game_height=max(1, game_height),
+                window_title=window_title,
             )
 
     pixmap = screen.grabWindow(0)
@@ -174,6 +210,7 @@ def grab_screen(game_width: int, game_height: int,
         shot_height=max(1, geo.height()),
         game_width=max(1, game_width),
         game_height=max(1, game_height),
+        window_title="",
     )
 
 
@@ -209,10 +246,11 @@ class RegionPicker(QDialog):
         # 提示条压在截图上方，不额外占空间
         self.hint = QLabel(self)
         self.hint.setObjectName("PickerHint")
+        size_line = capture.describe_mismatch()
         self.hint.setText(
-            "在图上拖一个方框框住目标区域　·　Esc / 右键 取消")
+            f"在图上拖一个方框框住目标区域　·　Esc / 右键 取消\n{size_line}")
         self.hint.setStyleSheet(
-            "background: rgba(12,16,24,220); color: #E8EEF9;"
+            "background: rgba(12,16,24,235); color: #E8EEF9;"
             "padding: 8px 14px; font-size: 13px;")
         self.hint.adjustSize()
 

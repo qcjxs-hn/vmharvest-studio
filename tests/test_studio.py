@@ -1787,3 +1787,60 @@ def test_find_game_window_returns_zero_for_unknown_title() -> None:
     from studio.picker import find_game_window
 
     assert find_game_window("绝对不存在的窗口标题zzz") == 0
+
+
+def test_picker_mismatch_is_reported_not_hidden() -> None:
+    """客户区尺寸不固定：和脚本声明不一致时必须明说，不能默默换算。
+
+    换算本身是**按实际截到的尺寸**做的（窗口被缩放过也能算对），
+    但要提醒用户「窗口和脚本声明的分辨率不一样」。
+    """
+    same = _capture(1370, 771, 1370, 771)
+    assert same.matches_declared_resolution
+    assert "⚠" not in same.describe_mismatch()
+    assert "1370×771" in same.describe_mismatch()
+
+    # 窗口被拖成 1600×900，脚本仍按 1370×771 写
+    resized = _capture(1600, 900, 1370, 771)
+    assert not resized.matches_declared_resolution
+    hint = resized.describe_mismatch()
+    assert "⚠" in hint
+    assert "1600×900" in hint and "1370×771" in hint
+
+    # 反过来：脚本写的分辨率大于窗口
+    smaller = _capture(1024, 576, 1370, 771)
+    assert not smaller.matches_declared_resolution
+    assert "1024×576" in smaller.describe_mismatch()
+
+
+def test_picker_scales_by_actual_window_size() -> None:
+    """窗口被缩放后拖框，换算按实际客户区尺寸走，结果仍落在声明分辨率内。"""
+    from PySide6.QtCore import QRect
+
+    # 客户区 1600×900，脚本声明 1370×771：拖左半屏
+    cap = _capture(1600, 900, 1370, 771)
+    region = cap.to_game(QRect(0, 0, 800, 450))
+    assert region == [0, 0, 685, 386], region
+    assert region[2] <= 1370 and region[3] <= 771
+
+    # 整屏拖满 = 整幅游戏画面
+    assert cap.to_game(QRect(0, 0, 1600, 900)) == [0, 0, 1370, 771]
+
+    # 缩得很小的窗口也一样：1024×576 → 1370×771
+    tiny = _capture(1024, 576, 1370, 771)
+    assert tiny.to_game(QRect(0, 0, 1024, 576)) == [0, 0, 1370, 771]
+
+
+def test_region_picker_hint_shows_window_size() -> None:
+    """拾取器顶部的提示条要写出这次的实际窗口尺寸和是否一致。"""
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio.picker import RegionPicker
+
+    picker = RegionPicker(_capture(1600, 900, 1370, 771))
+    text = picker.hint.text()
+    assert "1600×900" in text and "1370×771" in text
+    assert "⚠" in text
+    picker.deleteLater()
