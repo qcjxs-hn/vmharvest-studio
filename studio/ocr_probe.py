@@ -121,6 +121,46 @@ def text_block_centre(data: bytes, width: int, height: int,
     return ((box[0] + box[2]) // 2, (box[1] + box[3]) // 2)
 
 
+def bright_ratio_of(window_title: str, region: Iterable[int],
+                    threshold: int = 120) -> float | None:
+    """截游戏客户区，量 ``region`` 里亮度 ≥ ``threshold`` 的像素占比。
+
+    用于"复选框是不是空心的"这种判断：实测一个未勾选的复选框，边框是
+    亮度 ~98 的浅色、**框内是亮度 0~28 的深色**，所以阈值取 120 时
+    未勾选占比接近 0、勾选后明显上升，两种状态分得很开。
+    """
+    try:
+        from .picker import find_game_window, grab_client_bytes
+    except ImportError:
+        return None
+    hwnd = find_game_window(window_title)
+    if not hwnd:
+        return None
+    grabbed = grab_client_bytes(hwnd)
+    if grabbed is None:
+        return None
+    data, width, height = grabbed
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    try:
+        left = max(0, int(region[0]))
+        top = max(0, int(region[1]))
+        right = min(width, int(region[2]))
+        bottom = min(height, int(region[3]))
+        if right <= left or bottom <= top:
+            return None
+        image = Image.frombuffer("RGBA", (width, height), data, "raw", "BGRA", 0, 1)
+        crop = image.convert("L").crop((left, top, right, bottom))
+        pixels = list(crop.getdata())
+    except Exception:  # noqa: BLE001
+        return None
+    if not pixels:
+        return None
+    return sum(1 for value in pixels if value >= threshold) / len(pixels)
+
+
 def _norm(text: str) -> str:
     """归一化：去掉空白和常见全角标点，减少 OCR 断行带来的假差异。"""
     keep = []

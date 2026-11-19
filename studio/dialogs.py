@@ -872,7 +872,7 @@ class FlowItemDialog(QDialog):
 
         self.edit_when = QLineEdit(_match_text(item.get("when")))
         self.edit_when.setPlaceholderText(
-            "OCR:主界面　或　coords:x,y　或　color:左,上,右,下@占比 —— 不满足就跳过")
+            "OCR:主界面　或　coords:x,y　或　用右边按钮拾取（推荐）")
 
         # --- 本次真正要覆盖的参数（engine 的 BlockCall.overrides） -----------
         # 只列出这块积木里带 match 的步骤里能覆盖的键；动作类型永远不出现。
@@ -1008,7 +1008,7 @@ class FlowItemDialog(QDialog):
         if "masks" in caps:
             form.addRow("遮罩区域", self.edit_masks)
             rows_added += 1
-        form.addRow("前置条件", self.edit_when)
+        form.addRow("前置条件", _when_row(self, self.edit_when))
         form.addRow("", self.chk_disabled)
         layout.addWidget(form_widget)
 
@@ -1230,6 +1230,156 @@ class FlowItemDialog(QDialog):
             patch["overrides"] = ovr
         patch["disabled"] = bool(self.chk_disabled.isChecked())
         return patch
+
+
+def _when_row(dialog: QWidget, line: QLineEdit) -> QWidget:
+    """前置条件行：输入框 + 「拾取勾选框」按钮。
+
+    为什么需要这个按钮
+    ------------------
+    "已勾选就跳过"要靠颜色判据（``color:左,上,右,下@占比``），但那个
+    **占比阈值不是人能心算出来的**——得先量出"未勾时亮像素占多少"，
+    才知道阈值该取多少。让用户手写 ``color:488,421,508,440@0.08``
+    等于让人做一次图像统计，不现实。
+
+    所以做成点选：框住复选框，程序自己量当前画面的亮像素占比，
+    按"当前是空心的（未勾）"来反推一个合理阈值，再填进输入框。
+    """
+    holder = QWidget()
+    box = QHBoxLayout(holder)
+    box.setContentsMargins(0, 0, 0, 0)
+    box.setSpacing(6)
+    box.addWidget(line, 1)
+
+    button = QPushButton("拾取勾选框")
+    button.setObjectName("Ghost")
+    button.setCursor(Qt.PointingHandCursor)
+    button.setToolTip(
+        "两步量出分界值，不用你猜任何数字：\n\n"
+        "1. 框住复选框本身 → 量「未勾选」时的亮度占比；\n"
+        "2. 按提示去游戏里勾上 → 再量一次「已勾选」；\n"
+        "3. 自动取两次的中间值作为分界，填进前置条件。\n\n"
+        "生成后：未勾 → 执行点击；已勾 → 自动跳过。")
+
+    def _pick() -> None:
+        from .picker import _alive, pick_region
+        from .ocr_probe import bright_ratio_of
+
+        game = _game_of(dialog)
+        if game is None:
+            QMessageBox.information(dialog, "没有游戏", "先选中一个游戏再拾取。")
+            return
+
+        # --- 第 1 步：框出复选框 ---
+        region = _pick_with_move(dialog, game)
+        if not region:
+            return
+        if not _alive(line):
+            return
+
+        # --- 第 2 步：量「未勾选」状态 ---
+        QMessageBox.information(
+            dialog, "第 1/2 步",
+            "接下来要量两次亮度，才能算出分界值。\n\n"
+            "先确认游戏里的复选框是**没勾**的状态，然后点确定。\n"
+            "（如果现在已经勾上了，请先去游戏里取消勾选）")
+        unchecked = bright_ratio_of(game.name, region)
+        if unchecked is None:
+            QMessageBox.information(
+                dialog, "量不出来",
+                "读不到游戏画面，可能窗口被挡住了。把它放到前台再试。")
+            return
+
+        # --- 第 3 步：让用户勾上，再量一次 ---
+        QMessageBox.information(
+            dialog, "第 2/2 步",
+            "现在去游戏里**把复选框勾上**，勾好之后回来点确定。\n\n"
+            "（这一步是量'已勾选'长什么样，只量一次，不会动你的设置）")
+        checked = bright_ratio_of(game.name, region)
+        if checked is None:
+            QMessageBox.information(dialog, "量不出来", "读不到游戏画面。")
+            return
+
+        low, high = sorted((unchecked, checked))
+        if high - low < 0.02:
+            QMessageBox.warning(
+                dialog, "两次几乎一样",
+                f"未勾 = {unchecked:.1%}，已勾 = {checked:.1%}，差别太小。\n\n"
+                "可能的原因：\n"
+                "· 框的位置没有盖住那个方框（请重框，只框小方框本身）\n"
+                "· 勾选前后画面本来就没变化\n\n"
+                "这个区域的亮度不足以区分勾没勾，换个框法再试。")
+            return
+
+        # 分界值取两次的中间：离两边都最远，最不容易误判
+        threshold = round((low + high) / 2, 3)
+        line.setText(
+            f"color:{region[0]},{region[1]},{region[2]},{region[3]}@{threshold}")
+
+        # 顺手对调：如果拾取时其实是"已勾"那一次更暗，说明亮=未勾，
+        # 判据要反过来——这里用注释提醒，不自动改，免得用户困惑。
+        hint = ""
+        if checked < unchecked:
+            hint = ("\n\n注意：这次量到「已勾」反而更暗，说明你这个复选框是"
+                    "「勾上后变深色」。前置条件仍按「亮像素少=未勾」生成，"
+                    "如果实际判断反了，把输入框里的条件删掉改用其它方式。")
+        QMessageBox.information(
+            dialog, "填好了",
+            f"未勾选时亮像素占比 = {unchecked:.1%}\n"
+            f"已勾选时亮像素占比 = {checked:.1%}\n\n"
+            f"分界值取中间：{threshold:.1%}\n"
+            f"  ≤ {threshold:.1%} → 认为还没勾 → 执行点击\n"
+            f"  >  {threshold:.1%} → 认为已经勾了 → 自动跳过"
+            + hint)
+
+    button.clicked.connect(_pick)
+    box.addWidget(button)
+    return holder
+
+
+def _pick_with_move(dialog: QWidget, game, point_mode: bool = False):
+    """把对话框挪开 → 拾取 → 挪回来。区域/取点共用这一段。"""
+    from .picker import _alive, pick_region
+
+    top = dialog.window()
+    original_pos = None
+    try:
+        if _alive(top):
+            original_pos = top.pos()
+            target = _pick_position(top, game.name)
+            if target is not None:
+                top.move(target)
+            from PySide6.QtWidgets import QApplication
+            QApplication.processEvents()
+        if point_mode:
+            from .picker import pick_point
+            return pick_point(int(game.width), int(game.height),
+                              window_title=game.name)
+        return pick_region(int(game.width), int(game.height),
+                           hide_widget=None, window_title=game.name)
+    finally:
+        if original_pos is not None and _alive(top):
+            try:
+                top.move(original_pos)
+            except RuntimeError:
+                pass
+
+    button.clicked.connect(_pick)
+    box.addWidget(button)
+    return holder
+
+
+def _game_of(dialog: QWidget):
+    """从对话框往上找 game 属性（FlowItemDialog / BlockEditor 都带）。"""
+    node = dialog
+    depth = 0
+    while node is not None and depth < 8:
+        game = getattr(node, "game", None)
+        if game is not None:
+            return game
+        node = node.parent() if hasattr(node, "parent") else None
+        depth += 1
+    return None
 
 
 def _region_row(dialog: QWidget, line: QLineEdit, game: Game,
