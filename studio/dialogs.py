@@ -1116,30 +1116,41 @@ def _region_row(dialog: QWidget, line: QLineEdit, game: Game,
     def _pick() -> None:
         from .picker import _alive, pick_region
 
-        # 截图前不能让本对话框挡住画面。原来用 hide()，但 hide() 一个**模态**
-        # 对话框会打乱 Qt 的"谁该被禁用"的记账：嵌套场景（主窗口 → 积木编辑
-        # → 流程项参数 → 拾取器）里，主窗口会被永久留在 disabled 状态——
-        # 进程活着、界面在、点哪都没反应、连关闭按钮都点不动；
-        # 更糟的是接着还会在 qwindows.dll+0x5c135 空指针崩溃。
+        # 截图前不能让本对话框挡住画面，但也**不能 hide() 也不能变透明**：
+        #   * hide() 一个模态对话框会打乱 Qt 的"谁该被禁用"的记账，
+        #     嵌套时主窗口会被永久留在 disabled（点不动、连 × 都点不了），
+        #     接着还会在 qwindows.dll+0x5c135 空指针崩溃；
+        #   * setWindowOpacity(0) 让对话框看不见了，可拾取器一关，
+        #     用户就找不到坐标框在哪，表现为"弹窗没了、没法填"。
         #
-        # 改成**透明**：窗口还在、还能接收事件、模态记账完全不动，
-        # 只是看不见。截图里自然也就没有它了。
+        # 正确做法：**把对话框挪到屏幕一角**，让它既可见、又不在游戏画面上。
+        # 游戏客户区在屏幕右侧（实测 x≈2600），把对话框移到左上角即可。
         top = dialog.window()
-        previous_opacity = None
+        original_pos = None
         try:
             if _alive(top):
-                previous_opacity = top.windowOpacity()
-                top.setWindowOpacity(0.0)
+                original_pos = top.pos()
+                # 挪到左上角，避开游戏窗口所在的区域
+                top.move(12, 12)
+                top.raise_()
+                # 让出焦点，保证游戏窗口在前台（截到的画面才是游戏）
+                from PySide6.QtWidgets import QApplication
+                QApplication.processEvents()
             region = pick_region(int(game.width), int(game.height), hide_widget=None,
                                  window_title=game.name)
         finally:
             try:
-                if previous_opacity is not None and _alive(top):
-                    top.setWindowOpacity(previous_opacity if previous_opacity > 0 else 1.0)
+                if original_pos is not None and _alive(top):
+                    top.move(original_pos)
+                    # 无论透明与否，一律强制恢复成完全不透明
+                    top.setWindowOpacity(1.0)
+                    if not top.isVisible():
+                        top.show()
                     if not top.isEnabled():
                         top.setEnabled(True)
                     top.raise_()
                     top.activateWindow()
+                    top.setFocus()
             except RuntimeError:
                 pass
         if not _alive(line):
