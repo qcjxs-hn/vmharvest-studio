@@ -1676,3 +1676,49 @@ def test_publish_page_uses_safe_widgets() -> None:
     dialog.deleteLater()
     w.close()
     app.processEvents()
+
+
+def test_preview_names_match_engine_for_every_flow() -> None:
+    """studio 的展开预览必须和引擎逐条一致——名字也要一致。
+
+    名字对不上曾导致：界面显示「点「背包」」，实际跑的是「点击短信登录」，
+    看起来像推错了流程。三条规则容易漏：
+    1. overrides.text 会把步骤名整个重写成「点「X」」；
+    2. 流程项 label 在那之后再覆盖（单步换名、多步加前缀）；
+    3. use 前置传的 label 是「<label>-前置」。
+    """
+    pytest.importorskip("vmharvest.flows")
+    from vmharvest.flows import FlowBook
+
+    for ws_game in (demo_workspace().games[0],):
+        game = ws_game
+        for flow in game.flows:
+            game.active_flow = flow.key
+            book = FlowBook.parse(pub.game_to_flow_json(game))
+            engine = [s.name for s in book.flows[flow.key].expand(book.library)]
+            mine = [s.name for s in game.expanded_steps()]
+            assert engine == mine, f"{flow.key}：引擎 {engine[:3]} vs studio {mine[:3]}"
+
+
+def test_logout_flow_is_independently_runnable() -> None:
+    """下线要能单独跑（agent 失败时单独调用），同时 full 末尾也要带上它。"""
+    pytest.importorskip("vmharvest.flows")
+    from vmharvest.flows import FlowBook
+
+    game = demo_workspace().games[0]
+    game.blocks.append(Block(key="do_logout", label="退出", steps=[
+        Step(name="点退出", action="tap", match=Match(by="ocr", text="退出登录"))]))
+    game.fragments["logout"] = ["do_logout"]
+    game.flows.append(Flow(key="logout", label="下线", items=[
+        {"kind": "fragment", "block": "@logout", "id": "lo1"}]))
+    game.flows[0].items.append({"kind": "fragment", "block": "@logout", "id": "lo2"})
+
+    for key in ("logout", game.flows[0].key):
+        game.active_flow = key
+        book = FlowBook.parse(pub.game_to_flow_json(game))
+        steps = book.flows[key].expand(book.library)
+        if key == "logout":
+            assert [s.name for s in steps] == ["点退出"]
+        else:
+            # full 末尾必须是下线
+            assert steps[-1].name == "点退出"

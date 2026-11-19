@@ -1092,7 +1092,9 @@ class Game:
             label = label_override or block.label or block.key
             requires = block.when
             if block.use:
-                emit(block.use, depth + 1)
+                # 引擎给前置积木传的是 label=f"{label}-前置"，名字要和它一致
+                # 否则界面预览和真实执行的步骤名对不上（测试会抓出来）
+                emit(block.use, depth + 1, label_override=f"{label}-前置")
             body = [Step.from_dict(step.as_dict()) for step in block.steps]
             # 前置检查：requires 存在且第一步没写 when 时，插一个 check
             if requires is not None and (not body or body[0].when is None):
@@ -1102,13 +1104,25 @@ class Game:
                 body.insert(0, guard)
             # 应用本次覆盖（只改副本）
             apply_overrides(body, overrides or {})
-            # 展示名也跟着 overrides.text 走，否则卡片和步骤名对不上
-            shown = str((overrides or {}).get("text") or "") or label
+            # 识别文字被覆盖时，步骤名整个重写成「点「新文字」」——
+            # 与引擎 _apply_overrides 完全一致（它不是替换括号里的内容，
+            # 而是把名字整条换掉，所以原来的"输入框"之类后缀会消失）
             for step in body:
                 if overrides and "text" in overrides and step.match is not None:
-                    # 点「背包」→ 点「短信登录」：名字跟着识别文字走，和用户预期一致
-                    step.name = re.sub(r"「[^」]*」", f"「{overrides['text']}」", step.name) \
-                        if "「" in step.name else step.name
+                    step.name = f"点「{overrides['text']}」"
+            # 引擎 blocks._expand_one 的命名规则（顺序在 overrides 之后，
+            # 所以流程项 label 优先级更高）：
+            #   * 有 call.label 时——单步积木直接把步骤名换成 label，
+            #     多步积木用 "label · 原步骤名"，因为 label 是作者对这一项
+            #     业务的叫法，比积木里写死的示例名（"点「背包」"）准确；
+            #   * use 前置传的 label 是 "<label>-前置"，同样套用这条。
+            if label_override and body:
+                if len(body) == 1:
+                    body[0].name = label
+                else:
+                    for item in body:
+                        item.name = f"{label} · {item.name}"
+            shown = str((overrides or {}).get("text") or "") or label
             result.extend(body)
             # 有产出图 → 补一步 shot；没产出图但有完成判定 → 补一步 check
             if block.file:
