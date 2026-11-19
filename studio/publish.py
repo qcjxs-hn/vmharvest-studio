@@ -51,7 +51,8 @@ from urllib import error as urlerror
 from urllib import request as urlrequest
 
 from .model import (Block, Flow, Game, InputSetting, Issue, KeyBinding, Match,
-                    OcrSetting, Step, Target, Workspace, new_id, now_iso, slugify)
+                    OcrSetting, Step, Target, Workspace, _int_or_zero, new_id,
+                    now_iso, slugify)
 
 LogFn = Callable[[str], None]
 
@@ -148,6 +149,10 @@ def game_to_flow_json(game: Game) -> dict[str, Any]:
             "width": game.width,
             "height": game.height,
             "servers": list(game.servers),
+            # 采集端按这个数字认游戏（窗口设备/远程机靠它自动选脚本）。
+            # 没配就不写，采集端会用调度器游戏表 + 内置表兜底。
+            **({"dispatcher_game_id": int(game.dispatcher_game_id)}
+               if game.dispatcher_game_id else {}),
         },
         # 键位：名字 → 坐标（协议 §5 / handoff）
         "keymap": game.keymap_coords(),
@@ -206,6 +211,7 @@ def game_from_flow_json(raw: dict[str, Any], name: str = "") -> Game:
         width=int(meta.get("width") or 720),
         height=int(meta.get("height") or 1280),
         servers=[str(s) for s in meta.get("servers", [])],
+        dispatcher_game_id=_int_or_zero(meta.get("dispatcher_game_id")),
         fields=json.loads(json.dumps(meta.get("fields") or [], ensure_ascii=False)),
     )
     for name_, value in (raw.get("keymap") or {}).items():
@@ -357,7 +363,8 @@ def publish_release(game: Game, releases_root: Path, version: str = "",
     # 这里从**真正要发出去的字节**里读回来核对，而不是信任内存里的对象，
     # 这样导入别人的脚本后再导出也不会错位。
     try:
-        written_key = json.loads(data.decode("utf-8"))["game"]["key"]
+        written = json.loads(data.decode("utf-8"))["game"]
+        written_key = written["key"]
     except (ValueError, KeyError, TypeError):
         return ReleaseResult(False, message="生成的 flow.json 里没有 app 能读的 game.key")
     if written_key != game.key:
@@ -365,6 +372,16 @@ def publish_release(game: Game, releases_root: Path, version: str = "",
             False,
             message=f"game_key 不一致：latest.json 会写 {game.key!r}，"
                     f"但 flow.json 里是 {written_key!r}（app 会报 game_mismatch）")
+
+    # 配了调度器编号就核一遍真写进去了——采集端靠它认游戏，
+    # 写丢了这个字段就会退回"按名字猜"，名字对不上就选不出脚本。
+    if game.dispatcher_game_id:
+        got = written.get("dispatcher_game_id")
+        if got != int(game.dispatcher_game_id):
+            return ReleaseResult(
+                False,
+                message=f"dispatcher_game_id 没写进 flow.json："
+                        f"要 {int(game.dispatcher_game_id)}，实际 {got!r}")
 
     # 每个游戏自己的子目录：releases/<game_key>/
     game_root = root / game.key
@@ -399,9 +416,13 @@ def publish_release(game: Game, releases_root: Path, version: str = "",
     write_atomic(latest_path, body)
     # 兼容入口：/releases/latest.json 指向最近发布的那个游戏
     write_atomic(root / "latest.json", body)
+    message = f"已发布 {version}（{len(data)} 字节）"
+    if not game.dispatcher_game_id:
+        # 不填也能跑（采集端按名字猜 + 内置表兜底），但装到远程机上会不稳
+        message += "；没填调度器 game_id，采集端只能按游戏名猜"
     return ReleaseResult(True, version=version, latest_path=latest_path, flow_path=flow_path,
                          sha256=digest, size=len(data),
-                         message=f"已发布 {version}（{len(data)} 字节）", latest=latest)
+                         message=message, latest=latest)
 
 
 def verify_release(releases_root: Path, base_url: str = "",

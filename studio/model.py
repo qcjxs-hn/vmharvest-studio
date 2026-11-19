@@ -838,10 +838,18 @@ class KeyBinding:
                                 f"坐标 ({self.x},{self.y}) 超出了画面 {width}×{height}"))
 
 
+def _int_or_zero(value: Any) -> int:
+    """把可能是字符串/None 的 game_id 读成 int，认不出来就 0（= 没配）。"""
+    try:
+        number = int(str(value).strip())
+    except (TypeError, ValueError):
+        return 0
+    return number if number > 0 else 0
+
+
 @dataclass
 class Game:
     """一个游戏的完整配置。"""
-
     id: str = field(default_factory=lambda: new_id())
     key: str = "game"
     name: str = "新游戏"
@@ -850,6 +858,13 @@ class Game:
     width: int = 720
     height: int = 1280
     servers: list[str] = field(default_factory=list)
+    #: 调度器里的 game_id（8001/9004/9005…）。0 = 没配。
+    #:
+    #: 为什么要写进脚本：采集端按数字 game_id 派单，脚本服务器按 ``key``
+    #: 分目录，两边原本靠采集端一张写死的映射表对齐——调度器一加新游戏，
+    #: 采集端就得改代码重打包。把它随脚本发下去，采集端读脚本就知道
+    #: 是哪��游戏，装到远程机上也不用配任何东西。
+    dispatcher_game_id: int = 0
     #: game.fields：任务里要填的字段（区服/角色名…），原样保留
     fields: list[dict[str, Any]] = field(default_factory=list)
     accent: str = "#5B8DEF"
@@ -1177,6 +1192,7 @@ class Game:
             "package": self.package, "activity": self.activity,
             "width": self.width, "height": self.height,
             "servers": list(self.servers), "fields": copy.deepcopy(self.fields),
+            "dispatcher_game_id": int(self.dispatcher_game_id or 0),
             "accent": self.accent, "icon": self.icon,
             "emulator": self.emulator, "note": self.note,
             "keys": [k.as_dict() for k in self.keys],
@@ -1206,6 +1222,7 @@ class Game:
             width=int(raw.get("width") or 720),
             height=int(raw.get("height") or 1280),
             servers=[str(s) for s in raw.get("servers", [])],
+            dispatcher_game_id=_int_or_zero(raw.get("dispatcher_game_id")),
             fields=copy.deepcopy(raw.get("fields") or []),
             accent=str(raw.get("accent") or "#5B8DEF"),
             icon=str(raw.get("icon") or "🎮"),
@@ -1241,6 +1258,10 @@ class Game:
             issues.append(Issue("error", "游戏信息", f"包名不合法：{self.package!r}"))
         if not (100 <= self.width <= 4096 and 100 <= self.height <= 4096):
             issues.append(Issue("error", "游戏信息", "分辨率需在 100~4096"))
+        if self.dispatcher_game_id < 0:
+            issues.append(Issue("error", "游戏信息",
+                                f"调度器 game_id 不合法：{self.dispatcher_game_id}",
+                                "留空，或填调度器里的数字编号如 9005"))
         if not self.flows:
             issues.append(Issue("error", "流程", "至少需要一个流程"))
         if self.ocr is not None:

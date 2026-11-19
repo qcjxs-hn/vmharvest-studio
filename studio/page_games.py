@@ -188,6 +188,16 @@ class GamePage(QWidget):
             self.f_emulator.addItem(name, value)
         self.f_servers = QLineEdit()
         self.f_servers.setPlaceholderText("区服，逗号分隔，如 一梦诛仙,瑶光映雪")
+        # 调度器 game_id：采集端（手机 app / 电脑端 EXE）按这个数字认游戏。
+        # 不填也能用（采集端会按名字猜 + 内置表兜底），但填了最稳，
+        # 尤其装到远程机上、拉不到调度器游戏表的时候。
+        self.f_game_id = QLineEdit()
+        self.f_game_id.setPlaceholderText("如 9005，可留空")
+        self.f_game_id.setFixedWidth(120)
+        self.f_game_id.setToolTip(
+            "调度器里的 game_id（8001 天龙经典 / 9004 梦幻新诛仙 / 9005 烽烟破晓…）。\n"
+            "发布时会写进 flow.json 的 game.dispatcher_game_id，\n"
+            "采集端据此自动选中本游戏，不用再手工配。")
         self.f_note = QLineEdit()
         self.f_note.setPlaceholderText("备注，如实测确认的键位")
 
@@ -222,7 +232,16 @@ class GamePage(QWidget):
         cap = QLabel("模拟器")
         cap.setObjectName("Muted")
         grid.addWidget(cap, emu_row, 0)
-        grid.addWidget(self.f_emulator, emu_row, 1)
+        emu_box = QWidget()
+        emu_line = QHBoxLayout(emu_box)
+        emu_line.setContentsMargins(0, 0, 0, 0)
+        emu_line.addWidget(self.f_emulator, 1)
+        emu_line.addSpacing(8)
+        emu_cap = QLabel("调度器 game_id")
+        emu_cap.setObjectName("Muted")
+        emu_line.addWidget(emu_cap)
+        emu_line.addWidget(self.f_game_id)
+        grid.addWidget(emu_box, emu_row, 1)
         grid.addWidget(QLabel("区服"), emu_row, 2)
         grid.addWidget(self.f_servers, emu_row, 3)
         note_row = grid.rowCount()
@@ -236,7 +255,7 @@ class GamePage(QWidget):
         self.detail_layout.addWidget(info)
 
         for widget in (self.f_name, self.f_key, self.f_package, self.f_activity,
-                       self.f_servers, self.f_note):
+                       self.f_servers, self.f_game_id, self.f_note):
             widget.editingFinished.connect(self._apply_fields)
         for widget in (self.f_icon, self.f_w, self.f_h):
             if isinstance(widget, QLineEdit):
@@ -342,6 +361,7 @@ class GamePage(QWidget):
         self.f_emulator.setCurrentIndex(max(0, index))
         self.f_servers.setText("，".join(game.servers) if any("，" in s for s in game.servers)
                                else ", ".join(game.servers))
+        self.f_game_id.setText(str(game.dispatcher_game_id or ""))
         self.f_note.setText(game.note)
         self._loading = False
         self._refresh_stats()
@@ -349,7 +369,8 @@ class GamePage(QWidget):
 
     def _set_enabled(self, value: bool) -> None:
         for widget in (self.f_name, self.f_key, self.f_package, self.f_activity,
-                       self.f_w, self.f_h, self.f_icon, self.f_note, self.f_servers):
+                       self.f_w, self.f_h, self.f_icon, self.f_note, self.f_servers,
+                       self.f_game_id):
             widget.setEnabled(value)
         self.btn_del.setEnabled(value)
         self.btn_dup.setEnabled(value)
@@ -441,6 +462,18 @@ class GamePage(QWidget):
         game.emulator = self.f_emulator.currentData() or "mumu"
         raw = self.f_servers.text().replace("，", ",")
         game.servers = [s.strip() for s in raw.split(",") if s.strip()]
+        # 填错就还原成上次的值，别让一个手滑的字母卡住整个表单
+        text = self.f_game_id.text().strip()
+        if not text:
+            game.dispatcher_game_id = 0
+        else:
+            try:
+                game.dispatcher_game_id = max(0, int(text))
+            except ValueError:
+                game.dispatcher_game_id = 0
+                self.f_game_id.setText("")
+                QMessageBox.warning(self, "game_id 不合法",
+                                    f"{text!r} 不是数字。可以是空，或 8001/9004/9005 这样的编号。")
         game.note = self.f_note.text().strip()
         game.updated = now_iso()
         self._rebuild_list()
