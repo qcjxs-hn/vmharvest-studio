@@ -463,10 +463,42 @@ class MainWindow(QMainWindow):
                                     "可以在「流程编排」里右键这张卡片删掉它。")
             return
         dialog = BlockEditor(game, block, self)
-        if dialog.exec() == QDialog.Accepted:
+        accepted = self._run_modal(dialog)
+        if accepted:
             self.flows_page.bind(game)
             self.publish_page.refresh_validation()
             self._mark_dirty()
+
+    def _run_modal(self, dialog) -> bool:
+        """跑一个模态对话框，**保证主窗口在结束后恢复可用**。
+
+        为什么需要这一层
+        ----------------
+        Qt 的模态对话框靠 ``EnableWindow(parent, FALSE)`` 实现：主窗口被
+        禁用，键盘鼠标都进不来。正常关闭时 Qt 会自己还原，但嵌套场景
+        （主窗口 → 积木编辑 → 流程项参数 → 区域拾取器）里，中间某一层
+        被 ``hide()`` 过又 ``show()`` 回来时，这个"要不要还原"的判断会错，
+        主窗口就永远停在 disabled——
+        现象：进程活着、界面在、点哪都没反应、连关闭按钮都点不动。
+
+        这里在对话框结束后无条件检查一次，把状态掰回来。
+        """
+        try:
+            return dialog.exec() == QDialog.Accepted
+        finally:
+            self._restore_enabled()
+
+    def _restore_enabled(self) -> None:
+        """确保主窗口是可用的。只碰自己，不去遍历别的窗口。"""
+        try:
+            if not self.isEnabled():
+                self.setEnabled(True)
+            # 有些情况下窗口还在但焦点被隐藏的影子窗口拿走了
+            if self.isVisible() and not self.isActiveWindow():
+                self.raise_()
+                self.activateWindow()
+        except RuntimeError:
+            pass
 
     def edit_fragment(self, name: str) -> None:
         """编辑片段：片段是积木序列，用普通对话框编辑它的成员。"""

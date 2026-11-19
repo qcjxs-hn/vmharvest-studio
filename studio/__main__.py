@@ -133,6 +133,7 @@ def _run(args: list[str]) -> int:
     window = MainWindow(workspace)
     window.show()
     _bring_to_front(window)
+    _install_modal_guard(window)
     return app.exec()
 
 
@@ -234,6 +235,47 @@ def _install_native_dumper(log_path: Path) -> None:
             crashdump.install_trace(str(log_path))
     except Exception:  # noqa: BLE001 —— 记录器装不上也不能影响启动
         pass
+
+
+def _install_modal_guard(window) -> None:
+    """兜住嵌套模态留下的"主窗口被禁用"状态。
+
+    Qt 用 ``EnableWindow(parent, FALSE)`` 实现模态。正常关闭时它会还原，
+    但嵌套模态（主窗口 → 积木编辑 → 流程项参数 → 区域拾取器）里，中间层
+    被 ``hide()`` 过再 ``show()`` 回来时，Qt 可能把"该不该还原"算错，
+    主窗口就永远停在 disabled：进程活着、界面在、**点哪都没反应，
+    连关闭按钮都点不动**。
+
+    这里装一个轻量的守护定时器：主窗口一被发现是 disabled、同时进程里
+    已经没有可见的模态子窗口，就说明那个对话框早就关了，直接解锁。
+    """
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication
+
+    def check() -> None:
+        try:
+            if not window.isVisible():
+                return
+            if window.isEnabled():
+                return
+            # 主窗口被禁用 + 没有任何可见的模态子窗口 = 卡死状态
+            for widget in QApplication.topLevelWidgets():
+                if widget is window or not widget.isVisible():
+                    continue
+                if widget.parent() is window or widget.windowModality() != 0:
+                    return          # 确实有对话框开着，别动
+            window.setEnabled(True)
+            window.raise_()
+            window.activateWindow()
+        except RuntimeError:
+            pass
+
+    timer = QTimer(window)
+    timer.setInterval(1500)
+    timer.timeout.connect(check)
+    timer.start()
+    # 保持引用，防止被回收
+    window._modal_guard_timer = timer      # noqa: SLF001
 
 
 def _bring_to_front(window) -> None:
