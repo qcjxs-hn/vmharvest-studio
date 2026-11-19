@@ -16,7 +16,7 @@ from . import themes
 from .flowcanvas import BlockLibrary, FlowCanvas, FlowTabs
 from .model import Flow, Game, Match, new_id, slugify, unique_key
 from .themes import KIND_COLORS
-from .widgets import Card, EmptyState, PageHeader, Pill, Separator, hbox
+from .widgets import Card, EmptyState, hbox, PageHeader, Pill, SafeComboBox, Separator
 
 
 def _icon_button(text: str, glyph: str, primary: bool = False,
@@ -287,7 +287,7 @@ class FlowPage(QWidget):
         desc = QLineEdit(flow.description)
         desc.setPlaceholderText("这个流程是干什么的")
         desc.editingFinished.connect(lambda: self._set_flow_desc(flow, desc.text()))
-        self.enable_box = QComboBox()
+        self.enable_box = SafeComboBox()
         self.enable_box.addItems(["启用", "停用"])
         self.enable_box.setCurrentIndex(0 if flow.enabled else 1)
         self.enable_box.currentIndexChanged.connect(

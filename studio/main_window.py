@@ -25,7 +25,7 @@ from .page_publish import PublishPage
 from .page_settings import SettingsPage
 from .page_help import HelpPage
 from .themes import app_icon, icon
-from .widgets import Dot, Pill
+from .widgets import Dot, Pill, SafeComboBox
 
 NAV = [
     ("overview", "总览", "dashboard"),
@@ -140,7 +140,7 @@ class MainWindow(QMainWindow):
         game_label = QLabel("当前游戏")
         game_label.setObjectName("Muted")
         top_layout.addWidget(game_label)
-        self.game_combo = QComboBox()
+        self.game_combo = SafeComboBox()
         self.game_combo.setMinimumWidth(280)
         self.game_combo.setFixedHeight(34)
         self.game_combo.currentIndexChanged.connect(self._on_game_combo)
@@ -515,7 +515,7 @@ class MainWindow(QMainWindow):
             add_line = QHBoxLayout(add_row)
             add_line.setContentsMargins(0, 0, 0, 0)
             add_line.setSpacing(8)
-            picker = QComboBox()
+            picker = SafeComboBox()
             for block in game.blocks:
                 picker.addItem(f"{block.label} ({block.key})", block.key)
             btn = QPushButton("＋ 加入片段")

@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QFo
 
 from . import themes
 from .model import Game, KeyBinding, new_id, slugify, unique_key
-from .widgets import Card, EmptyState, PageHeader, Pill, Separator, hbox
+from .widgets import Card, EmptyState, hbox, PageHeader, Pill, SafeSpinBox, Separator
 
 
 class KeyBadge(QFrame):
@@ -373,9 +373,9 @@ class KeysPage(QWidget):
         form = QFormLayout(dialog)
         f_label = QLineEdit(binding.label)
         f_action = QLineEdit(binding.action)
-        f_x = QSpinBox(); f_x.setRange(0, self.game.width)
+        f_x = SafeSpinBox(); f_x.setRange(0, self.game.width)
         f_x.setValue(binding.x); f_x.setSuffix(f"  / {self.game.width}")
-        f_y = QSpinBox(); f_y.setRange(0, self.game.height)
+        f_y = SafeSpinBox(); f_y.setRange(0, self.game.height)
         f_y.setValue(binding.y); f_y.setSuffix(f"  / {self.game.height}")
         f_note = QLineEdit(binding.note)
         f_note.setPlaceholderText("备注，如「MuMu 里也可以按 B」")

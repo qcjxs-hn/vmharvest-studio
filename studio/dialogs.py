@@ -20,7 +20,7 @@ from . import themes
 from .model import (ACTION_LABELS, Block, Game, Match, Match as MatchModel,
                     Step, new_id, slugify)
 from .themes import KIND_COLORS, icon
-from .widgets import Card, EmptyState, Pill, Separator, hbox
+from .widgets import Card, EmptyState, hbox, Pill, SafeComboBox, SafeDoubleSpinBox, SafeSpinBox, Separator
 
 ACTION_ORDER = ["tap", "long_press", "shot", "swipe", "swipe_to", "scroll_shots",
                 "wait", "key", "input", "check", "navigate"]
@@ -83,7 +83,7 @@ class MatchEditor(QWidget):
         self.setVisible(True)
         self._hide_all = False
 
-        self.by = QComboBox()
+        self.by = SafeComboBox()
         for kind in ("press", "ocr", "coords", "key", "id"):
             label, _tip = MatchEditor.labels(kind)
             self.by.addItem(label, kind)
@@ -94,7 +94,7 @@ class MatchEditor(QWidget):
         self._add_row("定位方式", self.by)
 
         if match.by == "press":
-            self.key = QComboBox()
+            self.key = SafeComboBox()
             options = self.game.key_options()
             for action in options:
                 binding = next((k for k in self.game.keys if k.action == action), None)
@@ -123,15 +123,15 @@ class MatchEditor(QWidget):
             self.region.setPlaceholderText("可选：left,top,right,bottom")
             self.region.editingFinished.connect(self._emit)
             self._add_row("限定区域", self.region)
-            self.score = QDoubleSpinBox()
+            self.score = SafeDoubleSpinBox()
             self.score.setRange(0.0, 1.0)
             self.score.setSingleStep(0.05)
             self.score.setValue(match.score_min)
             self.score.valueChanged.connect(self._emit)
             self._add_row("最低置信度", self.score)
         elif match.by == "coords":
-            self.x = QSpinBox(); self.x.setRange(0, 9999); self.x.setValue(int(match.x or 0))
-            self.y = QSpinBox(); self.y.setRange(0, 9999); self.y.setValue(int(match.y or 0))
+            self.x = SafeSpinBox(); self.x.setRange(0, 9999); self.x.setValue(int(match.x or 0))
+            self.y = SafeSpinBox(); self.y.setRange(0, 9999); self.y.setValue(int(match.y or 0))
             self.x.valueChanged.connect(self._emit)
             self.y.valueChanged.connect(self._emit)
             row = QWidget()
@@ -311,14 +311,14 @@ class BlockEditor(QDialog):
         self.f_desc = QLineEdit(self.block.description)
         self.f_file = QLineEdit(self.block.file)
         self.f_file.setPlaceholderText("可选：产出的业务图，如 02_inventory.png")
-        self.f_use = QComboBox()
+        self.f_use = SafeComboBox()
         self.f_use.addItem("（不依赖其它积木）", "")
         for other in self.game.blocks:
             if other.key != self.block.key:
                 self.f_use.addItem(f"{other.label} ({other.key})", other.key)
         index = self.f_use.findData(self.block.use)
         self.f_use.setCurrentIndex(max(0, index))
-        self.f_color = QComboBox()
+        self.f_color = SafeComboBox()
         for name, value in (("靛紫", "#7B61FF"), ("蓝", "#5B8DEF"), ("青", "#06B6D4"),
                             ("绿", "#22C55E"), ("橙", "#F59E0B"), ("粉", "#EC4899"),
                             ("红", "#EF4444"), ("灰", "#64748B")):
@@ -460,7 +460,7 @@ class BlockEditor(QDialog):
         name.editingFinished.connect(lambda: self._apply(step, name=name.text()))
         row("步骤名", name)
 
-        action = QComboBox()
+        action = SafeComboBox()
         for key in ACTION_ORDER:
             label = ACTION_LABELS.get(key, (key, ""))[0]
             action.addItem(label, key)
@@ -504,16 +504,16 @@ class BlockEditor(QDialog):
             file_edit.setPlaceholderText("如 12_welfare_{n}.png")
             file_edit.editingFinished.connect(lambda: self._apply(step, file=file_edit.text().strip()))
             row("文件名模板", file_edit)
-            spin_max = QSpinBox(); spin_max.setRange(1, 20); spin_max.setValue(step.scroll_max)
+            spin_max = SafeSpinBox(); spin_max.setRange(1, 20); spin_max.setValue(step.scroll_max)
             spin_max.valueChanged.connect(lambda v: self._apply(step, scroll_max=v))
             row("最多张数", spin_max)
         elif step.action == "wait":
-            spin = QDoubleSpinBox(); spin.setRange(0.1, 600); spin.setSingleStep(0.5)
+            spin = SafeDoubleSpinBox(); spin.setRange(0.1, 600); spin.setSingleStep(0.5)
             spin.setValue(step.seconds); spin.setSuffix(" 秒")
             spin.valueChanged.connect(lambda v: self._apply(step, seconds=round(v, 2)))
             row("等待", spin)
         elif step.action == "key":
-            combo = QComboBox()
+            combo = SafeComboBox()
             for value in ("back", "home", "enter", "del"):
                 combo.addItem(value, value)
             combo.setCurrentIndex(max(0, combo.findData(step.key)))
@@ -525,13 +525,13 @@ class BlockEditor(QDialog):
             row("文字", text)
         elif step.action in ("swipe", "swipe_to", "scroll_shots"):
             if step.action == "swipe_to":
-                dirbox = QComboBox()
+                dirbox = SafeComboBox()
                 for value, label in (("up", "上"), ("down", "下"), ("left", "左"), ("right", "右")):
                     dirbox.addItem(label, value)
                 dirbox.setCurrentIndex(max(0, dirbox.findData(step.direction)))
                 dirbox.currentIndexChanged.connect(lambda _i: self._apply(step, direction=dirbox.currentData()))
                 row("方向", dirbox)
-                dist = QDoubleSpinBox(); dist.setRange(0.05, 0.95); dist.setSingleStep(0.05)
+                dist = SafeDoubleSpinBox(); dist.setRange(0.05, 0.95); dist.setSingleStep(0.05)
                 dist.setValue(step.distance)
                 dist.valueChanged.connect(lambda v: self._apply(step, distance=round(v, 2)))
                 row("距离（屏高比例）", dist)
@@ -541,8 +541,8 @@ class BlockEditor(QDialog):
                     box = QWidget()
                     line = QHBoxLayout(box)
                     line.setContentsMargins(0, 0, 0, 0)
-                    sx = QSpinBox(); sx.setRange(0, 9999); sx.setValue(current[0])
-                    sy = QSpinBox(); sy.setRange(0, 9999); sy.setValue(current[1])
+                    sx = SafeSpinBox(); sx.setRange(0, 9999); sx.setValue(current[0])
+                    sy = SafeSpinBox(); sy.setRange(0, 9999); sy.setValue(current[1])
                     line.addWidget(QLabel("X")); line.addWidget(sx)
                     line.addWidget(QLabel("Y")); line.addWidget(sy)
                     sx.valueChanged.connect(
@@ -551,24 +551,24 @@ class BlockEditor(QDialog):
                         lambda v, a=attr, w=sx: self._apply(step, **{a: [w.value(), v]}))
                     row(caption, box)
         elif step.action == "navigate":
-            spin = QSpinBox(); spin.setRange(1, 20); spin.setValue(step.max_steps)
+            spin = SafeSpinBox(); spin.setRange(1, 20); spin.setValue(step.max_steps)
             spin.valueChanged.connect(lambda v: self._apply(step, max_steps=v))
             row("最多按几次", spin)
 
         # 通用：失败策略 / 等待 / 超时
-        on_missing = QComboBox()
+        on_missing = SafeComboBox()
         for value, label in (("retry", "重试后报错"), ("skip", "跳过这一步"), ("stop", "立即停止")):
             on_missing.addItem(label, value)
         on_missing.setCurrentIndex(max(0, on_missing.findData(step.on_missing)))
         on_missing.currentIndexChanged.connect(lambda _i: self._apply(step, on_missing=on_missing.currentData()))
         row("找不到时", on_missing, "on_missing：找不到目标后的行为")
 
-        after = QDoubleSpinBox(); after.setRange(0, 60); after.setSingleStep(0.5)
+        after = SafeDoubleSpinBox(); after.setRange(0, 60); after.setSingleStep(0.5)
         after.setValue(step.after_wait); after.setSuffix(" 秒")
         after.valueChanged.connect(lambda v: self._apply(step, after_wait=round(v, 2)))
         row("点完等待", after, "after_wait：给界面留出响应时间")
 
-        timeout = QDoubleSpinBox(); timeout.setRange(0.5, 120); timeout.setValue(step.timeout)
+        timeout = SafeDoubleSpinBox(); timeout.setRange(0.5, 120); timeout.setValue(step.timeout)
         timeout.setSuffix(" 秒")
         timeout.valueChanged.connect(lambda v: self._apply(step, timeout=round(v, 2)))
         row("超时", timeout)
@@ -576,8 +576,8 @@ class BlockEditor(QDialog):
         # 相对位移：点「文字旁边那个 OCR 认不出的控件」（协议复选框的方框等）
         offset_row = QHBoxLayout()
         offset_row.setSpacing(6)
-        off_x = QSpinBox(); off_x.setRange(-1000, 1000); off_x.setSuffix(" px")
-        off_y = QSpinBox(); off_y.setRange(-1000, 1000); off_y.setSuffix(" px")
+        off_x = SafeSpinBox(); off_x.setRange(-1000, 1000); off_x.setSuffix(" px")
+        off_y = SafeSpinBox(); off_y.setRange(-1000, 1000); off_y.setSuffix(" px")
         if step.offset:
             off_x.setValue(int(step.offset[0]))
             off_y.setValue(int(step.offset[1]))
@@ -738,7 +738,7 @@ class BlockPickerDialog(QDialog):
         sub = QLabel("模板只是起个头，进去后随便改")
         sub.setObjectName("Muted")
         layout.addWidget(sub)
-        self.combo = QComboBox()
+        self.combo = SafeComboBox()
         for name, key in (("打开页面并按模拟器键位截图", "press"),
                           ("点文字定位的按钮", "ocr"),
                           ("点固定坐标", "coords"),
@@ -855,7 +855,7 @@ class FlowItemDialog(QDialog):
         self.edit_file = QLineEdit(str(item.get("file") or ""))
         self.edit_file.setPlaceholderText("留空 = 用积木默认的产出图")
 
-        self.spin_wait = QDoubleSpinBox()
+        self.spin_wait = SafeDoubleSpinBox()
         self.spin_wait.setRange(-1.0, 60.0)
         self.spin_wait.setDecimals(1)
         self.spin_wait.setSingleStep(0.1)
@@ -864,7 +864,7 @@ class FlowItemDialog(QDialog):
         raw = item.get("after_wait")
         self.spin_wait.setValue(float(raw) if raw is not None else -1.0)
 
-        self.box_missing = QComboBox()
+        self.box_missing = SafeComboBox()
         self.box_missing.addItems([
             "（用积木默认）", "retry · 找不到就失败", "skip · 跳过继续", "stop · 停下"])
         missing = str(item.get("on_missing") or "")
@@ -888,7 +888,7 @@ class FlowItemDialog(QDialog):
             "" if ovr.get("score_min") in (None, "") else str(ovr.get("score_min")))
         self.edit_ovr_timeout = QLineEdit(
             "" if ovr.get("timeout") in (None, "") else str(ovr.get("timeout")))
-        self.chk_ovr_contains = QComboBox()
+        self.chk_ovr_contains = SafeComboBox()
         self.chk_ovr_contains.addItems(["（不改）", "包含即可", "必须完全相同"])
         contains = ovr.get("contains")
         self.chk_ovr_contains.setCurrentIndex(0 if contains is None else (1 if contains else 2))

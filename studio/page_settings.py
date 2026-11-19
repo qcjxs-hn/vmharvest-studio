@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QComboBox, QFileDialog, QFormLayout, QHBoxLayout,
 
 from . import themes
 from .model import MODES, Settings, Workspace
-from .widgets import Card, PageHeader, Pill, Separator, hbox
+from .widgets import Card, hbox, PageHeader, Pill, SafeComboBox, SafeSpinBox, Separator
 
 
 class SettingsPage(QWidget):
@@ -81,12 +81,12 @@ class SettingsPage(QWidget):
         form2.setSpacing(10)
         self.f_adb = QLineEdit()
         self.f_adb.setPlaceholderText("adb（在 PATH 里就写 adb，否则写完整路径）")
-        self.f_adb_port = QSpinBox(); self.f_adb_port.setRange(1, 65535)
+        self.f_adb_port = SafeSpinBox(); self.f_adb_port.setRange(1, 65535)
         self.f_ocr = QLineEdit()
         self.f_ocr.setPlaceholderText("http://127.0.0.1:8000")
         self.f_dispatch = QLineEdit()
         self.f_dispatch.setPlaceholderText("http://127.0.0.1:19000")
-        self.f_mode = QComboBox()
+        self.f_mode = SafeComboBox()
         for value, label in (("adb", "adb（电脑控模拟器，默认）"),
                              ("key-post", "key-post（定向投递，不抢焦点，多开可并发）"),
                              ("key-window", "key-window（SendInput，需前台+焦点）"),
@@ -95,7 +95,7 @@ class SettingsPage(QWidget):
                              ("self", "self（手机控自己）"),
                              ("accessibility", "accessibility（无障碍）")):
             self.f_mode.addItem(label, value)
-        self.f_hold = QSpinBox(); self.f_hold.setRange(10, 500); self.f_hold.setSuffix(" ms")
+        self.f_hold = SafeSpinBox(); self.f_hold.setRange(10, 500); self.f_hold.setSuffix(" ms")
         self.f_hold.setToolTip("按键按住时长；MuMu 实测 60ms 稳定")
         self.f_out = QLineEdit()
         self.f_vm = QLineEdit()
@@ -114,7 +114,7 @@ class SettingsPage(QWidget):
         # 外观
         look = Card("外观", "深色适合长时间盯屏，浅色适合截图汇报")
         look_form = QFormLayout()
-        self.f_theme = QComboBox()
+        self.f_theme = SafeComboBox()
         for value, label in (("midnight", "午夜蓝（默认）"), ("graphite", "石墨灰"),
                              ("daylight", "日间白")):
             self.f_theme.addItem(label, value)

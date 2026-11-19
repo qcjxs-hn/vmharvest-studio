@@ -1574,3 +1574,105 @@ def test_engine_accepts_input_segment() -> None:
     assert "input" in data
     book = FlowBook.parse(json.loads(json.dumps(data)))
     assert book.flows, "解析后应该还有流程"
+
+
+# ---------------------------------------------------------------------------
+# 可滚动页面里的下拉框 / 数字框不能被滚轮误触
+# ---------------------------------------------------------------------------
+def test_safe_combo_ignores_wheel_without_dwell() -> None:
+    """鼠标只是划过，滚轮不应改选项（用户滚页面时最容易踩到）。"""
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    from studio.widgets import SafeComboBox
+
+    combo = SafeComboBox()
+    combo.addItems(["A", "B", "C"])
+    combo.setCurrentIndex(1)
+    combo.show()
+    app.processEvents()
+
+    combo._hover_timer.stop()
+    combo._wheel_armed = False
+    event = QWheelEvent(QPointF(5, 5), combo.mapToGlobal(QPoint(5, 5)),
+                        QPoint(0, 0), QPoint(0, -120),
+                        Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False)
+    app.sendEvent(combo, event)
+    app.processEvents()
+    assert combo.currentText() == "B", "划过时滚轮不该改值"
+    combo.deleteLater()
+    app.processEvents()
+
+
+def test_safe_combo_allows_wheel_after_dwell() -> None:
+    """停在这个控件上够久，滚轮就应该正常生效。"""
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    from studio.widgets import SafeComboBox
+
+    combo = SafeComboBox()
+    combo.addItems(["A", "B", "C"])
+    combo.setCurrentIndex(1)
+    combo.show()
+    app.processEvents()
+
+    combo._arm_wheel()          # 等价于「停留够了」
+    event = QWheelEvent(QPointF(5, 5), combo.mapToGlobal(QPoint(5, 5)),
+                        QPoint(0, 0), QPoint(0, -120),
+                        Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False)
+    app.sendEvent(combo, event)
+    app.processEvents()
+    assert combo.currentText() != "B", "停留后滚轮应该生效"
+    combo.deleteLater()
+    app.processEvents()
+
+
+def test_safe_spinbox_shares_the_guard() -> None:
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    from studio.widgets import SafeDoubleSpinBox, SafeSpinBox
+
+    for cls in (SafeSpinBox, SafeDoubleSpinBox):
+        box = cls()
+        assert box._wheel_armed is False
+        assert box._hover_timer.interval() == cls.ARM_DELAY_MS
+        box.deleteLater()
+    app.processEvents()
+
+
+def test_publish_page_uses_safe_widgets() -> None:
+    """发布页那几个关键开关必须是安全控件，否则滚动就会改掉推送配置。"""
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    from studio.main_window import MainWindow
+    from studio.widgets import SafeComboBox
+
+    w = MainWindow()
+    w.show()
+    w.goto("publish")
+    for _ in range(3):
+        app.processEvents()
+    pp = w.publish_page
+    assert isinstance(pp.ocr_mode, SafeComboBox), "OCR 模式必须防误触"
+    assert isinstance(pp.input_mode, SafeComboBox), "操作模式必须防误触"
+
+    # 新建目标对话框里的「目标类型」也不能被滚轮改掉
+    from studio.page_publish import TargetDialog
+    from studio.model import Target
+
+    dialog = TargetDialog(Target(name="x", kind="desktop"))
+    assert isinstance(dialog.f_kind, SafeComboBox), "目标类型必须防误触"
+    dialog.deleteLater()
+    w.close()
+    app.processEvents()

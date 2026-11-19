@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QComboBox, QFileDialog, QFrame, QGridLayout, QHBo
 from . import themes
 from .model import Game, Match, new_id, now_iso, slugify, unique_key
 from .themes import icon
-from .widgets import Card, EmptyState, PageHeader, Pill, Separator, hbox
+from .widgets import Card, EmptyState, hbox, PageHeader, Pill, SafeComboBox, SafeSpinBox, Separator
 
 
 class GameCard(QFrame):
@@ -173,15 +173,15 @@ class GamePage(QWidget):
         self.f_package.setPlaceholderText("com.example.game")
         self.f_activity = QLineEdit()
         self.f_activity.setPlaceholderText("可留空")
-        self.f_w = QSpinBox(); self.f_w.setRange(100, 4096)
-        self.f_h = QSpinBox(); self.f_h.setRange(100, 4096)
+        self.f_w = SafeSpinBox(); self.f_w.setRange(100, 4096)
+        self.f_h = SafeSpinBox(); self.f_h.setRange(100, 4096)
         self.f_icon = QLineEdit(); self.f_icon.setMaxLength(2); self.f_icon.setFixedWidth(64)
-        self.f_accent = QComboBox()
+        self.f_accent = SafeComboBox()
         for name, value in (("靛紫", "#7B61FF"), ("蓝", "#5B8DEF"), ("青", "#22D3EE"),
                             ("绿", "#22C55E"), ("橙", "#F59E0B"), ("粉", "#EC4899"),
                             ("红", "#EF4444"), ("紫", "#A855F7")):
             self.f_accent.addItem(name, value)
-        self.f_emulator = QComboBox()
+        self.f_emulator = SafeComboBox()
         for name, value in (("MuMu 模拟器", "mumu"), ("雷电模拟器", "ld"),
                             ("夜神模拟器", "nox"), ("通用 / 真机", "generic")):
             self.f_emulator.addItem(name, value)

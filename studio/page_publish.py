@@ -28,7 +28,7 @@ from .model import (Game, InputSetting, Issue, OcrSetting, Target,
 from urllib.parse import urlsplit
 
 from .themes import icon
-from .widgets import Card, EmptyState, LogView, PageHeader, Pill, Separator, hbox
+from .widgets import Card, EmptyState, hbox, LogView, PageHeader, Pill, SafeComboBox, Separator
 
 
 # ---------------------------------------------------------------------------
@@ -167,7 +167,7 @@ class TargetDialog(QDialog):
         layout.setSpacing(12)
         self.f_name = QLineEdit(self.target.name if target else "")
         self.f_name.setPlaceholderText("如 本机 exe / 云端调度器")
-        self.f_kind = QComboBox()
+        self.f_kind = SafeComboBox()
         for label, value in (("桌面 exe（本机运行）", "desktop"),
                              ("脚本热更（手机 app 自动更新）", "app"),
                              ("调度器 / 云手机（派单）", "dispatcher"),
@@ -333,7 +333,7 @@ class PublishPage(QWidget):
         self.ocr_card = Card("OCR 模式", "写进 flow.json，exe 和 app 都认")
         ocr_row = QHBoxLayout()
         ocr_row.setSpacing(8)
-        self.ocr_mode = QComboBox()
+        self.ocr_mode = SafeComboBox()
         for value in OcrSetting.MODES:
             self.ocr_mode.addItem(OcrSetting.LABELS[value], value)
         self.ocr_mode.setToolTip(
@@ -364,7 +364,7 @@ class PublishPage(QWidget):
         self.input_card = Card("操作模式", "写进 flow.json 的 input 段，采集端照做")
         input_row = QHBoxLayout()
         input_row.setSpacing(8)
-        self.input_mode = QComboBox()
+        self.input_mode = SafeComboBox()
         for value in InputSetting.MODES:
             self.input_mode.addItem(InputSetting.LABELS[value], value)
         self.input_mode.setToolTip(

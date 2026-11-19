@@ -2,12 +2,104 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-                               QSizePolicy, QTextEdit, QVBoxLayout, QWidget)
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QWheelEvent
+from PySide6.QtWidgets import (QComboBox, QDoubleSpinBox, QFrame, QHBoxLayout, QLabel,
+                               QLineEdit, QPushButton, QSizePolicy, QSpinBox,
+                               QTextEdit, QVBoxLayout, QWidget)
 
 from . import themes
+
+
+# ---------------------------------------------------------------------------
+# 防滚动误触的下拉框 / 数字框
+# ---------------------------------------------------------------------------
+#: 用户是否「已经动过」这个控件（点过、按过键、或鼠标停在上面滚过轮）。
+#: 只有动过之后，滚轮才允许改值；否则滚动页面时鼠标划过就悄悄改了选项。
+class _WheelSafe:
+    """滚轮穿过时不改值的混入。
+
+    Qt 默认让 ``QComboBox``／``QSpinBox`` 吃掉滚轮事件并改值。放在可滚动页面里，
+    用户想滚页面、鼠标恰好划过控件，值就被改了——发布页上这等于悄无声息地
+    把「操作模式」自动改成别的，非常危险。
+
+    策略（两条都要满足才让滚轮生效）：
+
+    1. **鼠标已经在控件上停留一段时间**（``ARM_DELAY_MS``，默认 400ms）。
+       滚动页面时鼠标只是扫过，停留时间远不到这个阈值；
+    2. 或者用户已经和它交互过（点过、按键过）。
+
+    这样「快速划过」永远不会改值，「停在这里想调」则照常可用。
+    不用 ``mousePressEvent`` 判定——QComboBox 内部会先消费掉鼠标事件。
+    """
+
+    #: 鼠标停留多久算"停在这里"（毫秒）
+    ARM_DELAY_MS = 400
+    #: 是否已激活（可以吃滚轮）
+    _wheel_armed = False
+
+    def _init_wheel_guard(self) -> None:
+        self._wheel_armed = False
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setSingleShot(True)
+        self._hover_timer.setInterval(self.ARM_DELAY_MS)
+        self._hover_timer.timeout.connect(self._arm_wheel)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def _arm_wheel(self) -> None:
+        self._wheel_armed = True
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        # 鼠标进入就起计时：停留够久才允许滚轮改值
+        self._hover_timer.start()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hover_timer.stop()
+        self._wheel_armed = False
+        super().leaveEvent(event)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+        if not self._wheel_armed:
+            # 没停留够：把事件抛上去，让外层滚动条滚页面
+            event.ignore()
+            return
+        super().wheelEvent(event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        # 键盘操作也算明确交互，放开滚轮
+        self._wheel_armed = True
+        super().keyPressEvent(event)
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        # 失焦后重新上锁：下次滚动页面仍然安全
+        self._wheel_armed = False
+        self._hover_timer.stop()
+        super().focusOutEvent(event)
+
+
+class SafeComboBox(_WheelSafe, QComboBox):
+    """滚轮不会误改选项的下拉框。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._init_wheel_guard()
+
+
+class SafeSpinBox(_WheelSafe, QSpinBox):
+    """滚轮不会误改数字的整数框。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._init_wheel_guard()
+
+
+class SafeDoubleSpinBox(_WheelSafe, QDoubleSpinBox):
+    """滚轮不会误改数字的小数框。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._init_wheel_guard()
 
 
 class Card(QFrame):
