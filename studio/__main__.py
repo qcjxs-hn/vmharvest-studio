@@ -126,12 +126,32 @@ def _run(args: list[str]) -> int:
     if getattr(sys, "frozen", False):
         log_path = Path(sys.executable).resolve().parent / "studio-error.log"
     _install_excepthook(log_path)
+    _install_faulthandler(log_path)
 
     workspace = Path(args[0]) if args else _default_workspace()
     window = MainWindow(workspace)
     window.show()
     _bring_to_front(window)
     return app.exec()
+
+
+def _install_faulthandler(log_path: Path) -> None:
+    """让原生崩溃（0xc0000005 访问冲突这类）也能留下 Python 栈。
+
+    ``sys.excepthook`` 只管 Python 异常。Qt 平台插件里的访问冲突会直接
+    带走整个进程，什么都没留下——之前排查崩溃时日志一直是空的，就是
+    因为这个。``faulthandler`` 会在崩溃瞬间把当前栈写出来。
+    """
+    import faulthandler
+
+    try:
+        handle = open(log_path, "a", encoding="utf-8", buffering=1)
+        faulthandler.enable(file=handle, all_threads=True)
+        # 同时装一个"卡死探针"：主线程卡住超过 10 秒就把栈打出来
+        faulthandler.dump_traceback_later(600, repeat=True, file=handle,
+                                          exit=False)
+    except (OSError, RuntimeError):
+        pass
 
 
 def _bring_to_front(window) -> None:

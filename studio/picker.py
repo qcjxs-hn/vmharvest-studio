@@ -309,6 +309,8 @@ class RegionPicker(QDialog):
         self._start: QPoint | None = None
         self._current: QPoint | None = None
         self._result: list[int] | None = None
+        #: _place_buttons 的重入保险，见该方法说明
+        self._placing = False
 
         self.setWindowTitle("拖一个方框选出区域（Esc 取消）")
         # 置顶是必要的：拾取器要盖在游戏窗口上让你框选。
@@ -333,6 +335,9 @@ class RegionPicker(QDialog):
             "background: #0C1018; color: #E8EEF9;"
             "padding: 8px 14px; font-size: 13px;")
         self.hint.adjustSize()
+        # 宽度在这里一次定死：绝不能放到 resizeEvent 里去 setFixedWidth，
+        # 那会 setFixedWidth → resizeEvent → setFixedWidth 递归崩掉。
+        self.hint.setFixedWidth(min(self.hint.width(), max(240, capture.shot_width - 160)))
 
         # 醒目的「取消」按钮：光靠 Esc 不够，用户第一反应是找可点的东西。
         self.btn_cancel = QPushButton("取消 (Esc)", self)
@@ -354,15 +359,23 @@ class RegionPicker(QDialog):
         return "点右上角「取消」"
 
     def _place_buttons(self) -> None:
-        """把提示条和取消按钮放到右上角，不压住要框的区域。"""
-        margin = 12
-        btn = self.btn_cancel
-        btn.move(max(margin, self.width() - btn.width() - margin), margin)
-        btn.raise_()
-        hint_w = min(self.hint.width(), max(200, btn.x() - margin * 2))
-        self.hint.setFixedWidth(hint_w)
-        self.hint.move(margin, margin)
-        self.hint.raise_()
+        """把提示条和取消按钮放到右上角，不压住要框的区域。
+
+        **不能在 resizeEvent 里改控件尺寸**：``setFixedWidth`` 会反过来触发
+        resize 事件，形成 setFixedWidth → resizeEvent → setFixedWidth 的递归。
+        实测这条路会崩在 qwindows.dll 偏移 0x5c135（就是之前那处），
+        所以这里只 ``move()``，尺寸在构造时一次定死。
+        """
+        if self._placing:          # 防重入保险
+            return
+        self._placing = True
+        try:
+            margin = 12
+            btn = self.btn_cancel
+            btn.move(max(margin, self.width() - btn.width() - margin), margin)
+            self.hint.move(margin, margin)
+        finally:
+            self._placing = False
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
