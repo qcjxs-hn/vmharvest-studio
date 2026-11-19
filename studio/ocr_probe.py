@@ -1,0 +1,219 @@
+"""给 studio 界面用的 OCR 小工具：裁图识别、找目标文字框的中心。
+
+用途
+----
+「相对位移」的基准是 **OCR 返回的文字框中心**，而那是用户眼睛读不出来
+的东西。所以需要真的跑一次 OCR 把基准点算出来，用户再点一下目标控件，
+差值就是该填的 offset——一次到位，不用猜数试错。
+
+和引擎保持一致的两点：
+1. **先裁区域再识别**。整图 OCR 会丢掉小字（实测「我已详细阅读并同意…」
+   整图只认出最后一个「策」，裁出那一块才能整行认全）；
+2. **坐标不缩放**。识别框本来就落在截图原始像素上，乘任何比例都会引入
+   "误差随位置线性放大"的问题。
+"""
+
+from __future__ import annotations
+
+import io
+from typing import Iterable
+
+#: 裁剪时四周留的余量，和引擎的 CROP_MARGIN 一致。框太紧会把字切掉半个。
+CROP_MARGIN = 6
+
+
+def crop_image_bytes(data: bytes, width: int, height: int,
+                     region: Iterable[int] | None) -> tuple[bytes, int, int]:
+    """把 BGRA 原始像素裁到 ``region``，返回 ``(png_bytes, dx, dy)``。"""
+    left, top = 0, 0
+    try:
+        from PIL import Image
+    except ImportError:
+        return _encode_png(data, width, height), 0, 0
+
+    if region:
+        try:
+            left = max(0, int(region[0]) - CROP_MARGIN)
+            top = max(0, int(region[1]) - CROP_MARGIN)
+            right = min(width, int(region[2]) + CROP_MARGIN)
+            bottom = min(height, int(region[3]) + CROP_MARGIN)
+        except (TypeError, ValueError, IndexError):
+            left = top = 0
+            right, bottom = width, height
+        if right <= left or bottom <= top:
+            left = top = 0
+            right, bottom = width, height
+    else:
+        right, bottom = width, height
+
+    image = Image.frombuffer("RGBA", (width, height), data, "raw", "BGRA", 0, 1)
+    crop = image.crop((left, top, right, bottom)).convert("RGB")
+    buffer = io.BytesIO()
+    crop.save(buffer, "PNG")
+    return buffer.getvalue(), left, top
+
+
+def _encode_png(data: bytes, width: int, height: int) -> bytes:
+    """没有 PIL 时，退回"不裁"，但仍要把 BGRA 转成 PNG 交给 OCR。"""
+    try:
+        from PySide6.QtGui import QImage
+    except ImportError:
+        return b""
+    image = QImage(data, width, height, width * 4, QImage.Format_RGB32)
+    buffer = io.BytesIO()
+    # QImage 不能直接写 bytes，用 Qt 的保存到 QBuffer
+    try:
+        from PySide6.QtCore import QBuffer, QByteArray
+
+        array = QByteArray()
+        buf = QBuffer(array)
+        buf.open(QBuffer.WriteOnly)
+        image.copy().save(buf, "PNG")
+        buf.close()
+        return bytes(array.data())
+    except Exception:  # noqa: BLE001
+        return b""
+
+
+def locate_text(data: bytes, width: int, height: int,
+                needle: str, region: Iterable[int] | None = None,
+                ocr=None) -> tuple[int, int, int, int] | None:
+    """在画面里找 ``needle``，返回命中文字框在**整图**里的 ``(l, t, r, b)``。"""
+    if not needle:
+        return None
+    png, dx, dy = crop_image_bytes(data, width, height, region)
+    if not png:
+        return None
+    if ocr is None:
+        ocr = _service_ocr()
+    if ocr is None:
+        return None
+    try:
+        blocks = ocr.recognize(png, width, height)
+    except Exception:  # noqa: BLE001 —— OCR 挂了就当没找到
+        return None
+    want = _norm(needle)
+    hits = []
+    for block in blocks:
+        if want and want in _norm(getattr(block, "text", "")):
+            hits.append(block)
+    if not hits:
+        # 「包含」匹配也失败时，退一步只比前 4 个字（OCR 可能把后半段切走）
+        short = want[:4]
+        if short:
+            for block in blocks:
+                if short in _norm(getattr(block, "text", "")):
+                    hits.append(block)
+    if not hits:
+        return None
+    hits.sort(key=lambda b: (b.top, b.left))
+    b = hits[0]
+    return (int(b.left) + dx, int(b.top) + dy, int(b.right) + dx, int(b.bottom) + dy)
+
+
+def text_block_centre(data: bytes, width: int, height: int,
+                      needle: str, region: Iterable[int] | None = None,
+                      ocr=None) -> tuple[int, int] | None:
+    """找 ``needle`` 并返回它在整图里的框中心。"""
+    box = locate_text(data, width, height, needle, region, ocr)
+    if box is None:
+        return None
+    return ((box[0] + box[2]) // 2, (box[1] + box[3]) // 2)
+
+
+def _norm(text: str) -> str:
+    """归一化：去掉空白和常见全角标点，减少 OCR 断行带来的假差异。"""
+    keep = []
+    for ch in str(text or ""):
+        if ch.isspace():
+            continue
+        keep.append(ch)
+    return "".join(keep)
+
+
+def _service_ocr():
+    """拿到 studio 配置里那个 OCR 服务地址，建一个可用的识别器。"""
+    try:
+        from .model import Settings
+        import urllib.request
+        import json
+        import base64
+
+        settings = _load_settings()
+        url = (getattr(settings, "ocr_url", "") or "").strip() if settings else ""
+        if not url:
+            return None
+
+        class _HttpOcr:
+            name = "studio-http"
+
+            def recognize(self, png: bytes, width: int = 0, height: int = 0):
+                body = json.dumps({
+                    "image": base64.b64encode(png).decode("ascii"),
+                }).encode()
+                request = urllib.request.Request(
+                    url.rstrip("/") + "/ocr/json", data=body,
+                    headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    payload = json.loads(response.read().decode("utf-8", "replace"))
+                return _parse(payload)
+
+        return _HttpOcr()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _parse(payload):
+    """把 OCR 服务的响应转成带 left/top/right/bottom 的简单对象。"""
+    class _Block:
+        __slots__ = ("text", "left", "top", "right", "bottom", "score")
+
+        def __init__(self, text, left, top, right, bottom, score):
+            self.text = text
+            self.left = left
+            self.top = top
+            self.right = right
+            self.bottom = bottom
+            self.score = score
+
+    out = []
+    if not isinstance(payload, dict):
+        return out
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    lines = data.get("lines") if isinstance(data, dict) else None
+    if not isinstance(lines, list):
+        return out
+    for item in lines:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text") or "").strip()
+        box = item.get("bbox")
+        if not text or not isinstance(box, list) or len(box) < 4:
+            continue
+        try:
+            l, t, r, b = (int(float(v)) for v in box[:4])
+        except (TypeError, ValueError):
+            continue
+        try:
+            score = float(item.get("score") or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+        out.append(_Block(text, l, t, r, b, score))
+    return out
+
+
+def _load_settings():
+    """读 studio 当前工作区的 OCR 地址（读 data/studio.json 里的 settings）。"""
+    import json
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    for candidate in (root / "data" / "studio.json", root / "studio.json"):
+        try:
+            if candidate.is_file():
+                raw = json.loads(candidate.read_text(encoding="utf-8-sig"))
+                settings = raw.get("settings") or {}
+                return type("S", (), {"ocr_url": settings.get("ocr_url") or ""})()
+        except (OSError, ValueError):
+            continue
+    return None

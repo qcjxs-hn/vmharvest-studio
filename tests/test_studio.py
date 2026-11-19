@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -1951,7 +1952,8 @@ def test_region_picker_has_no_parent_so_it_outlives_main_window() -> None:
     from studio import picker as picker_mod
 
     source = inspect.getsource(picker_mod.pick_region)
-    assert "RegionPicker(capture, None)" in source, \
+    # 只关心 parent 参数是不是 None；后面可能还有 point_mode 之类的关键字参数
+    assert re.search(r"RegionPicker\(\s*capture\s*,\s*None\b", source), \
         "picker 必须以 parent=None 创建，否则主窗口销毁时会连带崩"
 
 

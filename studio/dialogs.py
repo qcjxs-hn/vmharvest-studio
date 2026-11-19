@@ -871,7 +871,8 @@ class FlowItemDialog(QDialog):
         self.edit_masks.setPlaceholderText("左,上,右,下; 左,上,右,下 —— 留空 = 不遮")
 
         self.edit_when = QLineEdit(_match_text(item.get("when")))
-        self.edit_when.setPlaceholderText("条件，如 OCR:主界面 —— 不满足就整块跳过")
+        self.edit_when.setPlaceholderText(
+            "OCR:主界面　或　coords:x,y　或　color:左,上,右,下@占比 —— 不满足就跳过")
 
         # --- 本次真正要覆盖的参数（engine 的 BlockCall.overrides） -----------
         # 只列出这块积木里带 match 的步骤里能覆盖的键；动作类型永远不出现。
@@ -974,6 +975,17 @@ class FlowItemDialog(QDialog):
             offset_line.addWidget(QLabel("上下"))
             offset_line.addWidget(self.spin_ovr_off_y)
             offset_line.addStretch(1)
+
+            btn_pick_offset = QPushButton("拾取点")
+            btn_pick_offset.setObjectName("Ghost")
+            btn_pick_offset.setCursor(Qt.PointingHandCursor)
+            btn_pick_offset.setToolTip(
+                "截图 → 直接在画面上点一下要点的位置（比如复选框）→\n"
+                "自动算出「相对位移」= 点击位置 − 识别到的文字框中心。\n\n"
+                "不用再手猜数字：手填只能试一次跑一次，这个一次到位。")
+            btn_pick_offset.clicked.connect(self._pick_offset_point)
+            offset_line.addWidget(btn_pick_offset)
+
             form.addRow("<b>本次相对位移</b>", offset_row)
             rows_added += 1
         if "seconds" in caps:
@@ -1052,6 +1064,85 @@ class FlowItemDialog(QDialog):
             except ValueError:
                 bad.append("本次等待秒数")
         return bad
+
+    def _pick_offset_point(self) -> None:
+        """点取「相对位移」：截一张游戏画面，让用户直接点要点的位置。
+
+        自动算出 offset = 点击位置 − 识别到的文字框中心。
+
+        为什么要这么做：offset 的基准是 **OCR 返回的文字框中心**，那不是
+        眼睛能直接读出来的东西——用户只能"猜一个数、跑一次、看偏多少"，
+        来回好几轮。这里把基准点算出来，用户只要点一下目标控件，
+        差值自动填好，一次到位。
+
+        基准点怎么来：
+        1. 先按当前「限定区域」把那一块裁出来单独识别（和引擎的做法一致，
+           整图识别会丢掉小字）；
+        2. 在识别结果里找「识别文字」命中的那一段，取它的中心。
+        """
+        from .picker import _alive, pick_point
+
+        top = self.window()
+        original_pos = None
+        try:
+            if top is not None and _alive(top):
+                original_pos = top.pos()
+                target = _pick_position(top, self.game.name)
+                if target is not None:
+                    top.move(target)
+                from PySide6.QtWidgets import QApplication
+                QApplication.processEvents()
+
+            point = pick_point(int(self.game.width), int(self.game.height),
+                               window_title=self.game.name)
+        finally:
+            if original_pos is not None and _alive(top):
+                try:
+                    top.move(original_pos)
+                except RuntimeError:
+                    pass
+
+        if point is None:
+            return
+
+        centre = self._text_centre()
+        if centre is None:
+            QMessageBox.information(
+                self, "没找到基准点",
+                "没能在「本次限定区域」里认出识别文字，算不出相对位移。\n\n"
+                f"你已经点的位置是 ({point[0]}, {point[1]})。\n"
+                "可以先把上面两行填好（识别文字 / 限定区域），再点「拾取点」。")
+            return
+
+        dx = point[0] - centre[0]
+        dy = point[1] - centre[1]
+        self.spin_ovr_off_x.setValue(dx)
+        self.spin_ovr_off_y.setValue(dy)
+        QMessageBox.information(
+            self, "算好了",
+            f"识别到的文字中心：({centre[0]}, {centre[1]})\n"
+            f"你点的位置：({point[0]}, {point[1]})\n\n"
+            f"相对位移 = [{dx}, {dy}]（已填好）")
+
+    def _text_centre(self) -> tuple[int, int] | None:
+        """按当前限定区域裁图识别，返回「识别文字」命中段的框中心。"""
+        text = self.edit_ovr_text.text().strip()
+        if not text:
+            return None
+        region = _parse_rect(self.edit_ovr_region.text())
+        try:
+            from .picker import find_game_window, grab_client_bytes
+            from .ocr_probe import text_block_centre
+        except Exception:  # noqa: BLE001
+            return None
+        hwnd = find_game_window(self.game.name)
+        if not hwnd:
+            return None
+        grabbed = grab_client_bytes(hwnd)
+        if grabbed is None:
+            return None
+        data, width, height = grabbed
+        return text_block_centre(data, width, height, text, region)
 
     def overrides_patch(self) -> dict:
         """本次要覆盖的参数（engine 的 ``BlockCall.overrides``）。
@@ -1299,6 +1390,16 @@ def _match_text(value) -> str:
         return f"OCR:{value.get('text', '')}"
     if by == "coords":
         return f"coords:{value.get('x', 0)},{value.get('y', 0)}"
+    if by == "color":
+        region = value.get("region") or [0, 0, 0, 0]
+        ratio = value.get("bright_ratio_max")
+        if ratio is None:
+            ratio = value.get("bright_ratio", 0)
+        try:
+            region_text = ",".join(str(int(v)) for v in region)
+            return f"color:{region_text}@{float(ratio)}"
+        except (TypeError, ValueError):
+            return ""
     return ""
 
 
@@ -1347,4 +1448,28 @@ def _parse_match(text: str):
                 return Match(by="coords", x=int(float(parts[0])), y=int(float(parts[1]))).as_dict()
             except ValueError:
                 return None
+    if lowered.startswith("color:"):
+        # 写法：color:左,上,右,下@0.08
+        # 含义：这一块里的"亮像素占比"≤ 8% 才算命中。
+        # 典型用途："复选框还是空心的（没勾）" —— 勾上之后框内变亮，
+        # 占比超过上限，前置条件不成立，那一步就自动跳过。
+        body = raw.split(":", 1)[1].strip()
+        if "@" not in body:
+            return None
+        region_part, ratio_part = body.rsplit("@", 1)
+        region = _parse_rect(region_part)
+        if region is None:
+            return None
+        try:
+            ratio = float(ratio_part)
+        except ValueError:
+            return None
+        if not 0 <= ratio <= 1:
+            return None
+        return {
+            "by": "color",
+            "region": region,
+            "bright_ratio_max": round(ratio, 3),
+            "brightness": 120,
+        }
     return None

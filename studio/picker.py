@@ -100,6 +100,21 @@ class Capture:
         bottom = max(top + 1, min(bottom, self.game_height))
         return [left, top, right, bottom]
 
+    def to_game_point(self, point_logical: QPoint) -> tuple[int, int]:
+        """把截图上的一个点换算成游戏坐标 ``(x, y)``。
+
+        取点模式用：用户直接在图上点复选框，拿到的就是这个点在游戏里的位置。
+        """
+        if self.shot_width <= 0 or self.shot_height <= 0:
+            return (0, 0)
+        sx = self.game_width / self.shot_width
+        sy = self.game_height / self.shot_height
+        x = round(point_logical.x() * sx)
+        y = round(point_logical.y() * sy)
+        x = max(0, min(x, self.game_width - 1))
+        y = max(0, min(y, self.game_height - 1))
+        return (x, y)
+
 
 def find_game_window(title_hint: str = "") -> int:
     """按标题关键字找游戏窗口，返回 HWND（找不到返回 0）。
@@ -303,16 +318,22 @@ class RegionPicker(QDialog):
     #: 用户确认的区域（已换算成游戏坐标）
     picked = Signal(list)
 
-    def __init__(self, capture: Capture, parent: QWidget | None = None) -> None:
+    def __init__(self, capture: Capture, parent: QWidget | None = None,
+                 point_mode: bool = False) -> None:
         super().__init__(parent)
         self.capture = capture
+        #: 取点模式：单击一下就是结果（用于「相对位移」这种只需要一个坐标的场景）
+        self.point_mode = point_mode
         self._start: QPoint | None = None
         self._current: QPoint | None = None
         self._result: list[int] | None = None
+        #: 取点模式下单击得到的点（已换算成游戏坐标）
+        self._point: tuple[int, int] | None = None
         #: _place_buttons 的重入保险，见该方法说明
         self._placing = False
 
-        self.setWindowTitle("拖一个方框选出区域（Esc 取消）")
+        self.setWindowTitle("点一下目标位置（Esc 取消）" if point_mode
+                            else "拖一个方框选出区域（Esc 取消）")
         # 置顶是必要的：拾取器要盖在游戏窗口上让你框选。
         # 但**只覆盖游戏客户区那一块**，不 showFullScreen()——铺满整屏
         # 会让用户分不清"我在框选"还是"软件卡了"，而且浪费一整个屏幕的后缓冲。
@@ -326,8 +347,12 @@ class RegionPicker(QDialog):
 
         self.hint = QLabel(self)
         self.hint.setObjectName("PickerHint")
+        if point_mode:
+            first = "点一下要点的位置（比如复选框），立刻确认"
+        else:
+            first = "拖一个方框框住目标区域，松手确认"
         self.hint.setText(
-            f"拖一个方框框住目标区域，松手确认\n"
+            f"{first}\n"
             f"Esc / 右键 取消　·　{self._cancel_text()}\n"
             f"{capture.describe_mismatch()}")
         # 用不透明背景色，而不是 rgba(...)：理由同上。
@@ -416,6 +441,9 @@ class RegionPicker(QDialog):
             painter.fillRect(target, QColor("#0C1018"))
         # 整体压暗，突出选区
         painter.fillRect(target, QColor(0, 0, 0, 90))
+        if self.point_mode:
+            self._paint_crosshair(painter)
+            return
         if self._start is None or self._current is None:
             return
         rect = QRect(self._start, self._current).normalized()
@@ -435,6 +463,39 @@ class RegionPicker(QDialog):
         painter.setPen(QPen(QColor("#22D3EE"), 2))
         painter.drawRect(rect.adjusted(0, 0, -1, -1))
         self._draw_size(painter, rect)
+
+    def _paint_crosshair(self, painter: QPainter) -> None:
+        """取点模式：在鼠标位置画准星 + 实时坐标，让用户看清会点在哪。"""
+        point = self._current
+        if point is None:
+            return
+        x, y = point.x(), point.y()
+        pen = QPen(QColor("#22D3EE"), 1)
+        painter.setPen(pen)
+        arm = 14
+        painter.drawLine(max(0, x - arm), y, min(self.width(), x + arm), y)
+        painter.drawLine(x, max(0, y - arm), x, min(self.height(), y + arm))
+        painter.setPen(QPen(QColor("#22D3EE"), 2))
+        painter.drawEllipse(QPoint(x, y), 4, 4)
+        # 坐标读数
+        gx, gy = self.capture.to_game_point(point)
+        text = f"({gx}, {gy})"
+        metrics = painter.fontMetrics()
+        pad = 6
+        box = QRect(x + 12, y + 12,
+                    metrics.horizontalAdvance(text) + pad * 2, 20)
+        # 别让读数跑出窗口
+        if box.right() > self.width():
+            box.moveLeft(x - box.width() - 12)
+        if box.bottom() > self.height():
+            box.moveTop(y - 32)
+        painter.fillRect(box, QColor(12, 16, 24))
+        painter.setPen(QColor("#22D3EE"))
+        painter.drawText(box.adjusted(pad, 0, 0, 0), Qt.AlignVCenter, text)
+
+    def point(self) -> tuple[int, int] | None:
+        """取点模式下确认的点（游戏坐标）。"""
+        return self._point
 
     def _draw_size(self, painter: QPainter, rect: QRect) -> None:
         game = self.capture.to_game(rect)
@@ -458,14 +519,26 @@ class RegionPicker(QDialog):
             self.update()
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        self._current = event.position().toPoint()
         if self._start is not None:
-            self._current = event.position().toPoint()
+            self.update()
+        elif self.point_mode:
+            # 取点模式下鼠标一动就要重画准星，否则看不到自己会点在哪
             self.update()
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if event.button() != Qt.LeftButton or self._start is None:
             return
         rect = QRect(self._start, event.position().toPoint()).normalized()
+        if self.point_mode:
+            # 取点模式：不管拖了多远，都按"单击的位置"算一个点。
+            # 用松手位置（而不是按下位置）更符合直觉：用户会微调到最后才松手。
+            point = self.capture.to_game_point(event.position().toPoint())
+            self._point = point
+            self._start = None
+            self._current = None
+            self.accept()
+            return
         if rect.width() < 8 or rect.height() < 8:
             # 太小当成误点，让用户重来
             self._start = None
@@ -513,7 +586,8 @@ def _alive(obj) -> bool:
 def pick_region(game_width: int, game_height: int,
                 hide_widget: QWidget | None = None,
                 window_title: str = "",
-                delay_ms: int = 320) -> list[int] | None:
+                delay_ms: int = 320,
+                point_mode: bool = False):
     """隐藏本窗口 → 截游戏窗口客户区 → 弹拾取器 → 返回游戏坐标。
 
     ``window_title`` 用来定位游戏窗口；找不到就退回截整个屏幕。
@@ -553,13 +627,15 @@ def pick_region(game_width: int, game_height: int,
             return None
 
         # parent=None：见上面第 1 点
-        picker = RegionPicker(capture, None)
+        picker = RegionPicker(capture, None, point_mode=point_mode)
         # 只做必要的窗口操作。原来在 exec() 之前还串了
         # show/raise_/activateWindow/setFocus 四个调用，而 exec() 自己
         # 就会把对话框显示出来——多余的窗口操作等于额外暴露在
         # "后端 QWindow 已失效" 的风险下（崩溃点 qwindows.dll+0x5c135
         # 就是拿到 NULL 的窗口对象）。几何在构造函数里已经设好。
-        return picker.region() if picker.exec() else None
+        if not picker.exec():
+            return None
+        return picker.point() if point_mode else picker.region()
     finally:
         if picker is not None:
             picker.deleteLater()
@@ -575,6 +651,22 @@ def pick_region(game_width: int, game_height: int,
                         hide_widget.setEnabled(True)
             except RuntimeError:
                 pass
+
+
+def pick_point(game_width: int, game_height: int,
+               window_title: str = "",
+               delay_ms: int = 320) -> tuple[int, int] | None:
+    """截图 → 在图上**点一下** → 返回那一点的游戏坐标 ``(x, y)``。
+
+    用于「相对位移」这种只需要一个点的场景：用户直接点复选框，
+    再拿这个点和文字识别框中心做差，就是该填的 offset。
+    """
+    result = pick_region(game_width, game_height, hide_widget=None,
+                         window_title=window_title, delay_ms=delay_ms,
+                         point_mode=True)
+    if isinstance(result, tuple) and len(result) == 2:
+        return (int(result[0]), int(result[1]))
+    return None
 
 
 def _capture_blocking(game_width: int, game_height: int,

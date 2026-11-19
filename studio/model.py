@@ -47,7 +47,7 @@ DELIVERY_SHOT_RE = re.compile(r"[0-9]{2}_[a-z0-9_]+\.png")
 
 ACTIONS = ("tap", "long_press", "shot", "swipe", "swipe_to", "scroll_shots",
            "wait", "key", "input", "check", "navigate")
-MATCH_KINDS = ("ocr", "coords", "key", "press", "id")
+MATCH_KINDS = ("ocr", "coords", "key", "press", "id", "color")
 ON_MISSING = ("retry", "skip", "stop")
 DIRECTIONS = ("up", "down", "left", "right")
 NAMED_KEYS = ("back", "home", "enter", "del")
@@ -202,6 +202,10 @@ class Match:
     y: int | None = None
     resource_id: str = ""
     key: str = ""
+    #: ``by == "color"``：判断一块区域的**亮像素占比**，用于"复选框有没有
+    #: 被勾上"这类纯图形状态（OCR 认不出图形，但勾选前后框内亮度差别明显）。
+    bright_ratio_max: float | None = None
+    brightness: int = 120
     #: 原脚本里的 ``"//"`` 注释（导入别人的脚本时保留）
     comment: str = ""
 
@@ -215,6 +219,13 @@ class Match:
                 data["region"] = list(self.region)
             if abs(self.score_min - 0.6) > 1e-6:
                 data["score_min"] = round(float(self.score_min), 3)
+        elif self.by == "color":
+            if self.region:
+                data["region"] = list(self.region)
+            if self.bright_ratio_max is not None:
+                data["bright_ratio_max"] = round(float(self.bright_ratio_max), 3)
+            if self.brightness != 120:
+                data["brightness"] = int(self.brightness)
         elif self.by == "coords":
             data["x"] = int(self.x or 0)
             data["y"] = int(self.y or 0)
@@ -236,6 +247,7 @@ class Match:
             return cls(by="ocr", text=raw)
         raw = dict(raw or {})
         region = raw.get("region")
+        ratio = raw.get("bright_ratio_max")
         return cls(
             by=str(raw.get("by") or "ocr"),
             text=str(raw.get("text") or ""),
@@ -246,6 +258,8 @@ class Match:
             y=int(raw["y"]) if raw.get("y") is not None else None,
             resource_id=str(raw.get("resource_id") or ""),
             key=str(raw.get("key") or ""),
+            bright_ratio_max=float(ratio) if ratio is not None else None,
+            brightness=int(raw.get("brightness", 120) or 120),
             comment=str(raw.get("//") or ""),
         )
 
@@ -293,6 +307,14 @@ class Match:
         elif self.by == "id":
             if not self.resource_id.strip():
                 issues.append(Issue("error", where, "控件 ID 不能为空"))
+        elif self.by == "color":
+            if not self.region:
+                issues.append(Issue("error", where, "颜色检测必须框一块区域",
+                                    "用 color:左,上,右,下@占比 的写法"))
+            if self.bright_ratio_max is not None and not 0 <= self.bright_ratio_max <= 1:
+                issues.append(Issue("error", where, "亮像素占比需在 0~1"))
+            if not 0 <= self.brightness <= 255:
+                issues.append(Issue("error", where, "亮度阈值需在 0~255"))
         if self.region and len(self.region) == 4:
             left, top, right, bottom = self.region
             if not (left < right and top < bottom):
