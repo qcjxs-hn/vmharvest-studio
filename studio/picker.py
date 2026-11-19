@@ -34,9 +34,9 @@ from __future__ import annotations
 import sys
 from dataclasses import dataclass
 
-from PySide6.QtCore import QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QKeyEvent, QPainter, QPen
-from PySide6.QtWidgets import QDialog, QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QDialog, QLabel, QWidget
 
 
 @dataclass
@@ -238,19 +238,18 @@ class RegionPicker(QDialog):
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setCursor(Qt.CrossCursor)
         self.setMouseTracking(True)
+        # 提示条不透明：半透明窗口在这种"全屏截图 + 实时拖框"的场景下
+        # 会让 Windows 合成器每帧重做一次图层，实测容易在 qwindows.dll 里崩。
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-
-        # 提示条压在截图上方，不额外占空间
         self.hint = QLabel(self)
         self.hint.setObjectName("PickerHint")
-        size_line = capture.describe_mismatch()
         self.hint.setText(
-            f"在图上拖一个方框框住目标区域　·　Esc / 右键 取消\n{size_line}")
+            f"在图上拖一个方框框住目标区域　·　Esc / 右键 取消\n"
+            f"{capture.describe_mismatch()}")
+        # 用不透明背景色，而不是 rgba(...)：理由同上。
         self.hint.setStyleSheet(
-            "background: rgba(12,16,24,235); color: #E8EEF9;"
+            "background: #0C1018; color: #E8EEF9;"
             "padding: 8px 14px; font-size: 13px;")
         self.hint.adjustSize()
 
@@ -259,22 +258,52 @@ class RegionPicker(QDialog):
 
     # --- 绘制 ---------------------------------------------------------
     def paintEvent(self, event) -> None:  # noqa: N802
+        """**只画，不动任何子控件**。
+
+        把 ``hint.move()`` / ``raise_()`` 放进 paintEvent 会形成
+        「重绘 → SetWindowPos → 触发重绘」的嵌套，Windows 平台上这种嵌套
+        在 qwindows.dll 里表现为 0xc000041d（用户回调里抛异常）。提示条的
+        位置是固定的左上角，构造时放好即可。
+        """
         painter = QPainter(self)
-        painter.drawImage(self.rect(), self.capture.image)
+        try:
+            self._paint(painter)
+        finally:
+            # 无论如何都要 end()，否则 QPainter 析构时会在事件回调里
+            # 冒出一个异常，同样会以崩溃的形式消失。
+            painter.end()
+
+    def _paint(self, painter: QPainter) -> None:
+        target = QRectF(self.rect())
+        image = self.capture.image
+        if image is not None and not image.isNull():
+            # 源矩形和目标矩形都用 QRectF：整数版 drawImage 在跨 DPI 缩放时
+            # 走另一条快速路径，尺寸对不上时容易读到图外内存。
+            painter.drawImage(target, image, QRectF(image.rect()))
+        else:
+            # 没有截图（测试/抓图失败）时画纯色，绝不能拿 None 去画
+            painter.fillRect(target, QColor("#0C1018"))
         # 整体压暗，突出选区
-        painter.fillRect(self.rect(), QColor(0, 0, 0, 90))
-        if self._start is not None and self._current is not None:
-            rect = QRect(self._start, self._current).normalized()
-            if rect.width() > 0 and rect.height() > 0:
-                # 选区内还原亮度
-                painter.drawImage(rect, self.capture.image, rect)
-                painter.setPen(QPen(QColor("#22D3EE"), 2))
-                painter.drawRect(rect.adjusted(0, 0, -1, -1))
-                self._draw_size(painter, rect)
-        painter.end()
-        # 提示条跟着走（左上角）
-        self.hint.move(16, 16)
-        self.hint.raise_()
+        painter.fillRect(target, QColor(0, 0, 0, 90))
+        if self._start is None or self._current is None:
+            return
+        rect = QRect(self._start, self._current).normalized()
+        if rect.width() <= 0 or rect.height() <= 0:
+            return
+        shown = rect
+        if image is not None and not image.isNull():
+            source = image.rect()
+            if not source.contains(shown):
+                # 拖到图外（窗口比屏幕大时可能发生）会读到图外内存 → 崩溃。
+                # 这里只夹「显示」用的矩形；换算仍按用户实际拖的 rect。
+                shown = shown.intersected(source)
+                if shown.isEmpty():
+                    return
+            src = QRectF(shown)
+            painter.drawImage(src, image, src)
+        painter.setPen(QPen(QColor("#22D3EE"), 2))
+        painter.drawRect(rect.adjusted(0, 0, -1, -1))
+        self._draw_size(painter, rect)
 
     def _draw_size(self, painter: QPainter, rect: QRect) -> None:
         game = self.capture.to_game(rect)
@@ -283,7 +312,7 @@ class RegionPicker(QDialog):
         pad = 6
         width = metrics.horizontalAdvance(text) + pad * 2
         box = QRect(rect.left(), max(0, rect.top() - 24), width, 20)
-        painter.fillRect(box, QColor(12, 16, 24, 220))
+        painter.fillRect(box, QColor(12, 16, 24))
         painter.setPen(QColor("#22D3EE"))
         painter.drawText(box.adjusted(pad, 0, 0, 0), Qt.AlignVCenter, text)
 
@@ -333,8 +362,15 @@ def pick_region(game_width: int, game_height: int,
 
     ``window_title`` 用来定位游戏窗口；找不到就退回截整个屏幕。
 
-    这是同步阻塞调用（内部用一个事件循环等截图完成），
-    调用方直接拿返回值即可。用户取消时返回 None。
+    这是同步阻塞调用（内部用事件循环等截图完成），调用方直接拿返回值即可。
+    用户取消时返回 None。
+
+    生命周期要点（曾经在这里崩过）：
+    1. ``picker`` 的 parent 必须是 ``None``。挂到 ``hide_widget`` 名下的话，
+       主窗口之后一销毁就会连带删掉一个已经退出模态的对话框；
+    2. ``hide()`` 是异步的，必须等窗口真正不可见再截图，否则会把自己的
+       界面截进去，或者截到一半窗口正在销毁；
+    3. 无论如何都要把主窗口恢复可见，异常也不能吞掉这一步。
     """
     from PySide6.QtCore import QEventLoop
 
@@ -345,36 +381,59 @@ def pick_region(game_width: int, game_height: int,
     was_visible = hide_widget.isVisible() if hide_widget is not None else False
     if hide_widget is not None:
         hide_widget.hide()
+        # 把隐藏这一步真正处理掉，再等 buffered 重绘结束
+        app.processEvents()
 
-    result: dict[str, object] = {}
+    picker: RegionPicker | None = None
+    try:
+        capture = _capture_blocking(app, game_width, game_height,
+                                    window_title, max(0, delay_ms))
+        if not isinstance(capture, Capture):
+            return None
+
+        # parent=None：见上面第 1 点
+        picker = RegionPicker(capture, None)
+        picker.showFullScreen()
+        picker.raise_()
+        picker.activateWindow()
+        return picker.region() if picker.exec() else None
+    finally:
+        if picker is not None:
+            picker.deleteLater()
+        # 主窗口必须回来：否则用户看到的就是"点了一下软件没了"。
+        # 带上 RuntimeError 保护——拾取期间主窗口可能已经被关掉
+        # （C++ 对象已析构），这时再 show() 会抛 RuntimeError，
+        # 若从 finally 里抛出去就会盖掉真正的返回值。
+        if hide_widget is not None and was_visible:
+            try:
+                hide_widget.show()
+            except RuntimeError:
+                pass
+
+
+def _capture_blocking(app, game_width: int, game_height: int,
+                      window_title: str, delay_ms: int) -> Capture | None:
+    """等 ``delay_ms`` 之后截一张图，期间跑一个局部事件循环。
+
+    用「循环 + 状态标志」而不是直接 ``loop.quit()``：定时器可能在
+    ``loop.exec()`` 之前就触发（极端情况下），那样 ``quit()`` 会丢失，
+    这个函数就永远不返回了。
+    """
+    from PySide6.QtCore import QEventLoop
+
+    state: dict[str, object] = {"done": False, "capture": None}
+    loop = QEventLoop()
 
     def do_grab() -> None:
-        capture = grab_screen(game_width, game_height, window_title)
-        result["capture"] = capture
-        loop = result.get("loop")
-        if isinstance(loop, QEventLoop):
-            loop.quit()
+        try:
+            state["capture"] = grab_screen(game_width, game_height, window_title)
+        except Exception:  # noqa: BLE001 —— 截图失败就当没截到，不要让主窗口卡住
+            state["capture"] = None
+        state["done"] = True
+        loop.quit()
 
-    # 等窗口真正隐藏再截图，否则会把自己的界面截进去
-    loop = QEventLoop()
-    result["loop"] = loop
-    QTimer.singleShot(max(0, delay_ms), do_grab)
-    loop.exec()
-
-    capture = result.get("capture")
-    if not isinstance(capture, Capture):
-        if hide_widget is not None and was_visible:
-            hide_widget.show()
-        return None
-
-    picker = RegionPicker(capture, hide_widget)
-    picker.showFullScreen()
-    picker.raise_()
-    picker.activateWindow()
-    accepted = picker.exec()
-    region = picker.region() if accepted else None
-    picker.deleteLater()
-
-    if hide_widget is not None and was_visible:
-        hide_widget.show()
-    return region
+    QTimer.singleShot(delay_ms, do_grab)
+    if not state["done"]:
+        loop.exec()
+    capture = state.get("capture")
+    return capture if isinstance(capture, Capture) else None

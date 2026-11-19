@@ -1844,3 +1844,112 @@ def test_region_picker_hint_shows_window_size() -> None:
     assert "1600×900" in text and "1370×771" in text
     assert "⚠" in text
     picker.deleteLater()
+
+
+def test_region_picker_paints_without_touching_children() -> None:
+    """``paintEvent`` 里绝不能动子控件，也不能拿 None 的图去画。
+
+    原来 ``hint.move()`` 写在 ``paintEvent`` 里：重绘 → SetWindowPos →
+    再重绘，在 Windows 上会以 ``qwindows.dll / 0xc000041d`` 崩掉。
+    这里守住两条：paintEvent 不改几何；没有截图时也能安全重绘。
+    """
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QPoint, QRect
+    from PySide6.QtGui import QColor, QImage
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio.picker import Capture, RegionPicker
+
+    # 拖出图外的框曾经会读到图外内存
+    image = QImage(1600, 900, QImage.Format_RGB32)
+    image.fill(QColor("#203040"))
+    picker = RegionPicker(Capture(image=image, origin=QPoint(0, 0),
+                                  shot_width=1600, shot_height=900,
+                                  game_width=1370, game_height=771))
+    picker.resize(1600, 900)
+    before = picker.hint.geometry()
+    for start, end in [((10, 10), (200, 200)),
+                       ((-300, -300), (1900, 1200)),   # 拖出画面
+                       ((0, 0), (0, 0))]:
+        picker._start = QPoint(*start)
+        picker._current = QPoint(*end)
+        picker.repaint()
+    assert picker.hint.geometry() == before, "paintEvent 不应移动提示条"
+    picker.deleteLater()
+
+    # 没有截图（抓图失败）时也不能崩
+    bare = RegionPicker(Capture(image=None, origin=QPoint(0, 0),
+                                shot_width=800, shot_height=600,
+                                game_width=1370, game_height=771))
+    bare.resize(800, 600)
+    bare._start = QPoint(10, 10)
+    bare._current = QPoint(200, 200)
+    bare.repaint()
+    bare.deleteLater()
+
+
+def test_pick_region_restores_parent_and_survives_parent_death() -> None:
+    """拾取期间主窗口被销毁时，pick_region 必须正常返回而不是崩溃。
+
+    这是实测崩溃路径：``hide()`` 掉的主窗口如果被关掉，旧代码里
+    picker 还挂着它当 parent，Qt 一销毁父对象就会连带删掉对话框，
+    随后在事件回调里访问已释放的对象 → ``qwindows.dll / 0xc000041d``。
+    """
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QPoint, QTimer
+    from PySide6.QtGui import QColor, QImage
+    from PySide6.QtWidgets import QApplication, QWidget
+
+    QApplication.instance() or QApplication([])
+    import studio.picker as picker_mod
+
+    def fake_grab(width, height, title=""):
+        image = QImage(1600, 900, QImage.Format_RGB32)
+        image.fill(QColor("#203040"))
+        return picker_mod.Capture(image=image, origin=QPoint(0, 0),
+                                  shot_width=1600, shot_height=900,
+                                  game_width=width, game_height=height)
+
+    original_grab = picker_mod.grab_screen
+    original_exec = picker_mod.RegionPicker.exec
+    picker_mod.grab_screen = fake_grab
+    try:
+        # 场景 A：用户按 Esc 取消，主窗口要回来
+        host = QWidget()
+        host.show()
+        QApplication.processEvents()
+        picker_mod.RegionPicker.exec = lambda self: (self.reject(), 0)[1]
+        assert picker_mod.pick_region(1370, 771, hide_widget=host,
+                                      delay_ms=1) is None
+        assert host.isVisible(), "取消后主窗口必须恢复可见"
+
+        # 场景 B：主窗口在拾取过程中被销毁
+        doomed = QWidget()
+        doomed.show()
+        QApplication.processEvents()
+
+        def exec_with_dead_parent(self):
+            QTimer.singleShot(10, doomed.deleteLater)
+            QTimer.singleShot(60, self.reject)
+            return original_exec(self)
+
+        picker_mod.RegionPicker.exec = exec_with_dead_parent
+        assert picker_mod.pick_region(1370, 771, hide_widget=doomed,
+                                      delay_ms=1) is None
+        QApplication.processEvents()
+    finally:
+        picker_mod.grab_screen = original_grab
+        picker_mod.RegionPicker.exec = original_exec
+
+
+def test_region_picker_has_no_parent_so_it_outlives_main_window() -> None:
+    """pick_region 创建的对话框不能挂到主窗口名下（会陪葬）。"""
+    import inspect
+
+    pytest.importorskip("PySide6")
+    from studio import picker as picker_mod
+
+    source = inspect.getsource(picker_mod.pick_region)
+    assert "RegionPicker(capture, None)" in source, \
+        "picker 必须以 parent=None 创建，否则主窗口销毁时会连带崩"
