@@ -887,6 +887,30 @@ class FlowItemDialog(QDialog):
         contains = ovr.get("contains")
         self.chk_ovr_contains.setCurrentIndex(0 if contains is None else (1 if contains else 2))
 
+        # 「本次相对位移」：识别到文字后往旁边挪多少。
+        # 典型用法是"识别『我已详细阅读并同意』这段字，再往左挪到复选框上"——
+        # 换分辨率或弹窗挪位置时，往往只需要在这里微调，不必去改积木定义
+        # （改积木会影响所有引用它的流程）。
+        offset_raw = ovr.get("offset")
+        off_x = off_y = 0
+        if isinstance(offset_raw, (list, tuple)) and len(offset_raw) == 2:
+            try:
+                off_x, off_y = int(offset_raw[0]), int(offset_raw[1])
+            except (TypeError, ValueError):
+                off_x = off_y = 0
+        self.spin_ovr_off_x = SafeSpinBox()
+        self.spin_ovr_off_x.setRange(-4000, 4000)
+        self.spin_ovr_off_x.setValue(off_x)
+        self.spin_ovr_off_x.setSuffix(" px")
+        self.spin_ovr_off_y = SafeSpinBox()
+        self.spin_ovr_off_y.setRange(-4000, 4000)
+        self.spin_ovr_off_y.setValue(off_y)
+        self.spin_ovr_off_y.setSuffix(" px")
+        self.spin_ovr_off_x.setToolTip(
+            "相对识别到的文字框中心，往右为正、往左为负。\n"
+            "例：文字在复选框右边 58 像素 → 填 -58")
+        self.spin_ovr_off_y.setToolTip("相对文字框中心，往下为正、往上为负。")
+
         cur_text = ""
         cur_region = ""
         for step in (self.block.steps if self.block else []):
@@ -932,6 +956,18 @@ class FlowItemDialog(QDialog):
             rows_added += 1
         if "contains" in caps:
             form.addRow("匹配方式", self.chk_ovr_contains)
+            rows_added += 1
+        if "offset" in caps:
+            offset_row = QWidget()
+            offset_line = QHBoxLayout(offset_row)
+            offset_line.setContentsMargins(0, 0, 0, 0)
+            offset_line.setSpacing(6)
+            offset_line.addWidget(QLabel("左右"))
+            offset_line.addWidget(self.spin_ovr_off_x)
+            offset_line.addWidget(QLabel("上下"))
+            offset_line.addWidget(self.spin_ovr_off_y)
+            offset_line.addStretch(1)
+            form.addRow("<b>本次相对位移</b>", offset_row)
             rows_added += 1
         if "seconds" in caps:
             form.addRow("<b>本次等待秒数</b>", self.edit_ovr_seconds)
@@ -1038,6 +1074,11 @@ class FlowItemDialog(QDialog):
         contains_index = self.chk_ovr_contains.currentIndex()
         if contains_index:
             ovr["contains"] = contains_index == 1
+        # 相对位移：两个都是 0 就当没填（回落到积木默认），避免写一堆无意义的 0
+        off_x = int(self.spin_ovr_off_x.value())
+        off_y = int(self.spin_ovr_off_y.value())
+        if off_x or off_y:
+            ovr["offset"] = [off_x, off_y]
         seconds_text = self.edit_ovr_seconds.text().strip()
         if seconds_text:
             try:

@@ -368,9 +368,12 @@ def preset_by_key(key: str) -> Preset | None:
 # ---------------------------------------------------------------------------
 #: 动作 -> 允许在流程项 overrides 里覆盖的参数（照抄引擎，改这里要同步）
 OVERRIDABLE_BY_ACTION: dict[str, set[str]] = {
-    "tap": {"text", "region", "score_min", "contains", "timeout", "after_wait"},
-    "long_press": {"text", "region", "score_min", "contains", "timeout", "after_wait"},
-    "check": {"text", "region", "score_min", "contains", "timeout"},
+    # 与引擎 blocks.OVERRIDABLE 保持一一对应。改一处必须改另一处，
+    # 否则界面给出的输入框在引擎那边会被 RuleError 拒绝。
+    # offset：识别到文字后往旁边挪多少（"识别协议文字、点左边的方框"）。
+    "tap": {"text", "region", "score_min", "contains", "timeout", "after_wait", "offset"},
+    "long_press": {"text", "region", "score_min", "contains", "timeout", "after_wait", "offset"},
+    "check": {"text", "region", "score_min", "contains", "timeout", "offset"},
     "shot": {"text", "region", "score_min", "contains", "timeout", "file", "masks", "crop"},
     "swipe": {"duration_ms", "after_wait"},
     "swipe_to": {"duration_ms", "after_wait"},
