@@ -44,6 +44,10 @@ class Toast(QWidget):
         self._text = ""
         self._level = "info"
         self._count = 0
+        #: 淡出结束的信号连接只建立一次（见 _start_fade_out）
+        self._finish_connected = False
+        #: 当前这一次动画是不是"淡出"（决定结束后要不要隐藏）
+        self._fading_out = False
         self.hide()
         self.effect = QGraphicsOpacityEffect(self)
         self.effect.setOpacity(0.0)
@@ -85,18 +89,22 @@ class Toast(QWidget):
         self._fade.stop()
         self._fade.setStartValue(self.effect.opacity())
         self._fade.setEndValue(0.0)
-        try:
-            self._fade.finished.disconnect()
-        except (RuntimeError, TypeError):
-            pass
-        self._fade.finished.connect(self._finish)
+        # 只连一次，用标志区分"淡出结束要不要隐藏"。原来每次淡出都
+        # disconnect() + connect()，在还没有连接时 disconnect 会打
+        # "Failed to disconnect (None)" 警告，纯噪音。
+        if not self._finish_connected:
+            self._fade.finished.connect(self._on_fade_finished)
+            self._finish_connected = True
+        self._fading_out = True
         self._fade.start()
 
+    def _on_fade_finished(self) -> None:
+        if not self._fading_out:
+            return          # 这次是淡入结束，什么都不用做
+        self._fading_out = False
+        self._finish()
+
     def _finish(self) -> None:
-        try:
-            self._fade.finished.disconnect()
-        except (RuntimeError, TypeError):
-            pass
         self.hide()
         self._text = ""
         self._count = 0

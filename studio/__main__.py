@@ -130,7 +130,38 @@ def _run(args: list[str]) -> int:
     workspace = Path(args[0]) if args else _default_workspace()
     window = MainWindow(workspace)
     window.show()
+    _bring_to_front(window)
     return app.exec()
+
+
+def _bring_to_front(window) -> None:
+    """把主窗口提到最前，别让启动它的控制台窗口压在上面。
+
+    从终端跑 ``python run.py`` 时，控制台窗口会抢焦点并盖住 studio，
+    用户看到的是一个黑框加 studio 在后面，很容易以为"卡住了"。
+    这里主动把自己激活并置顶一拍再恢复，确保用户看到的是界面。
+    """
+    try:
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QApplication
+
+        window.raise_()
+        window.activateWindow()
+        app = QApplication.instance()
+        if app is not None and hasattr(app, "setActiveWindow"):
+            app.setActiveWindow(window)
+
+        def reassert() -> None:
+            # 一次性再顶一下：有些系统在窗口刚创建时会把焦点还给启动者
+            try:
+                window.raise_()
+                window.activateWindow()
+            except RuntimeError:
+                pass
+
+        QTimer.singleShot(120, reassert)
+    except Exception:  # noqa: BLE001 —— 提不到前台也不能影响启动
+        pass
 
 
 def _default_workspace() -> Path | None:
