@@ -127,6 +127,7 @@ def _run(args: list[str]) -> int:
         log_path = Path(sys.executable).resolve().parent / "studio-error.log"
     _install_excepthook(log_path)
     _install_faulthandler(log_path)
+    _install_native_dumper(log_path)
 
     workspace = Path(args[0]) if args else _default_workspace()
     window = MainWindow(workspace)
@@ -212,6 +213,21 @@ def _start_heartbeat_watchdog(handle) -> None:
     from PySide6.QtCore import QTimer
     QTimer.singleShot(1000, pump)
     threading.Thread(target=watchdog, daemon=True, name="studio-watchdog").start()
+
+
+def _install_native_dumper(log_path: Path) -> None:
+    """装原生崩溃现场记录器：把崩溃时的调用栈（模块+偏移）写进日志。
+
+    faulthandler 只能给出 Python 帧，而这次崩溃发生在 ``app.exec()`` 里、
+    栈上一个 Python 帧都没有。真正的现场在 ``qwindows.dll`` 内，只有
+    走一遍原生栈才能看到是谁调到那里的。
+    """
+    try:
+        from . import crashdump
+
+        crashdump.install(str(log_path))
+    except Exception:  # noqa: BLE001 —— 记录器装不上也不能影响启动
+        pass
 
 
 def _bring_to_front(window) -> None:
