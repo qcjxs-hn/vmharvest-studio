@@ -1116,27 +1116,34 @@ def _region_row(dialog: QWidget, line: QLineEdit, game: Game,
     def _pick() -> None:
         from .picker import _alive, pick_region
 
-        # 先藏本对话框，否则截图里全是自己的界面
+        # 截图前不能让本对话框挡住画面。原来用 hide()，但 hide() 一个**模态**
+        # 对话框会打乱 Qt 的"谁该被禁用"的记账：嵌套场景（主窗口 → 积木编辑
+        # → 流程项参数 → 拾取器）里，主窗口会被永久留在 disabled 状态——
+        # 进程活着、界面在、点哪都没反应、连关闭按钮都点不动；
+        # 更糟的是接着还会在 qwindows.dll+0x5c135 空指针崩溃。
+        #
+        # 改成**透明**：窗口还在、还能接收事件、模态记账完全不动，
+        # 只是看不见。截图里自然也就没有它了。
         top = dialog.window()
+        previous_opacity = None
         try:
-            region = pick_region(int(game.width), int(game.height), hide_widget=top,
+            if _alive(top):
+                previous_opacity = top.windowOpacity()
+                top.setWindowOpacity(0.0)
+            region = pick_region(int(game.width), int(game.height), hide_widget=None,
                                  window_title=game.name)
         finally:
-            # 拾取器关掉之后确认这个对话框还能用。
-            # 注意先判活：拾取期间对话框可能已被销毁，对已销毁的 Qt 对象
-            # 调方法会在 qwindows.dll 里访问空指针，进程直接消失。
             try:
-                if _alive(top):
+                if previous_opacity is not None and _alive(top):
+                    top.setWindowOpacity(previous_opacity if previous_opacity > 0 else 1.0)
                     if not top.isEnabled():
                         top.setEnabled(True)
-                    if not top.isVisible():
-                        top.show()
                     top.raise_()
                     top.activateWindow()
-                if not _alive(line):
-                    return
             except RuntimeError:
                 pass
+        if not _alive(line):
+            return
         if region is None:
             return
         line.setText(",".join(str(v) for v in region))
