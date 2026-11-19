@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 
-from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
+from PySide6.QtCore import QPoint, QRect, QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
@@ -1123,14 +1123,19 @@ def _region_row(dialog: QWidget, line: QLineEdit, game: Game,
         # 反复踩到的崩溃是 qwindows.dll+0x5c135 的 `mov rcx,[rbx+0x68]`
         # ——传入的对象指针是 NULL，也就是对已销毁的 QWindow 后端做窗口
         # 操作。所以这里只做"挪开让出画面"和"挪回来"两件事，
-        # 其余 show/raise/activate/setWindowOpacity 一概不碰：
-        # 那些都是额外的风险点，而且并不是必需的。
+        # 其余 show/raise/activate/setWindowOpacity 一概不碰。
+        #
+        # 关于挪到哪：**不能写死屏幕左上角**，那样对话框会跑到屏幕角落，
+        # 看着完全不像 studio 的一部分。这里按"主窗口中心"来算，
+        # 让对话框留在用户视线附近，同时避开游戏窗口所在的区域。
         top = dialog.window()
         original_pos = None
         try:
             if _alive(top):
                 original_pos = top.pos()
-                top.move(12, 12)
+                target = _pick_position(top, game.name)
+                if target is not None:
+                    top.move(target)
                 from PySide6.QtWidgets import QApplication
                 QApplication.processEvents()
             region = pick_region(int(game.width), int(game.height), hide_widget=None,
@@ -1151,6 +1156,69 @@ def _region_row(dialog: QWidget, line: QLineEdit, game: Game,
     button.clicked.connect(_pick)
     box.addWidget(button)
     return holder
+
+
+def _pick_position(dialog: QWidget, game_title: str = "") -> "QPoint | None":
+    """算拾取前把对话框挪到哪，既留在视线里、又不挡住游戏画面。
+
+    之前写死 ``move(12, 12)``，对话框直接跳到屏幕左上角，用户会觉得
+    "这东西怎么跑出软件了"。这里按实际情况算：
+
+    1. 游戏窗口所在的那块区域要避开（截图要的是它，盖住就白截了）；
+    2. 其余区域里，选**离对话框原来位置最近**的位置——这样看起来
+       只是"稍微让了一下"，而不是飞走。
+
+    返回屏幕坐标；算不出来就返回 None（原地不动）。
+    """
+    try:
+        from PySide6.QtCore import QPoint
+        from PySide6.QtGui import QGuiApplication
+
+        screen = dialog.screen() or QGuiApplication.primaryScreen()
+        if screen is None:
+            return None
+        avail = screen.availableGeometry()
+        dw, dh = dialog.width(), dialog.height()
+        origin = dialog.pos()
+
+        # 游戏窗口在屏幕上的区域
+        game_rect = None
+        try:
+            from .picker import find_game_window, window_client_rect
+        except Exception:  # noqa: BLE001
+            find_game_window = window_client_rect = None
+        if find_game_window is not None:
+            hwnd = find_game_window(game_title or "")
+            if hwnd:
+                rect = window_client_rect(hwnd)
+                if rect:
+                    game_rect = QRect(*rect)
+
+        # 候选位置：四个角 + 原位置。挑一个不与游戏区域重叠、
+        # 且离原位置最近的。
+        margin = 16
+        candidates = [
+            QPoint(avail.left() + margin, avail.top() + margin),
+            QPoint(avail.right() - dw - margin, avail.top() + margin),
+            QPoint(avail.left() + margin, avail.bottom() - dh - margin),
+            QPoint(avail.right() - dw - margin, avail.bottom() - dh - margin),
+            origin,
+        ]
+        best = None
+        best_score = None
+        for point in candidates:
+            box = QRect(point, dialog.size())
+            if game_rect is not None and box.intersects(game_rect):
+                continue                      # 会挡到游戏画面
+            if not avail.contains(box.topLeft()):
+                continue
+            # 分数 = 离原位置的曼哈顿距离，越小越好
+            score = abs(point.x() - origin.x()) + abs(point.y() - origin.y())
+            if best_score is None or score < best_score:
+                best, best_score = point, score
+        return best
+    except Exception:  # noqa: BLE001 —— 算不出来就原地不动，不要因此出错
+        return None
 
 
 def _form_separator() -> QWidget:
