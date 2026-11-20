@@ -27,10 +27,14 @@ page._preset_dismiss("关闭", "tap")
 page._preset_dismiss("公 告", "esc")
 print("dismiss =", json.dumps(game.dismiss, ensure_ascii=False))
 assert game.dismiss == [
-    {"match": {"by": "ocr", "text": "关闭"}},
-    {"match": {"by": "ocr", "text": "公 告"}, "press": "esc",
-     "//": "「公 告」多半是公告，位置乱跳，用 ESC 关更稳"},
+    {"by": "ocr", "text": "关闭"},
+    {"match": {"by": "ocr", "text": "公 告"}, "press": "esc"},
 ], game.dismiss
+
+# "point this text" must be a BARE match — wrapping it in {"match": ...} with no
+# action makes the engine parse the whole dict as a match and fail on a missing by.
+assert "match" not in game.dismiss[0]
+assert game.dismiss[0]["by"] == "ocr"
 
 # 2. manual add + reorder + remove
 page.dis_text.setText("重试")
@@ -38,9 +42,9 @@ page.dis_act.setCurrentIndex(2)          # by back key
 page._add_dismiss()
 assert game.dismiss[-1] == {"match": {"by": "ocr", "text": "重试"}, "key": "back"}, game.dismiss[-1]
 page._move_dismiss(2, -1)
-assert game.dismiss[1]["match"]["text"] == "重试"
+assert page.current.dismiss[1]["key"] == "back", page.current.dismiss[1]
 page._remove_dismiss(1)
-assert [d["match"]["text"] for d in game.dismiss] == ["关闭", "公 告"]
+assert [d.get("text") or d["match"]["text"] for d in game.dismiss] == ["关闭", "公 告"]
 
 # 3. burst-failure strategy
 page.chk_abort.setChecked(True)

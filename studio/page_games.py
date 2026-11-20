@@ -687,7 +687,7 @@ class GamePage(QWidget):
         num = QLabel(f"{index + 1}")
         num.setObjectName("Dim")
         line.addWidget(num)
-        match = entry.get("match") if isinstance(entry.get("match"), dict) else {}
+        match = entry.get("match") if isinstance(entry.get("match"), dict) else entry
         text = str(match.get("text") or "").strip()
         label = QLabel(f"看到「{text}」" if text else "看到（未填文字）")
         line.addWidget(label, 1)
@@ -724,39 +724,46 @@ class GamePage(QWidget):
         self._rebuild_dismiss()
         self.changed.emit()
 
+    def _dismiss_entry(self, text: str, action: str) -> dict:
+        """按动作拼一条 dismiss 规则。
+
+        写法和引擎 ``rules._parse_dismiss`` 对齐（实测过的，不是照文档抄的）：
+
+        * 点文字本身 → **裸 match** ``{"by": "ocr", "text": ...}``
+          （不能写成 ``{"match": {...}}``：引擎会把整个 dict 当裸 match 解析，
+          取不到 ``by`` 直接报错，整份脚本加载失败）
+        * ``{"match": {...}, "press": "esc"}`` 走模拟器映射键
+        * ``{"match": {...}, "key": "back"|"home"}`` 走安卓按键（**只能这两个**）
+        * ``{"match": {...}, "tap": [x, y]}`` 绝对**整数像素**坐标
+
+        ``match`` 之外不能再加任何键，注释 ``"//"`` 也不行。
+        """
+        match = {"by": "ocr", "text": text}
+        if action == "tap":
+            return match
+        if action == "esc":
+            return {"match": match, "press": "esc"}
+        if action in ("back", "home"):
+            return {"match": match, "key": action}
+        raise ValueError(f"不支持的弹窗动作：{action!r}")
+
     def _add_dismiss(self) -> None:
         text = self.dis_text.text().strip()
         if self.current is None or not text:
             return
         action = self.dis_act.currentData() or "tap"
-        entry: dict = {"match": {"by": "ocr", "text": text}}
-        if action == "tap":
-            pass
-        elif action == "esc":
-            entry["press"] = "esc"
-            entry["//"] = f"「{text}」多半是公告，位置乱跳，用 ESC 关更稳"
-        else:
-            entry["key"] = action
         self.dis_text.clear()
-        self._append_dismiss(entry)
+        self._append_dismiss(self._dismiss_entry(text, action))
 
     def _preset_dismiss(self, text: str, action: str) -> None:
         if self.current is None:
             return
         for entry in self.current.dismiss:
-            match = entry.get("match") if isinstance(entry.get("match"), dict) else {}
+            match = entry.get("match") if isinstance(entry.get("match"), dict) else entry
             if str(match.get("text") or "").strip() == text:
                 QMessageBox.information(self, "已经有了", f"「{text}」这条已经在列表里了")
                 return
-        entry: dict = {"match": {"by": "ocr", "text": text}}
-        if action == "tap":
-            pass
-        elif action == "esc":
-            entry["press"] = "esc"
-            entry["//"] = f"「{text}」多半是公告，位置乱跳，用 ESC 关更稳"
-        else:
-            entry["key"] = action
-        self._append_dismiss(entry)
+        self._append_dismiss(self._dismiss_entry(text, action))
 
     def _remove_dismiss(self, index: int) -> None:
         if self.current is None or not 0 <= index < len(self.current.dismiss):

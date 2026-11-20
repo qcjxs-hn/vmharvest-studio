@@ -459,6 +459,60 @@ def test_launch_split_buttons_handles_fullwidth() -> None:
     assert LaunchSetting.split_buttons("开始游戏") == ["开始游戏"]
 
 
+def test_dismiss_validation_rejects_engine_incompatible_rules() -> None:
+    """弹窗规则写错不是"不生效"，而是整份 flow.json 解析失败——必须提前拦住。"""
+    game = demo_workspace().games[0]
+
+    def errors_for(dismiss):
+        game.dismiss = dismiss
+        return [i for i in game.validate() if "弹窗" in i.where and i.level == "error"]
+
+    # key 只能是 back/home；ESC 必须写 press
+    assert errors_for([{"match": {"by": "ocr", "text": "公告"}, "key": "esc"}])
+    # tap 只收整数像素，比例坐标会被截断成 0 点左上角
+    assert errors_for([{"match": {"by": "ocr", "text": "断线"}, "tap": [0.5, 0.83]}])
+    # 字没有 vs 空文字
+    assert errors_for([{"by": "ocr", "text": ""}])
+    # 不是对象
+    assert errors_for(["garbage"])
+    # 负坐标
+    assert errors_for([{"match": {"by": "ocr", "text": "x"}, "tap": [-1, 5]}])
+    # 有 match 没动作 —— 引擎会把它当裸 match 解析，直接报错
+    assert errors_for([{"match": {"by": "ocr", "text": "公告"}}])
+    # 多余键（注释）会让 Match.parse 失败
+    assert errors_for([{"match": {"by": "ocr", "text": "x"}, "press": "esc", "//": "说明"}])
+
+    # 合法写法一律放行
+    assert not errors_for([
+        {"match": {"by": "ocr", "text": "公告"}, "press": "esc"},
+        {"match": {"by": "ocr", "text": "返回"}, "key": "back"},
+        {"match": {"by": "ocr", "text": "首页"}, "key": "home"},
+        {"by": "ocr", "text": "断线重连"},
+        {"match": {"by": "ocr", "text": "位置"}, "tap": [100, 200]},
+    ])
+    game.dismiss = []
+
+
+def test_shipped_default_configs_parse_in_engine() -> None:
+    """仓库里 data/studio.json 的弹窗配置必须能被引擎真的解析。
+
+    这条防的是"配了但不生效"之外更糟的情况：写错一个 key 让**整份脚本**
+    解析失败，采集端一个游戏都跑不起来。
+    """
+    engine_flows = pytest.importorskip("vmharvest.flows")
+    import tempfile
+    ws = Workspace()
+    ws.load(ROOT / "data" / "studio.json")
+    for game in ws.games:
+        tmp = Path(tempfile.mkdtemp())
+        result = pub.publish_release(game, tmp)
+        assert result.ok, f"{game.key}: {result.message}"
+        flow = json.loads((tmp / "releases" / game.key / result.version /
+                           "flow.json").read_text(encoding="utf-8"))
+        parsed = engine_flows.parse_game_flow(flow)   # 解析失败直接抛
+        assert parsed.dismiss, f"{game.key}: 弹窗配置被引擎丢了"
+
+
 def test_release_verify_roundtrip(tmp_path: Path) -> None:
     game = demo_workspace().games[0]
     pub.publish_release(game, tmp_path)

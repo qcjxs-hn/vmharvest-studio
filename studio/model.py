@@ -1406,6 +1406,67 @@ class Game:
         )
 
     # --- 校验 ---------------------------------------------------------
+    def _validate_dismiss(self, issues: list[Issue]) -> None:
+        """弹窗规则：引擎 ``_parse_dismiss`` 认哪些、不认哪些，这里先拦住。
+
+        写错了不是「不生效」而是**整份脚本解析失败**，采集端一个游戏都跑不起来，
+        所以在 studio 里推之前就要报出来。
+        """
+        for index, entry in enumerate(self.dismiss):
+            where = f"弹窗处理 #{index + 1}"
+            if not isinstance(entry, dict):
+                issues.append(Issue("error", where, "规则必须是对象"))
+                continue
+            # 引擎 _parse_dismiss 的真实分支：有 press / key / tap 才拆 match，
+            # 否则整条当**裸 match** 解析。所以「有 match、没动作」是非法写法。
+            has_action = any(k in entry for k in ("press", "key", "tap"))
+            if has_action:
+                allowed = {"match", "press", "key", "tap"}
+                extra = sorted(set(entry) - allowed)
+                if extra:
+                    issues.append(Issue(
+                        "error", where, f"不认识的键：{', '.join(extra)}",
+                        "只能有 match / press / key / tap；注释也别写，引擎会解析失败"))
+                match = entry.get("match")
+                if not isinstance(match, dict):
+                    issues.append(Issue("error", where, "缺 match（要认什么）"))
+                    continue
+                check = Match.from_dict(match)
+                check.validate(f"{where} · 匹配", issues)
+                if not (check.by == "ocr" and check.text.strip()):
+                    issues.append(Issue("error", where, "弹窗规则要用 OCR 文字定位"))
+            else:
+                if "match" in entry:
+                    issues.append(Issue(
+                        "error", where, "有 match 却没有动作，引擎会解析失败",
+                        '要点这个字就写成裸 match {"by":"ocr","text":…}；'
+                        '要按键就加 "press":"esc"'))
+                    continue
+                check = Match.from_dict(entry)
+                check.validate(where, issues)
+                if not (check.by == "ocr" and check.text.strip()):
+                    issues.append(Issue("error", where, "弹窗规则要用 OCR 文字定位"))
+            if "key" in entry:
+                key = str(entry["key"]).strip().lower()
+                if key not in ("back", "home"):
+                    issues.append(Issue(
+                        "error", where, f"key 只能是 back 或 home，实际 {key!r}",
+                        "要按 ESC 请用 press 写法，别写 key"))
+            if "press" in entry:
+                key = str(entry["press"]).strip().lower()
+                if not key:
+                    issues.append(Issue("error", where, "press 不能为空"))
+            if "tap" in entry:
+                tap = entry["tap"]
+                ok = (isinstance(tap, (list, tuple)) and len(tap) == 2
+                      and all(isinstance(v, int) and not isinstance(v, bool) for v in tap))
+                if not ok:
+                    issues.append(Issue(
+                        "error", where, "tap 必须是两个整数像素坐标 [x, y]",
+                        "引擎按整数截断，写 0.5 会变成 0，点左上角——比例坐标不受支持"))
+                elif any(int(v) < 0 for v in tap):
+                    issues.append(Issue("error", where, "tap 坐标不能为负"))
+
     def validate(self) -> list[Issue]:
         issues: list[Issue] = []
         if not GAME_KEY_RE.fullmatch(self.key or ""):
@@ -1423,6 +1484,7 @@ class Game:
                                 "留空，或填调度器里的数字编号如 9005"))
         if not self.flows:
             issues.append(Issue("error", "流程", "至少需要一个流程"))
+        self._validate_dismiss(issues)
         if self.ocr is not None:
             self.ocr.validate(issues)
         if not self.blocks:
