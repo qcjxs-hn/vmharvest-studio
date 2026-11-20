@@ -9,7 +9,8 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFrame, QGridL
                                QScrollArea, QSpinBox, QStackedWidget, QVBoxLayout, QWidget)
 
 from . import themes
-from .model import (FailureSetting, Game, Match, new_id, now_iso, slugify, unique_key)
+from .model import (FailureSetting, Game, LaunchSetting, Match, new_id, now_iso,
+                    slugify, unique_key)
 from .themes import icon
 from .widgets import (Card, clear_layout, EmptyState, hbox, PageHeader, Pill,
                       SafeComboBox, SafeSpinBox, Separator)
@@ -23,6 +24,14 @@ DISMISS_PRESETS = (
     ("公告", "公 告", "esc"),
     ("重试", "重试", "tap"),
 )
+
+
+def _hint_label(text: str) -> QLabel:
+    """灰色小字提示，自动换行。"""
+    label = QLabel(text)
+    label.setObjectName("Dim")
+    label.setWordWrap(True)
+    return label
 
 
 def _dismiss_action_label(entry: dict) -> str:
@@ -434,6 +443,76 @@ class GamePage(QWidget):
         for spin in (self.spin_abort, self.spin_relaunch, self.spin_frozen):
             spin.valueChanged.connect(self._apply_failure)
 
+        # 启动方式：按游戏记一份，推 launch.json 热更，**不写进 flow.json**
+        launch = Card("启动方式",
+                      "这个游戏怎么启动。按游戏存一份，可单独热更——"
+                      "换客户端版本按钮改了，推一次 launch.json 就行，不用重发流程")
+        launch.add(_hint_label(
+            "采集端那台机器的游戏路径（game_exe/launcher）不在这里配：那是机器的属性，"
+            "换台机器就不一样。这里只管跨机器通用的部分。"))
+        grid2 = QGridLayout()
+        grid2.setHorizontalSpacing(10)
+        grid2.setVerticalSpacing(8)
+        self.f_buttons = QLineEdit()
+        self.f_buttons.setPlaceholderText("1号客户端；2号客户端；开始游戏")
+        self.f_buttons.setToolTip(
+            "按优先级排，用「；」或「,」分隔。\n"
+            "写界面上真实显示的文字，包含即可匹配（写「客户端」能匹配「1号客户端」）。\n"
+            "留空 = 用采集端内置通用词（开始游戏/进入游戏/启动游戏…）")
+        row_i = 0
+        cap = QLabel("进游戏按钮文字")
+        cap.setObjectName("Muted")
+        grid2.addWidget(cap, row_i, 0)
+        grid2.addWidget(self.f_buttons, row_i, 1, 1, 3)
+        launch.add(_hint_label(
+            "按优先级排，用「；」或「,」分隔。写界面上真实显示的文字，"
+            "包含即可匹配（写「客户端」能匹配「1号客户端」）。留空 = 用内置通用词。"))
+
+        row_i += 1
+        self.spin_client = SafeSpinBox()
+        self.spin_client.setRange(0, 20)
+        self.spin_client.setSpecialValueText("不区分")
+        self.spin_client.setFixedWidth(90)
+        self.spin_client.setToolTip("多客户端启动器上选第几个账号位；0 = 不区分")
+        self.spin_timeout = SafeSpinBox()
+        self.spin_timeout.setRange(10, 600)
+        self.spin_timeout.setSingleStep(10)
+        self.spin_timeout.setSuffix(" 秒")
+        self.spin_timeout.setFixedWidth(110)
+        launch_row = QHBoxLayout()
+        launch_row.addWidget(QLabel("多客户端选第"))
+        launch_row.addWidget(self.spin_client)
+        launch_row.addWidget(QLabel("个"))
+        launch_row.addSpacing(16)
+        launch_row.addWidget(QLabel("等窗口最多"))
+        launch_row.addWidget(self.spin_timeout)
+        launch_row.addStretch(1)
+        launch.add_layout(launch_row)
+
+        row_i += 1
+        self.chk_click_launcher = QCheckBox("走启动器时点进游戏按钮")
+        self.chk_click_launcher.setToolTip(
+            "少数启动器自己会进游戏，那就关掉这个。\n"
+            "反之（绝大多数情况）要勾上，否则会卡在启动器界面。")
+        self.chk_prefer_launcher = QCheckBox("有启动器就优先用启动器")
+        self.chk_prefer_launcher.setToolTip(
+            "有些游戏必须先开启动器才能进；关掉就总是直接启动游戏本体")
+        check_row = QHBoxLayout()
+        check_row.addWidget(self.chk_click_launcher)
+        check_row.addSpacing(16)
+        check_row.addWidget(self.chk_prefer_launcher)
+        check_row.addStretch(1)
+        launch.add_layout(check_row)
+        self.launch_hint = _hint_label("")
+        launch.add(self.launch_hint)
+        self.detail_layout.addWidget(launch)
+        for widget in (self.f_buttons,):
+            widget.editingFinished.connect(self._apply_launch)
+        for spin in (self.spin_client, self.spin_timeout):
+            spin.valueChanged.connect(self._apply_launch)
+        for check in (self.chk_click_launcher, self.chk_prefer_launcher):
+            check.toggled.connect(self._apply_launch)
+
         # 导出/危险区
         tools = Card("快照与迁移", "把当前游戏导出成独立文件，或从文件导入")
         bar = QHBoxLayout()
@@ -503,14 +582,16 @@ class GamePage(QWidget):
         self._rebuild_advance()
         self._rebuild_dismiss()
         self._load_failure(game)
+        self._load_launch(game)
 
     def _set_enabled(self, value: bool) -> None:
         for widget in (self.f_name, self.f_key, self.f_package, self.f_activity,
                        self.f_w, self.f_h, self.f_icon, self.f_note, self.f_servers,
-                       self.f_game_id, self.dis_text, self.dis_act):
+                       self.f_game_id, self.dis_text, self.dis_act, self.f_buttons):
             widget.setEnabled(value)
         for widget in (self.chk_abort, self.chk_relaunch, self.chk_guard_blank,
-                       self.chk_guard_frozen, self.chk_guard_empty):
+                       self.chk_guard_frozen, self.chk_guard_empty,
+                       self.chk_click_launcher, self.chk_prefer_launcher):
             widget.setEnabled(value)
         self.btn_del.setEnabled(value)
         self.btn_dup.setEnabled(value)
@@ -738,6 +819,56 @@ class GamePage(QWidget):
             frozen_frames=self.spin_frozen.value(),
         )
         game.updated = now_iso()
+        self.changed.emit()
+
+    # ------------------------------------------------------------------
+    # 启动方式（game.launch，推 launch.json，不进 flow.json）
+    # ------------------------------------------------------------------
+    def _load_launch(self, game: Game) -> None:
+        launch = game.launch or LaunchSetting()
+        self._loading = True
+        try:
+            self.f_buttons.setText("；".join(launch.launch_buttons))
+            self.spin_client.setValue(max(0, launch.client_index))
+            self.spin_timeout.setValue(int(round(launch.launch_timeout_s)))
+            self.chk_click_launcher.setChecked(launch.click_launcher)
+            self.chk_prefer_launcher.setChecked(launch.prefer_launcher)
+        finally:
+            self._loading = False
+        self._refresh_launch_hint()
+
+    def _refresh_launch_hint(self) -> None:
+        game = self.current
+        if game is None:
+            return
+        launch = game.launch or LaunchSetting()
+        if not launch.as_dict():
+            self.launch_hint.setText(
+                "现在全是默认值，不会生成 launch.json；改动任意一项就会开始推送。")
+            return
+        buttons = "、".join(launch.launch_buttons) if launch.launch_buttons else "内置通用词"
+        parts = [f"按钮：{buttons}"]
+        if launch.client_index:
+            parts.append(f"第 {launch.client_index} 个客户端")
+        parts.append("点启动器按钮" if launch.click_launcher else "不点启动器按钮")
+        if not launch.prefer_launcher:
+            parts.append("直接启动本体")
+        parts.append(f"等窗口 {launch.launch_timeout_s:.0f} 秒")
+        self.launch_hint.setText("推送时另附 launch.json —— " + " · ".join(parts))
+
+    def _apply_launch(self) -> None:
+        if self._loading or self.current is None:
+            return
+        game = self.current
+        game.launch = LaunchSetting(
+            launch_buttons=LaunchSetting.split_buttons(self.f_buttons.text()),
+            client_index=self.spin_client.value(),
+            click_launcher=self.chk_click_launcher.isChecked(),
+            launch_timeout_s=float(self.spin_timeout.value()),
+            prefer_launcher=self.chk_prefer_launcher.isChecked(),
+        )
+        game.updated = now_iso()
+        self._refresh_launch_hint()
         self.changed.emit()
 
     # ------------------------------------------------------------------

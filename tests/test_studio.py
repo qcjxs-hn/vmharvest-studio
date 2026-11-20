@@ -19,8 +19,8 @@ sys.path.insert(0, str(ROOT))
 
 from studio import publish as pub  # noqa: E402
 from studio.model import (Block, FailureSetting, Flow, Game, InputSetting,  # noqa: E402
-                          KeyBinding, Match, Step, Workspace, demo_workspace,
-                          slugify, unique_key)
+                          KeyBinding, LaunchSetting, Match, Step, Workspace,
+                          demo_workspace, slugify, unique_key)
 
 #: 真实推送过的脚本（优先用本仓库 exports 里的，其次 app 实机那份）
 REAL_FLOW = next(
@@ -396,6 +396,67 @@ def test_failure_setting_roundtrips_through_flow_json() -> None:
     back = pub.game_from_flow_json(json.loads(json.dumps(flow)))
     assert back.dismiss == game.dismiss
     assert back.failure.as_dict() == game.failure.as_dict()
+
+
+def test_launch_json_ships_and_stays_out_of_flow_json(tmp_path: Path) -> None:
+    """启动方式：按游戏存一份、单独推 launch.json，**不进 flow.json**。"""
+    game = demo_workspace().games[0]
+    game.launch = LaunchSetting(launch_buttons=["1号客户端", "开始游戏"],
+                               client_index=1, click_launcher=False,
+                               launch_timeout_s=180.0)
+    result = pub.publish_release(game, tmp_path)
+    assert result.ok, result.message
+    root = _game_release_root(tmp_path, game.key)
+    launch_path = root / result.version / "launch.json"
+    assert launch_path.is_file()
+    assert result.launch_path == launch_path
+
+    payload = json.loads(launch_path.read_text(encoding="utf-8"))
+    assert payload["schema"] == pub.LAUNCH_SCHEMA
+    assert payload["game"]["key"] == game.key
+    assert payload["launch"] == {"launch_buttons": ["1号客户端", "开始游戏"],
+                                "client_index": 1, "click_launcher": False,
+                                "launch_timeout_s": 180.0}
+
+    # flow.json 是对外定死的协议，不能因为加启动配置就多出一段
+    flow = json.loads((root / result.version / "flow.json").read_text(encoding="utf-8"))
+    assert "launch" not in flow
+
+    latest = json.loads((root / "latest.json").read_text(encoding="utf-8"))
+    entries = {f["path"]: f for f in latest["files"]}
+    assert entries["launch.json"]["required"] is False
+    data = launch_path.read_bytes()
+    assert entries["launch.json"]["size"] == len(data)
+    assert entries["launch.json"]["sha256"] == hashlib.sha256(data).hexdigest()
+    ok, message = pub.verify_release(tmp_path, game_key=game.key)
+    assert ok, message
+
+
+def test_launch_json_skipped_at_defaults(tmp_path: Path) -> None:
+    game = demo_workspace().games[0]
+    game.launch = LaunchSetting()
+    result = pub.publish_release(game, tmp_path)
+    assert result.ok, result.message
+    assert result.launch_path is None
+    root = _game_release_root(tmp_path, game.key)
+    assert not (root / result.version / "launch.json").exists()
+
+
+def test_launch_setting_survives_studio_json() -> None:
+    """launch 要跟着 studio.json 存下来，否则关一次 studio 就丢了。"""
+    game = Game(key="g", name="G")
+    game.launch = LaunchSetting(launch_buttons=["客户端"], client_index=3,
+                               click_launcher=False, launch_timeout_s=90.0,
+                               prefer_launcher=False)
+    back = Game.from_dict(json.loads(json.dumps(game.as_dict())))
+    assert back.launch.as_dict() == game.launch.as_dict()
+
+
+def test_launch_split_buttons_handles_fullwidth() -> None:
+    assert LaunchSetting.split_buttons("1号客户端；2号客户端") == ["1号客户端", "2号客户端"]
+    assert LaunchSetting.split_buttons("a，b、c,d;e") == ["a", "b", "c", "d", "e"]
+    assert LaunchSetting.split_buttons("  ") == []
+    assert LaunchSetting.split_buttons("开始游戏") == ["开始游戏"]
 
 
 def test_release_verify_roundtrip(tmp_path: Path) -> None:

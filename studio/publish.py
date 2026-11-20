@@ -243,6 +243,38 @@ def has_failure_config(game: Game) -> bool:
     return bool(game.failure is not None and game.failure.as_dict())
 
 
+#: launch.json 的协议版本。
+LAUNCH_SCHEMA = 1
+
+
+def launch_to_json(game: Game) -> dict[str, Any]:
+    """``launch.json``：这个游戏怎么启动（按钮文字、客户端序号、超时）。
+
+    **故意不写进 flow.json**：``flow.json`` 是对外定死的协议，加段要连带升级
+    引擎和采集端；而启动方式跨机器通用、改得也勤（换个客户端版本按钮就变），
+    单独一份文件推送就够了。采集端的机器相关路径（``game_exe``/``launcher``）
+    **不放这里**——那是这台机器的属性，跟着游戏发反而会把别的机器带坏。
+    """
+    payload: dict[str, Any] = {
+        "schema": LAUNCH_SCHEMA,
+        "game": {"key": game.key, "name": game.name},
+    }
+    if game.dispatcher_game_id:
+        payload["game"]["dispatcher_game_id"] = int(game.dispatcher_game_id)
+    launch = game.launch.as_dict() if game.launch is not None else {}
+    if launch:
+        payload["launch"] = launch
+    return payload
+
+
+def launch_json_text(game: Game) -> str:
+    return json.dumps(launch_to_json(game), ensure_ascii=False, indent=2) + "\n"
+
+
+def has_launch_config(game: Game) -> bool:
+    return bool(game.launch is not None and game.launch.as_dict())
+
+
 # --- 从已有 flow.json 反向导入（接手别人发出去的脚本） ---------------------
 def game_from_flow_json(raw: dict[str, Any], name: str = "") -> Game:
     """把一份 ``flow.json`` 读成 Game（反过来也能用）。"""
@@ -320,6 +352,7 @@ class ReleaseResult:
     latest_path: Path | None = None
     flow_path: Path | None = None
     failure_path: Path | None = None
+    launch_path: Path | None = None
     sha256: str = ""
     size: int = 0
     message: str = ""
@@ -462,6 +495,17 @@ def publish_release(game: Game, releases_root: Path, version: str = "",
             "sha256": hashlib.sha256(fdata).hexdigest(),
             "required": False,
         })
+    launch_path: Path | None = None
+    if has_launch_config(game):
+        ldata = launch_json_text(game).encode("utf-8")
+        launch_path = work / "launch.json"
+        write_atomic(launch_path, ldata)
+        files.append({
+            "path": "launch.json",
+            "size": len(ldata),
+            "sha256": hashlib.sha256(ldata).hexdigest(),
+            "required": False,
+        })
     latest = {
         "schema": SYNC_SCHEMA,
         "version": version,
@@ -480,12 +524,15 @@ def publish_release(game: Game, releases_root: Path, version: str = "",
     message = f"已发布 {version}（{len(data)} 字节）"
     if failure_path is not None:
         message += "；另附 failure.json（弹窗/失败策略可单独热更）"
+    if launch_path is not None:
+        message += "；另附 launch.json（启动方式可单独热更）"
     if not game.dispatcher_game_id:
         # 不填也能跑（采集端按名字猜 + 内置表兜底），但装到远程机上会不稳
         message += "；没填调度器 game_id，采集端只能按游戏名猜"
     return ReleaseResult(True, version=version, latest_path=latest_path, flow_path=flow_path,
                          sha256=digest, size=len(data),
-                         message=message, latest=latest, failure_path=failure_path)
+                         message=message, latest=latest, failure_path=failure_path,
+                         launch_path=launch_path)
 
 
 def verify_release(releases_root: Path, base_url: str = "",

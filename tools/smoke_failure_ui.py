@@ -12,8 +12,9 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from studio.model import Game  # noqa: E402
 from studio.page_games import GamePage, _dismiss_action_label  # noqa: E402
-from studio.publish import (failure_to_json, game_from_flow_json,  # noqa: E402
-                            game_to_flow_json, has_failure_config)
+from studio.publish import (LAUNCH_SCHEMA, failure_to_json, game_from_flow_json,  # noqa: E402
+                            game_to_flow_json, has_failure_config, has_launch_config,
+                            launch_to_json)
 
 app = QApplication.instance() or QApplication([])
 
@@ -87,5 +88,34 @@ assert _dismiss_action_label({"tap": [10, 20]}) == "点 (10,20)"
 game.failure.abort_after = 0
 game.failure.relaunch = False
 assert "abort_after" not in game.failure.as_dict()
+
+# 9. launch config: full-width separators must split, not become one button
+page.f_buttons.setText("1号客户端；2号客户端，开始游戏、进入游戏")
+page.spin_client.setValue(2)
+page.spin_timeout.setValue(180)
+page.chk_click_launcher.setChecked(False)
+page.chk_prefer_launcher.setChecked(True)
+page._apply_launch()
+print("launch =", json.dumps(game.launch.as_dict(), ensure_ascii=False))
+assert game.launch.launch_buttons == ["1号客户端", "2号客户端", "开始游戏", "进入游戏"], \
+    game.launch.launch_buttons
+assert game.launch.as_dict() == {
+    "launch_buttons": ["1号客户端", "2号客户端", "开始游戏", "进入游戏"],
+    "client_index": 2, "click_launcher": False, "launch_timeout_s": 180.0,
+}
+assert "launch.json" in page.launch_hint.text()
+
+# 10. launch.json must NOT leak into flow.json — it is not part of that protocol
+assert "launch" not in game_to_flow_json(game)
+launch_payload = launch_to_json(game)
+assert launch_payload["schema"] == LAUNCH_SCHEMA
+assert launch_payload["game"]["key"] == "mhxzx"
+assert launch_payload["launch"]["client_index"] == 2
+assert has_launch_config(game)
+
+# 11. blank launch = nothing to push
+fresh = Game(key="fresh")
+assert not has_launch_config(fresh)
+assert launch_to_json(fresh) == {"schema": 1, "game": {"key": "fresh", "name": "新游戏"}}
 
 print("SMOKE OK")

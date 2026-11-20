@@ -771,6 +771,80 @@ class FailureSetting:
 
 
 @dataclass
+class LaunchSetting:
+    """启动游戏的方式：按**游戏**存一份，可以单独推送热更，不写进 flow.json。
+
+    为什么跟采集端的「启动配置」不是一回事：采集端那份是**这台机器**的属性
+    （``E:\\FengYan\\fy.exe`` 换台机器就不存在），而这里存的是**这个游戏怎么进**
+    ——按钮叫什么、启动器要不要点、多客户端选第几号。这些跨机器通用，
+    所以放 studio 里按游戏记一份，推一份 ``launch.json`` 就能热更。
+
+    采集端把本机的 ``game_exe``/``launcher`` 路径留着，只覆盖这里这几项。
+
+    契约::
+
+        "launch": {
+          "launch_buttons": ["1号客户端", "2号客户端", "开始游戏"],
+          "client_index": 1,
+          "click_launcher": true,
+          "launch_timeout_s": 120,
+          "prefer_launcher": true
+        }
+    """
+
+    #: 进游戏按钮的文字，按优先级排；空 = 用采集端内置通用词
+    launch_buttons: list[str] = field(default_factory=list)
+    #: 多客户端启动器选第几个；0 = 不区分
+    client_index: int = 0
+    #: 走启动器时要不要点按钮（少数启动器自己会进游戏）
+    click_launcher: bool = True
+    #: 启动后等窗口出现最多几秒
+    launch_timeout_s: float = 120.0
+    #: 有启动器就优先走启动器
+    prefer_launcher: bool = True
+
+    def as_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {}
+        if self.launch_buttons:
+            data["launch_buttons"] = [str(b) for b in self.launch_buttons]
+        if self.client_index:
+            data["client_index"] = int(self.client_index)
+        if not self.click_launcher:
+            data["click_launcher"] = False
+        if abs(float(self.launch_timeout_s) - 120.0) > 0.01:
+            data["launch_timeout_s"] = float(self.launch_timeout_s)
+        if not self.prefer_launcher:
+            data["prefer_launcher"] = False
+        return data
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> "LaunchSetting":
+        raw = raw if isinstance(raw, dict) else {}
+        buttons = raw.get("launch_buttons")
+        return cls(
+            launch_buttons=[str(b).strip() for b in (buttons or []) if str(b).strip()],
+            client_index=max(0, _int_or_zero(raw.get("client_index"))),
+            click_launcher=bool(raw.get("click_launcher", True)),
+            launch_timeout_s=float(raw.get("launch_timeout_s") or 120.0),
+            prefer_launcher=bool(raw.get("prefer_launcher", True)),
+        )
+
+    def enabled(self) -> bool:
+        return bool(self.as_dict())
+
+    @staticmethod
+    def split_buttons(text: str) -> list[str]:
+        """把一行文字按 ``；，,、`` 拆成按钮列表。
+
+        中文输入法打出来的都是全角「；」，不归一就会变成一整个按钮
+        （``"1号客户端；2号客户端"`` 被当成一个关键词，永远匹配不上）。
+        """
+        for full, half in (("；", ";"), ("，", ";"), (",", ";"), ("、", ";")):
+            text = str(text or "").replace(full, half)
+        return [part.strip() for part in text.split(";") if part.strip()]
+
+
+@dataclass
 class OcrSetting:
     """OCR 模式：写进 ``flow.json`` 的 ``ocr`` 段，推一次就生效。
 
@@ -967,6 +1041,8 @@ class Game:
     input_mode: "InputSetting | None" = field(default_factory=InputSetting)
     #: 突发失败策略（写进 failure.json，flow.json 里也带一份；None = 没配）
     failure: "FailureSetting | None" = field(default_factory=FailureSetting)
+    #: 启动方式（按游戏记一份，推 launch.json 热更；**不写进 flow.json**）
+    launch: "LaunchSetting | None" = field(default_factory=LaunchSetting)
     created: str = field(default_factory=now_iso)
     updated: str = field(default_factory=now_iso)
 
@@ -1286,6 +1362,7 @@ class Game:
             "ocr": self.ocr.as_dict() if self.ocr is not None else None,
             "input_mode": self.input_mode.as_dict() if self.input_mode is not None else None,
             "failure": self.failure.as_dict() if self.failure is not None else None,
+            "launch": self.launch.as_dict() if self.launch is not None else None,
             "created": self.created, "updated": self.updated,
         }
 
@@ -1322,6 +1399,8 @@ class Game:
                         if raw.get("input_mode") is not None else None),
             failure=(FailureSetting.from_dict(raw["failure"])
                      if raw.get("failure") is not None else None),
+            launch=(LaunchSetting.from_dict(raw["launch"])
+                    if raw.get("launch") is not None else None),
             created=str(raw.get("created") or now_iso()),
             updated=str(raw.get("updated") or now_iso()),
         )
