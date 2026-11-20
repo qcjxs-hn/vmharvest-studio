@@ -1904,6 +1904,56 @@ def test_safe_spinbox_shares_the_guard() -> None:
     app.processEvents()
 
 
+def test_publish_page_has_game_picker() -> None:
+    """发布页要能指定推哪个游戏，而不是只能推顶部当前那个。"""
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio.model import Workspace, demo_workspace
+    from studio.page_publish import PublishPage
+
+    ws = demo_workspace()
+    page = PublishPage()
+    page.bind(ws, ws.games[0])
+    assert page.f_push_game.count() == len(ws.games), \
+        "发布页的下拉框没把所有游戏列出来"
+    # 默认选中传进来的那个
+    assert page.game is ws.games[0]
+    assert page.f_push_game.currentData() == ws.games[0].id
+
+    # 换一个游戏：只影响这次推送
+    if len(ws.games) > 1:
+        page.f_push_game.setCurrentIndex(1)
+        assert page.game is ws.games[1], "换了下拉但推的还不是这个游戏"
+
+
+def test_games_page_has_no_advance_editor() -> None:
+    """进游戏推进序列的编辑入口去掉了——进游戏由 flow 流程做。
+
+    数据字段仍然保留（老脚本不丢），只是这页不再给入口，
+    否则两份配置都想点按钮，先后顺序说不清。
+    """
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication, QLabel
+
+    QApplication.instance() or QApplication([])
+    from studio.model import Game
+    from studio.page_games import GamePage
+
+    game = Game(key="t", name="T")
+    page = GamePage()
+    page.bind([game])
+    texts = [label.text() for label in page.findChildren(QLabel)]
+    assert not any("进游戏推进序列" in t for t in texts), \
+        "「进游戏推进序列」卡片还在"
+
+    # 但数据字段不能删，导入老脚本时还要能读
+    from studio import publish as pub
+    game.advance = [Match(by="ocr", text="踏入仙途")]
+    assert pub.game_to_flow_json(game)["advance"], "advance 数据被弄丢了"
+
+
 def test_publish_page_uses_safe_widgets() -> None:
     """发布页那几个关键开关必须是安全控件，否则滚动就会改掉推送配置。"""
     pytest.importorskip("PySide6")

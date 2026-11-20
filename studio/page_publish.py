@@ -297,6 +297,7 @@ class PublishPage(QWidget):
         self._target_cards_host: QWidget | None = None
         self._target_cards: list[TargetCard] = []
         self._servers: dict[int, object] = {}
+        self._loading_games = False
         self._build()
 
     # ------------------------------------------------------------------
@@ -323,6 +324,24 @@ class PublishPage(QWidget):
         left = QVBoxLayout()
         left.setSpacing(14)
         card_card = Card("推送目标", "")
+        # 推哪个游戏：默认跟顶部「当前游戏」走，也可以在这里直接换，
+        # 不用跑回「游戏」页去切。
+        pick_row = QHBoxLayout()
+        pick_row.setSpacing(8)
+        pick_cap = QLabel("推送的游戏")
+        pick_cap.setObjectName("Muted")
+        self.f_push_game = SafeComboBox()
+        self.f_push_game.setToolTip(
+            "要推哪个游戏。默认跟着顶部当前游戏走；在这里换了只影响这次推送，\n"
+            "不会改顶部的「当前游戏」。")
+        self.f_push_game.currentIndexChanged.connect(self._on_push_game_changed)
+        pick_row.addWidget(pick_cap)
+        pick_row.addWidget(self.f_push_game, 1)
+        card_card.add_layout(pick_row)
+        self.push_game_hint = QLabel("")
+        self.push_game_hint.setObjectName("Dim")
+        self.push_game_hint.setWordWrap(True)
+        card_card.add(self.push_game_hint)
         self.target_host = QWidget()
         self.target_layout = QVBoxLayout(self.target_host)
         self.target_layout.setContentsMargins(0, 0, 4, 0)
@@ -528,12 +547,57 @@ class PublishPage(QWidget):
     def bind(self, ws: Workspace | None, game: Game | None) -> None:
         self.ws = ws
         self.game = game
+        self._rebuild_game_picker()
         self._rebuild_targets()
         self.refresh_validation()
         self._refresh_version_hint()
         self._refresh_server_card()
         self._refresh_ocr_card()
         self._refresh_input_card()
+
+    # ------------------------------------------------------------------
+    # 推送哪个游戏
+    # ------------------------------------------------------------------
+    def _rebuild_game_picker(self) -> None:
+        """填下拉框：所有游戏 + 标出当前是哪个。"""
+        games = list(self.ws.games) if self.ws else []
+        self._loading_games = True
+        try:
+            self.f_push_game.clear()
+            for item in games:
+                self.f_push_game.addItem(f"{item.name}（{item.key}）", item.id)
+            index = next((i for i, item in enumerate(games)
+                          if self.game is not None and item.id == self.game.id), -1)
+            if index >= 0:
+                self.f_push_game.setCurrentIndex(index)
+            self.f_push_game.setEnabled(bool(games))
+        finally:
+            self._loading_games = False
+        self._refresh_push_game_hint()
+
+    def _on_push_game_changed(self) -> None:
+        if getattr(self, "_loading_games", False) or self.ws is None:
+            return
+        game_id = self.f_push_game.currentData()
+        picked = next((g for g in self.ws.games if g.id == game_id), None)
+        if picked is None:
+            return
+        self.game = picked
+        self._refresh_push_game_hint()
+        self.refresh_validation()
+        self._refresh_version_hint()
+        self._refresh_ocr_card()
+        self._refresh_input_card()
+
+    def _refresh_push_game_hint(self) -> None:
+        if self.game is None:
+            self.push_game_hint.setText("还没有游戏，先去「游戏」页建一个")
+            return
+        other = ""
+        if self.ws is not None and len(self.ws.games) > 1:
+            other = f"（共 {len(self.ws.games)} 个游戏，只推这一个）"
+        self.push_game_hint.setText(
+            f"这次推的是「{self.game.name}」{other}；只是这次，不改顶部的当前游戏。")
 
     def _rebuild_targets(self) -> None:
         """重建目标卡片。

@@ -408,22 +408,9 @@ class GamePage(QWidget):
         stats.add(self.active_hint)
         self.detail_layout.addWidget(stats)
 
-        # 进游戏推进序列
-        adv = Card("进游戏推进序列", "登录页 → 启动页 → 角色页，逐个尝试 OCR 文字并点击")
-        self.adv_host = QWidget()
-        self.adv_layout = QVBoxLayout(self.adv_host)
-        self.adv_layout.setContentsMargins(0, 0, 0, 0)
-        self.adv_layout.setSpacing(6)
-        adv.add(self.adv_host)
-        add_row = QHBoxLayout()
-        self.adv_text = QLineEdit()
-        self.adv_text.setPlaceholderText("要点的按钮文字，如「踏入仙途」")
-        btn_add = QPushButton("＋ 添加")
-        btn_add.clicked.connect(self._add_advance)
-        add_row.addLayout(_ocr_text_cell(self, self.adv_text), 1)
-        add_row.addWidget(btn_add)
-        adv.add_layout(add_row)
-        self.detail_layout.addWidget(adv)
+        # 「进游戏推进序列」（advance）已经去掉了：进游戏交给 flow 流程做，
+        # 在这页再配一份会跟流程打架——两份都想点按钮，谁先谁后说不清。
+        # 数据里的 advance 字段仍然照常读写（老脚本不丢），只是这里不再给入口。
 
         # 弹窗处理：定位找不到东西之前，先按顺序试一遍这里，命中就关掉它
         dis = Card("弹窗处理",
@@ -648,7 +635,6 @@ class GamePage(QWidget):
         self.f_note.setText(game.note)
         self._loading = False
         self._refresh_stats()
-        self._rebuild_advance()
         self._rebuild_dismiss()
         self._load_failure(game)
         self._load_launch(game)
@@ -680,53 +666,9 @@ class GamePage(QWidget):
         else:
             self.active_hint.setText("还没有默认流程，去「流程编排」页建一个")
 
-    def _rebuild_advance(self) -> None:
-        clear_layout(self.adv_layout)
-        game = self.current
-        if game is None:
-            return
-        if not game.advance:
-            hint = QLabel("没有推进序列：登录页如果不认识，会停在原地不动")
-            hint.setObjectName("Dim")
-            self.adv_layout.addWidget(hint)
-            return
-        for index, match in enumerate(game.advance):
-            row = QWidget()
-            line = QHBoxLayout(row)
-            line.setContentsMargins(10, 6, 10, 6)
-            line.setSpacing(10)
-            num = QLabel(f"{index + 1}")
-            num.setObjectName("Dim")
-            line.addWidget(num)
-            text = QLabel(match.summary())
-            line.addWidget(text, 1)
-            region = QLabel(f"区域 {match.region}" if match.region else "全屏")
-            region.setObjectName("Dim")
-            line.addWidget(region)
-            btn = QPushButton("移除")
-            btn.setObjectName("Ghost")
-            btn.setFixedHeight(26)
-            btn.clicked.connect(lambda _c=False, i=index: self._remove_advance(i))
-            line.addWidget(btn)
-            row.setStyleSheet("background: rgba(255,255,255,0.04); border-radius: 8px;")
-            self.adv_layout.addWidget(row)
+    # advance（进游戏推进序列）不再在这页配：进游戏由 flow 流程做。
+    # 数据字段照旧读写，只是这里没有编辑入口了。
 
-    def _add_advance(self) -> None:
-        game = self.current
-        text = self.adv_text.text().strip()
-        if game is None or not text:
-            return
-        game.advance.append(Match(by="ocr", text=text))
-        self.adv_text.clear()
-        self._rebuild_advance()
-        self.changed.emit()
-
-    def _remove_advance(self, index: int) -> None:
-        if self.current is None or not 0 <= index < len(self.current.advance):
-            return
-        self.current.advance.pop(index)
-        self._rebuild_advance()
-        self.changed.emit()
 
     # ------------------------------------------------------------------
     # 弹窗处理（game.dismiss）
