@@ -1447,30 +1447,41 @@ def _region_row(dialog: QWidget, line: QLineEdit, game: Game,
     return holder
 
 
-def _ocr_region_text(game, dialog: QWidget | None = None) -> str:
-    """框一块画面 → OCR 读出里面的字 → 返回文字（空串表示没读到/取消了）。
+def _ocr_region_text(game, dialog: QWidget | None = None) -> tuple[str, str]:
+    """框一块画面 → OCR 读出里面的字。
 
-    这是「我知道按钮在哪、但不想手打那串字」的路径。跟 :func:`_region_row`
-    的区别是那边填的是坐标，这边填的是**文字**。
+    返回 ``(文字, 失败原因)``。成功时原因为空串；用户取消时两者都为空。
+    把"为什么没读到"分清楚很重要——之前一律弹"框歪了"，可实际最常见的
+    原因是**游戏窗口根本没开**，用户按提示去重框怎么框都没用。
 
-    裁框的时候四周留了余量（``CROP_MARGIN``），所以框得松一点也不会切字。
+    跟 :func:`_region_row` 的区别是那边填的是坐标，这边填的是**文字**。
+
+    ``allow_launcher=True``：框选识别**必须**包含启动器窗口。
+    用户点这个按钮时游戏多半还没启动，要框的正是启动器上的「开始游戏」。
     """
-    from .picker import _alive, pick_region
+    from .picker import find_game_window, grab_client_bytes, pick_region
 
-    region = pick_region(int(game.width), int(game.height), hide_widget=None,
-                         window_title=game.name)
-    if region is None:
-        return ""
-    from .ocr_probe import crop_image_bytes, read_region_text
-    from .picker import find_game_window, grab_client_bytes
-
-    hwnd = find_game_window(game.name)
+    hwnd = find_game_window(game.name, allow_launcher=True)
     if not hwnd:
-        return ""
+        return "", (f"没找到「{game.name}」的游戏窗口，也没找到它的启动器窗口。\n"
+                    f"先把游戏或启动器打开，再点框选识别。")
     grabbed = grab_client_bytes(hwnd)
     if grabbed is None:
-        return ""
+        return "", "找到了窗口，但截不到画面（可能被独占全屏挡住或窗口正在切换）。再点一次试试。"
     data, width, height = grabbed
+    region = pick_region(int(game.width), int(game.height), hide_widget=None,
+                         window_title=game.name, allow_launcher=True)
+    if region is None:
+        return "", ""          # 用户按了取消
+    from .ocr_probe import crop_image_bytes, read_region_text
+
+    text = read_region_text(data, width, height, region)
+    if not text:
+        return "", ("框里没认出字。\n"
+                    "• 框太小或框歪了（把整行字都框进去，宽一点没关系）\n"
+                    "• OCR 服务没开（「设置」页里配的地址）\n"
+                    "• 那块本来就没什么字")
+    return text, ""
     return read_region_text(data, width, height, region)
 
 
@@ -1505,19 +1516,15 @@ def _text_with_ocr_row(dialog: QWidget, line: QLineEdit, game_of) -> QWidget:
 
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            text = _ocr_region_text(game, dialog)
+            text, why = _ocr_region_text(game, dialog)
         finally:
             QApplication.restoreOverrideCursor()
         if not _alive(line):
             return
         if not text:
-            QMessageBox.information(
-                dialog, "没读到文字",
-                "框里没认出字。可能是：\n"
-                "• 框太小或框歪了（把整行字都框进去，宽一点没关系）\n"
-                "• OCR 服务没开（设置页里配的地址）\n"
-                "• 那块本来就没什么字\n\n"
-                "也可以直接在左边手填。")
+            if why:                       # 空 why = 用户自己取消的，别弹东西
+                QMessageBox.information(dialog, "没读到文字",
+                                        why + "\n\n也可以直接在左边手填。")
             return
         line.setText(text)
         line.setFocus()

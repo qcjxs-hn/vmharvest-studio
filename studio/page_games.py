@@ -74,19 +74,15 @@ def _ocr_text_cell(page: QWidget, line: QLineEdit) -> QHBoxLayout:
 
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            text = _ocr_region_text(game, page)
+            text, why = _ocr_region_text(game, page)
         finally:
             QApplication.restoreOverrideCursor()
         if not _alive(line):
             return
         if not text:
-            QMessageBox.information(
-                page, "没读到文字",
-                "框里没认出字。可能是：\n"
-                "• 框太小或框歪了（把整行字都框进去，宽一点没关系）\n"
-                "• OCR 服务没开（设置页里配的地址）\n"
-                "• 那块本来就没什么字\n\n"
-                "也可以直接在左边手填。")
+            if why:                       # 空 why = 用户自己取消的，别弹东西
+                QMessageBox.information(page, "没读到文字",
+                                        why + "\n\n也可以直接在左边手填。")
             return
         line.setText(text)
         line.setFocus()

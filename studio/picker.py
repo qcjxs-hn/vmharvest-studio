@@ -116,12 +116,19 @@ class Capture:
         return (x, y)
 
 
-def find_game_window(title_hint: str = "") -> int:
+def find_game_window(title_hint: str = "", allow_launcher: bool = False) -> int:
     """按标题关键字找游戏窗口，返回 HWND（找不到返回 0）。
 
     优先精确匹配 ``title_hint``，其次放宽到包含匹配。
     ``flow.json`` 里的坐标是**游戏客户区坐标**（exe 用 ClientToScreen 换算），
     所以拾取器必须知道是哪个窗口才能截对。
+
+    ``allow_launcher``
+    ------------------
+    默认把启动器窗口（标题带「启动器 / launcher」）排除掉——截游戏画面时
+    不想要启动器。但**手动框选识别**时要反过来：用户点「框选识别」很可能
+    就是为了框启动器上的「开始游戏」，这时游戏本体压根还没启动。
+    所以那个入口要传 ``allow_launcher=True``。
     """
     if sys.platform != "win32":
         return 0
@@ -132,6 +139,7 @@ def find_game_window(title_hint: str = "") -> int:
     hint = (title_hint or "").strip().lower()
     exact: list[int] = []
     fuzzy: list[int] = []
+    launcher_hits: list[int] = []
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def callback(hwnd, _lparam):
@@ -146,17 +154,20 @@ def find_game_window(title_hint: str = "") -> int:
         low = title.lower()
         if not low:
             return True
-        # 排除常见非游戏窗口
-        if any(word in low for word in ("launcher", "启动器", "setup", "install")):
+        is_launcher = any(word in low for word in ("launcher", "启动器"))
+        # setup/install 这类永远跳过
+        if any(word in low for word in ("setup", "install")):
+            return True
+        if is_launcher and not allow_launcher:
             return True
         if hint and low == hint:
             exact.append(hwnd)
         elif hint and hint in low:
-            fuzzy.append(hwnd)
+            (launcher_hits if is_launcher else fuzzy).append(hwnd)
         return True
 
     user32.EnumWindows(callback, 0)
-    for pool in (exact, fuzzy):
+    for pool in (exact, fuzzy, launcher_hits):
         if pool:
             return pool[0]
     return 0
@@ -587,7 +598,8 @@ def pick_region(game_width: int, game_height: int,
                 hide_widget: QWidget | None = None,
                 window_title: str = "",
                 delay_ms: int = 320,
-                point_mode: bool = False):
+                point_mode: bool = False,
+                allow_launcher: bool = False):
     """隐藏本窗口 → 截游戏窗口客户区 → 弹拾取器 → 返回游戏坐标。
 
     ``window_title`` 用来定位游戏窗口；找不到就退回截整个屏幕。
@@ -622,7 +634,8 @@ def pick_region(game_width: int, game_height: int,
     picker: RegionPicker | None = None
     try:
         capture = _capture_blocking(game_width, game_height,
-                                    window_title, max(0, delay_ms))
+                                    window_title, max(0, delay_ms),
+                                    allow_launcher=allow_launcher)
         if not isinstance(capture, Capture):
             return None
 
@@ -671,7 +684,8 @@ def pick_point(game_width: int, game_height: int,
 
 def _capture_blocking(game_width: int, game_height: int,
                       window_title: str, delay_ms: int,
-                      timeout_ms: int = 4000) -> Capture | None:
+                      timeout_ms: int = 4000,
+                      allow_launcher: bool = False) -> Capture | None:
     """等 ``delay_ms`` 之后截一张图，**主线程全程不会被卡住**。
 
     为什么要用普通 Python 线程
@@ -692,7 +706,7 @@ def _capture_blocking(game_width: int, game_height: int,
     import threading
     import time
 
-    hwnd = find_game_window(window_title)
+    hwnd = find_game_window(window_title, allow_launcher=allow_launcher)
     state: dict[str, object] = {"data": None}
 
     def worker() -> None:

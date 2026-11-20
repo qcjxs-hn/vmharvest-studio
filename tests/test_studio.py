@@ -2274,6 +2274,8 @@ def test_capture_does_not_freeze_main_thread() -> None:
 
     original = picker_mod.grab_screen
     original_bytes = picker_mod.grab_client_bytes
+    original_rect = picker_mod.window_client_rect
+    original_find = picker_mod.find_game_window
     try:
         # 模拟 grabWindow 卡死 30 秒
         def hang(hwnd):
@@ -2303,6 +2305,8 @@ def test_capture_does_not_freeze_main_thread() -> None:
     finally:
         picker_mod.grab_screen = original
         picker_mod.grab_client_bytes = original_bytes
+        picker_mod.window_client_rect = original_rect
+        picker_mod.find_game_window = original_find
 
 
 def test_pick_region_restores_enabled_state() -> None:
@@ -2329,7 +2333,7 @@ def test_pick_region_restores_enabled_state() -> None:
     original_exec = picker_mod.RegionPicker.exec
     try:
         picker_mod.grab_client_bytes = fake_grab
-        picker_mod.find_game_window = lambda title="": 12345
+        picker_mod.find_game_window = lambda title="", allow_launcher=False: 12345
         picker_mod.window_client_rect = lambda hwnd: (0, 0, 64, 32)
 
         host = QWidget()
@@ -2423,6 +2427,56 @@ def test_rebuild_does_not_leak_widgets() -> None:
     canvas.deleteLater()
 
 
+def test_find_game_window_can_include_launcher() -> None:
+    """框选识别必须能截到启动器窗口。
+
+    ``find_game_window`` 默认把标题带「启动器 / launcher」的窗口排除掉，
+    这对采集游戏画面是对的。但用户点「框选识别」时游戏通常还没启动，
+    他要框的正是启动器上的「开始游戏」——这时必须放宽。
+
+    这里不依赖真实窗口：直接检查函数签名和"排除词"这段逻辑的两种取值。
+    """
+    import inspect
+
+    from studio import picker
+
+    signature = inspect.signature(picker.find_game_window)
+    assert "allow_launcher" in signature.parameters, \
+        "find_game_window 少了 allow_launcher，框选识别会截不到启动器"
+    assert signature.parameters["allow_launcher"].default is False, \
+        "默认必须仍是排除启动器，否则采集时会截错窗口"
+
+    # 截屏路径也要把这个开关透传下去
+    assert "allow_launcher" in inspect.signature(picker._capture_blocking).parameters
+    assert "allow_launcher" in inspect.signature(picker.pick_region).parameters
+
+
+def test_ocr_pick_reports_missing_window() -> None:
+    """游戏和启动器都没开时，要明确说"窗口没找到"，不能糊成"框歪了"。"""
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio import dialogs
+    from studio.model import Game
+
+    game = Game(key="nope", name="肯定是找不到的游戏名XYZ")
+
+    called = []
+    import studio.picker as picker_mod
+    original = picker_mod.find_game_window
+    try:
+        picker_mod.find_game_window = lambda *a, **k: called.append(k) or 0
+        text, why = dialogs._ocr_region_text(game)
+    finally:
+        picker_mod.find_game_window = original     # 一定恢复，否则会污染后面的测试
+
+    assert text == ""
+    assert "没找到" in why and "启动器" in why, why
+    # 一定要用 allow_launcher=True 去找
+    assert called and called[0].get("allow_launcher") is True, called
+
+
 def test_ocr_pick_handler_imports_resolve() -> None:
     """「框选识别」按钮的回调必须真的能跑起来。
 
@@ -2461,7 +2515,7 @@ def test_ocr_pick_handler_imports_resolve() -> None:
     calls = []
     import studio.dialogs as dialogs_mod
     original = dialogs_mod._ocr_region_text
-    dialogs_mod._ocr_region_text = lambda *a, **k: calls.append(1) or "读出来的字"
+    dialogs_mod._ocr_region_text = lambda *a, **k: calls.append(1) or ("读出来的字", "")
     try:
         holder.click()
     finally:
