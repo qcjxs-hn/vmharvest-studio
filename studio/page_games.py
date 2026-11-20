@@ -553,6 +553,28 @@ class GamePage(QWidget):
         self.chk_click_launcher.setToolTip(
             "少数启动器自己会进游戏，那就关掉这个。\n"
             "反之（绝大多数情况）要勾上，否则会卡在启动器界面。")
+
+        # 点启动按钮用哪种输入方式。跟发布页那个「操作模式」是两回事：
+        # 那个管整个采集过程（写进 flow.json 的 input 段），
+        # 这个只管启动器上那一下，跟 launch.json 走。
+        self.cbo_click_mode = SafeComboBox()
+        for value in LaunchSetting.CLICK_MODES:
+            self.cbo_click_mode.addItem(LaunchSetting.CLICK_LABELS[value], value)
+        self.cbo_click_mode.setToolTip(
+            "只决定「点启动器上那个按钮」用什么方式，不影响采集过程。\n"
+            "启动器常和游戏本体不是同一个程序，能接受的点法也不一样——\n"
+            "有的启动器 PostMessage 没反应，必须用真实鼠标。")
+        click_mode_row = QHBoxLayout()
+        click_mode_row.setSpacing(8)
+        cap3 = QLabel("点启动按钮用")
+        cap3.setObjectName("Muted")
+        click_mode_row.addWidget(cap3)
+        click_mode_row.addWidget(self.cbo_click_mode, 1)
+        launch.add_layout(click_mode_row)
+        launch.add(_hint_label(
+            "这只管启动器上那一下。采集过程用什么方式，在「发布推送」页的"
+            "「操作模式」里配——两者互不影响。"))
+
         self.chk_prefer_launcher = QCheckBox("有启动器就优先用启动器")
         self.chk_prefer_launcher.setToolTip(
             "有些游戏必须先开启动器才能进；关掉就总是直接启动游戏本体")
@@ -566,6 +588,7 @@ class GamePage(QWidget):
         launch.add(self.launch_hint)
         self.detail_layout.addWidget(launch)
         self.spin_timeout.valueChanged.connect(self._apply_launch)
+        self.cbo_click_mode.currentIndexChanged.connect(self._apply_launch)
         for check in (self.chk_click_launcher, self.chk_prefer_launcher, self.chk_check):
             check.toggled.connect(self._apply_launch)
 
@@ -644,7 +667,8 @@ class GamePage(QWidget):
                        self.f_w, self.f_h, self.f_icon, self.f_note, self.f_servers,
                        self.f_game_id, self.dis_text, self.dis_act, self.f_slot,
                        self.rule_when, self.rule_arg, self.rule_action,
-                       self.chk_click_launcher, self.chk_prefer_launcher, self.chk_check):
+                       self.chk_click_launcher, self.chk_prefer_launcher, self.chk_check,
+                       self.cbo_click_mode):
             widget.setEnabled(value)
         self.btn_del.setEnabled(value)
         self.btn_dup.setEnabled(value)
@@ -929,10 +953,17 @@ class GamePage(QWidget):
             self.chk_click_launcher.setChecked(launch.click_launcher)
             self.chk_prefer_launcher.setChecked(launch.prefer_launcher)
             self.chk_check.setChecked(launch.check_after_click)
+            index = self.cbo_click_mode.findData(launch.click_mode)
+            self.cbo_click_mode.setCurrentIndex(max(0, index))
         finally:
             self._loading = False
+        self._sync_click_mode()
         self._rebuild_slots()
         self._refresh_launch_hint()
+
+    def _sync_click_mode(self) -> None:
+        """不点启动器按钮时，选点法没意义，置灰但保留值。"""
+        self.cbo_click_mode.setEnabled(self.chk_click_launcher.isChecked())
 
     def _rebuild_slots(self) -> None:
         clear_layout(self.launch_layout)
@@ -1052,6 +1083,8 @@ class GamePage(QWidget):
         parts.append(f"要开 {len(launch.slots)} 个：" + "、".join(launch.slots)
                      if launch.slots else "入口：内置通用词")
         parts.append("点启动器按钮" if launch.click_launcher else "不点启动器按钮")
+        if launch.click_launcher and launch.click_mode != "auto":
+            parts.append(f"用{launch.CLICK_LABELS.get(launch.click_mode, launch.click_mode)}")
         if not launch.check_after_click:
             parts.append("点完不核对")
         if not launch.prefer_launcher:
@@ -1066,8 +1099,10 @@ class GamePage(QWidget):
         launch = self._ensure_launch()
         launch.click_launcher = self.chk_click_launcher.isChecked()
         launch.check_after_click = self.chk_check.isChecked()
+        launch.click_mode = self.cbo_click_mode.currentData() or "auto"
         launch.launch_timeout_s = float(self.spin_timeout.value())
         launch.prefer_launcher = self.chk_prefer_launcher.isChecked()
+        self._sync_click_mode()
         game.updated = now_iso()
         self._refresh_launch_hint()
         self.changed.emit()

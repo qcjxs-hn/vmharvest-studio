@@ -897,6 +897,7 @@ class LaunchSetting:
         "launch": {
           "slots": ["1号客户端", "2号客户端"],
           "click_launcher": true,
+          "click_mode": "auto",
           "check_after_click": true,
           "launch_timeout_s": 120,
           "prefer_launcher": true
@@ -907,6 +908,12 @@ class LaunchSetting:
     slots: list[str] = field(default_factory=list)
     #: 走启动器时要不要点按钮（少数启动器自己会进游戏）
     click_launcher: bool = True
+    #: **点启动按钮**用哪种输入方式：auto / send / post。
+    #:
+    #: 跟 ``flow.json`` 里的 ``input`` 段**不是一回事**：那个管整个采集过程，
+    #: 这里只管"启动器上那个按钮怎么点"。启动器常常和游戏本体不是同一个程序，
+    #: 能接受的方式也不一样——实测有的启动器后台点击没反应，必须真实鼠标。
+    click_mode: str = "auto"
     #: 点完按钮后核对游戏窗口是否真的出来了
     check_after_click: bool = True
     #: 启动后等窗口出现最多几秒
@@ -914,12 +921,23 @@ class LaunchSetting:
     #: 有启动器就优先走启动器
     prefer_launcher: bool = True
 
+    #: 点启动按钮能用的方式（跟 InputSetting.MODES 同名，语义一致）
+    CLICK_MODES = ("auto", "send", "post")
+    CLICK_LABELS = {
+        "auto": "自动（先试后台，不行退回真实鼠标）",
+        "send": "真实鼠标（SendInput，要前台）",
+        "post": "后台点击（PostMessage，不抢窗口）",
+    }
+
     def as_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {}
         if self.slots:
             data["slots"] = [str(s) for s in self.slots]
         if not self.click_launcher:
             data["click_launcher"] = False
+        # auto 是默认，不写——保持老脚本"没有这个键"的语义
+        if self.click_mode != "auto":
+            data["click_mode"] = self.click_mode
         if not self.check_after_click:
             data["check_after_click"] = False
         if abs(float(self.launch_timeout_s) - 120.0) > 0.01:
@@ -935,8 +953,12 @@ class LaunchSetting:
         if not isinstance(slots, list):
             # 兼容旧结构：launch_buttons（通用词）+ client_slot（账号位）
             slots = _legacy_slots(raw)
+        mode = str(raw.get("click_mode") or "").strip().lower()
+        if mode not in cls.CLICK_MODES:
+            mode = "auto"
         return cls(
             slots=[str(s).strip() for s in (slots or []) if str(s).strip()],
+            click_mode=mode,
             click_launcher=bool(raw.get("click_launcher", True)),
             check_after_click=bool(raw.get("check_after_click", True)),
             launch_timeout_s=float(raw.get("launch_timeout_s") or 120.0),

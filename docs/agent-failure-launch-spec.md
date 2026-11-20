@@ -216,6 +216,7 @@ studio 读的时候已经自动做这个转换了（`model._legacy_rules`），
 |---|---|---|---|
 | `slots` | **这次要开哪几个入口**，一条一个，按顺序开 | 见 §3.3，逐个对 OCR 结果做**包含匹配** | `[]` → 用 `launcher.DEFAULT_BUTTONS` |
 | `click_launcher` | 走启动器时要不要点按钮 | `.click_launcher` | true |
+| `click_mode` | **点启动按钮**用哪种输入方式 | 见 §3.5 | `"auto"`（不写出） |
 | `check_after_click` | 点完按钮后核对游戏窗口是否真的出来了 | 见 §3.4 | true |
 | `launch_timeout_s` | 点了之后最多等窗口多久 | `.launch_timeout_s` | 120.0 |
 | `prefer_launcher` | 有启动器就优先走启动器 | `gameruntime.make_plan(prefer_launcher=…)` | true |
@@ -246,7 +247,24 @@ studio 读的时候已经自动做这个转换了（`model._legacy_rules`），
 （现在没这个核对的话，点空了也要等到超时才报，日志里看不出来是哪儿出的问题）。
 实现上直接复用 `windowdevice` 里已有的窗口等待逻辑，不要新写一套。
 
-### 3.5 绝对不要放进来的东西
+### 3.5 `click_mode` —— 点启动按钮用哪种方式
+
+**只管「启动器上那一下」**，跟 `flow.json` 的 `input` 段（管整个采集过程）是两码事，
+互不影响。理由：启动器常常和游戏本体不是同一个程序，能接受的点法也不一样——
+实测有的启动器 `PostMessage` 没反应，必须真实鼠标。
+
+| 值 | 含义 |
+|---|---|
+| `auto` | 默认。先试后台点击，不行退回真实鼠标 |
+| `send` | 一律 SendInput 真实鼠标，需要前台 + 焦点 |
+| `post` | 一律 PostMessage 后台点击，不抢窗口；**被拒就直接报错，不会偷偷改用真实鼠标** |
+
+实现建议：这段逻辑在 `windowdevice._click_launcher` 里，让它接受一个
+输入方式参数即可，不要复制一份出来。缺省 `auto` 时行为要与今天完全一致。
+
+> 老脚本没有 `click_mode` 这个键，等同于 `auto`——不要因为缺键就报错。
+
+### 3.6 绝对不要放进来的东西
 
 `game_exe` / `launcher` **不在** `launch.json` 里，且**永远不要**用脚本里的值去覆盖它们。
 那两个是**这台机器**的文件路径，`E:\FengYan\fy.exe` 换台机器就没了。
@@ -260,7 +278,7 @@ launch.json（如果有） > data/config.json 里本机的手工配置 > 自动�
 
 `update.py` 校验下来的 **`data/config.json` 手工配置**是否要保留，请按这个规则：
 
-- `launch.json` 存在 → 用它覆盖上面表里那 5 个字段（**仅这 5 个**）；
+- `launch.json` 存在 → 用它覆盖上面表里那 6 个字段（**仅这几个**）；
 - `launch.json` 不存在 / `schema` 不认 → 完全沿用现有本机配置与探测。
 
 ---
@@ -326,6 +344,8 @@ studio 目前按"实现"这一侧生成数据。
 - [ ] `failure.json` 的 `dismiss` 里塞一条 `{"match": {"by":"ocr","text":"x"}}` →
       **确认整份 flow 会不会挂**；如果会挂，说明这里是硬失败点，要在加载阶段兜住并跳过这条规则。
 - [ ] `launch.json` 的 `slots` 有几项就开几个入口，顺序按列表；某一项找不到只记日志，不影响其它项。
+- [ ] `click_mode: "send"` 时点启动按钮走真实鼠标；`"post"` 被拒时**直接报错**，不会偷偷改方式。
+- [ ] 老脚本（没有 `click_mode`）行为跟今天完全一样。
 - [ ] `launch.json` 里**不含** `game_exe`/`launcher`，且本机路径没有被覆盖。
 - [ ] `when: blank` 的规则命中时，对着黑屏跑一次 → 不产生截图，结果里写明是哪条规则命中的。
 - [ ] `when: fail_streak, count: 2` + `action: relaunch` → 连续两步失败后重新拉起，`rounds` 上限生效。

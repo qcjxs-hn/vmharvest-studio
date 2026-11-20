@@ -1904,6 +1904,43 @@ def test_safe_spinbox_shares_the_guard() -> None:
     app.processEvents()
 
 
+def test_launch_click_mode_is_separate_from_flow_input() -> None:
+    """启动按钮的点法跟 flow 里的操作模式是**两回事**，不能互相串。
+
+    ``launch.click_mode`` 只管启动器上那一下，写在 launch.json；
+    ``game.input_mode`` 管整个采集过程，写进 flow.json 的 input 段。
+    启动器常和游戏本体不是同一个程序，能接受的点法也不一样。
+    """
+    from studio.model import InputSetting
+
+    game = demo_workspace().games[0]
+    game.launch = LaunchSetting(slots=["1号客户端"], click_mode="send")
+    game.input_mode = InputSetting(mode="post")
+
+    launch_payload = pub.launch_to_json(game)
+    assert launch_payload["launch"]["click_mode"] == "send"
+
+    flow = pub.game_to_flow_json(game)
+    # flow 的 input 段仍是采集过程那个，没被启动方式污染
+    assert flow["input"]["mode"] == "post"
+    # launch 不进 flow.json
+    assert "launch" not in flow
+    assert "click_mode" not in flow
+
+    # auto 是默认值，不写出去（保持老脚本"没有这个键"的语义）
+    game.launch.click_mode = "auto"
+    assert "click_mode" not in pub.launch_to_json(game)["launch"]
+
+
+def test_launch_click_mode_roundtrip_and_validation() -> None:
+    assert LaunchSetting.from_dict({"click_mode": "post"}).click_mode == "post"
+    assert LaunchSetting.from_dict({"click_mode": "send"}).click_mode == "send"
+    # 不认识的值退回 auto，不能让整份配置坏掉
+    for bad in ("SENDX", "", None, 123):
+        assert LaunchSetting.from_dict({"click_mode": bad}).click_mode == "auto"
+    assert set(LaunchSetting.CLICK_MODES) == {"auto", "send", "post"}
+
+
 def test_publish_page_has_game_picker() -> None:
     """发布页要能指定推哪个游戏，而不是只能推顶部当前那个。"""
     pytest.importorskip("PySide6")
