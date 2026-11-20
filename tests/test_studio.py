@@ -2705,28 +2705,39 @@ def test_crop_rejects_truncated_frame() -> None:
 def test_mini_buttons_fit_their_glyph() -> None:
     """↑/↓ 这种小的方按钮，文字必须塞得进去。
 
-    默认 QPushButton 左右各有 14px padding，按钮被 setFixedSize 卡到 26px 时
-    文字会被完全挤掉，界面上只剩两个空框——用户根本看不出那是排序按钮。
-    所以这类按钮要用 #Mini 样式（padding: 0）。
+    真实故障：排序按钮用了 ↑/↓ 符号 + setFixedSize(26,26)，结果
+    ① 这两个字形在某些字体下渲染成空框，看不出是什么按钮；
+    ② 按钮又窄又贴着「＋ 添加」，用户点哪个都在增加。
+    现在改成文字「上移」「下移」并给足宽度。
     """
     pytest.importorskip("PySide6")
-    from PySide6.QtGui import QFontMetrics
     from PySide6.QtWidgets import QApplication, QPushButton
 
     QApplication.instance() or QApplication([])
-    from studio import themes
 
-    stylesheet = themes.stylesheet()
-    assert "QPushButton#Mini" in stylesheet, "少了 #Mini 样式，箭头按钮会变成空框"
-    # padding: 0 —— 留出边框的 2px 后，26px 宽度足够放一个箭头字形
+    from studio.model import Game, LaunchSetting
+    from studio.page_games import GamePage
 
-    # 真正建一个按钮，确认字形宽度放得下
-    button = QPushButton("↑")
-    button.setObjectName("Mini")
-    button.setFixedSize(26, 26)
-    metrics = QFontMetrics(button.font())
-    assert metrics.horizontalAdvance("↑") <= button.width() - 2, \
-        "箭头字形比按钮还宽，会显示成空框"
+    game = Game(key="t", name="T")
+    game.launch = LaunchSetting(slots=["A", "B", "C"])
+    page = GamePage()
+    page.bind([game])
+
+    texts = [b.text() for b in page.findChildren(QPushButton)]
+    # 不能再有裸符号按钮
+    assert "↑" not in texts and "↓" not in texts, texts
+    # 排序按钮必须是看得懂的文字，而且给足宽度
+    moves = [b for b in page.findChildren(QPushButton) if b.text() in ("上移", "下移")]
+    assert moves, "没找到上移/下移按钮"
+    for button in moves:
+        assert button.width() >= 40, f"{button.text()} 只有 {button.width()}px，会被挤成空框"
+
+    # 点了要真的换位置，不能变成"增加"
+    before = list(game.launch.slots)
+    downs = [b for b in moves if b.text() == "下移"]
+    page._move_slot(0, 1)
+    assert game.launch.slots == ["B", "A", "C"], game.launch.slots
+    assert len(game.launch.slots) == len(before), "上移/下移不能改变条数"
 
 
 def test_clear_layout_keeps_widgets_parented() -> None:
