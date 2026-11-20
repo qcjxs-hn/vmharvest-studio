@@ -177,6 +177,12 @@ QPushButton#Ghost:hover {{ background: {p['panel2']}; }}
 QPushButton#Danger {{ background: transparent; border: 1px solid {_alpha(p['red'], 0.55)};
                       color: {p['red']}; }}
 QPushButton#Danger:hover {{ background: {_alpha(p['red'], 0.12)}; }}
+/* 小的方按钮（↑ ↓ 这类单字钮）。默认 QPushButton 的左右 padding 有 14px，
+   宽度被 setFixedSize 卡到 26px 时文字会被挤掉，只剩个空框。 */
+QPushButton#Mini {{ background: transparent; border: 1px solid {p['line_hi']};
+                    padding: 0px; font-size: {r(13)}px; }}
+QPushButton#Mini:hover {{ background: {p['panel2']}; border-color: {p['accent2']}; }}
+QPushButton#Mini:disabled {{ color: {p['dim']}; border-color: {p['line']}; }}
 QPushButton#Chip {{
     background: {p['panel2']}; border: 1px solid {p['line']}; border-radius: {r(14)}px;
     padding: {r(5)}px {r(13)}px; color: {p['muted']};

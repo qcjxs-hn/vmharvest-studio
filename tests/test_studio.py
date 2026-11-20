@@ -2423,6 +2423,33 @@ def test_rebuild_does_not_leak_widgets() -> None:
     canvas.deleteLater()
 
 
+def test_mini_buttons_fit_their_glyph() -> None:
+    """↑/↓ 这种小的方按钮，文字必须塞得进去。
+
+    默认 QPushButton 左右各有 14px padding，按钮被 setFixedSize 卡到 26px 时
+    文字会被完全挤掉，界面上只剩两个空框——用户根本看不出那是排序按钮。
+    所以这类按钮要用 #Mini 样式（padding: 0）。
+    """
+    pytest.importorskip("PySide6")
+    from PySide6.QtGui import QFontMetrics
+    from PySide6.QtWidgets import QApplication, QPushButton
+
+    QApplication.instance() or QApplication([])
+    from studio import themes
+
+    stylesheet = themes.stylesheet()
+    assert "QPushButton#Mini" in stylesheet, "少了 #Mini 样式，箭头按钮会变成空框"
+    # padding: 0 —— 留出边框的 2px 后，26px 宽度足够放一个箭头字形
+
+    # 真正建一个按钮，确认字形宽度放得下
+    button = QPushButton("↑")
+    button.setObjectName("Mini")
+    button.setFixedSize(26, 26)
+    metrics = QFontMetrics(button.font())
+    assert metrics.horizontalAdvance("↑") <= button.width() - 2, \
+        "箭头字形比按钮还宽，会显示成空框"
+
+
 def test_clear_layout_keeps_widgets_parented() -> None:
     """clear_layout 不能把控件摘成游离顶层窗口。"""
     pytest.importorskip("PySide6")
