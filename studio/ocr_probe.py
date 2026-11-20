@@ -139,16 +139,66 @@ def read_region_text(data: bytes, width: int, height: int,
     多行会按阅读顺序拼起来（先上后下、同一行先左后右），
     拼的时候不加分隔符——脚本里的 ``text`` 是**包含匹配**，
     带换行/空格反而会让它在引擎里永远匹配不上。
+
+    ``data`` 是 **BGRA 原始像素**（``grab_client_bytes`` 的产物）。
+    如果手上已经是 PNG（比如从拾取器带回来的 QImage 编码出来的），
+    请用 :func:`read_png_region_text`，别把 PNG 往这里塞——
+    长度对不上会被当成"裁不出来"直接返回空串，看起来就像 OCR 认不出字。
     """
     png, _dx, _dy = crop_image_bytes(data, width, height, region)
     if not png:
         return ""
+    return _read_png_text(png, ocr)
+
+
+def read_png_region_text(png: bytes, region: Iterable[int] | None = None,
+                         ocr=None) -> str:
+    """从 **PNG 字节**里裁一块并把字读出来。
+
+    框选识别走这条：拾取器给回来的是一张已经编码好的 PNG，
+    再按截图坐标裁一次即可，不用（也不能）当成原始像素处理。
+    """
+    if not png:
+        return ""
+    if region:
+        png = _crop_png(png, region)
+        if not png:
+            return ""
+    return _read_png_text(png, ocr)
+
+
+def _crop_png(png: bytes, region: Iterable[int]) -> bytes:
+    """按 ``[左, 上, 右, 下]`` 裁一块 PNG，四周留 ``CROP_MARGIN`` 余量。"""
+    try:
+        from PIL import Image
+    except ImportError:
+        return png          # 没有 PIL 就整张丢给 OCR，靠它自己找回字
+    try:
+        left, top, right, bottom = (int(v) for v in region)
+    except (TypeError, ValueError):
+        return png
+    try:
+        image = Image.open(io.BytesIO(png)).convert("RGB")
+    except (ValueError, OSError):
+        return b""
+    width, height = image.size
+    box = (max(0, left - CROP_MARGIN), max(0, top - CROP_MARGIN),
+           min(width, right + CROP_MARGIN), min(height, bottom + CROP_MARGIN))
+    if box[2] <= box[0] or box[3] <= box[1]:
+        return b""
+    buffer = io.BytesIO()
+    _trimmed = image.crop(box)
+    _trimmed.save(buffer, "PNG")
+    return buffer.getvalue()
+
+
+def _read_png_text(png: bytes, ocr=None) -> str:
     if ocr is None:
         ocr = _service_ocr()
     if ocr is None:
         return ""
     try:
-        blocks = ocr.recognize(png, width, height)
+        blocks = ocr.recognize(png, 0, 0)
     except Exception:  # noqa: BLE001 —— OCR 挂了就当没读到
         return ""
     rows = [b for b in blocks if str(getattr(b, "text", "")).strip()]

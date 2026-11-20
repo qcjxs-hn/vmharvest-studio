@@ -1447,42 +1447,91 @@ def _region_row(dialog: QWidget, line: QLineEdit, game: Game,
     return holder
 
 
+def _region_to_shot(region, game, shot_w: int, shot_h: int) -> list[int]:
+    """把**游戏坐标**的框换算回**截图坐标**。
+
+    ``pick_region`` / ``Capture.to_game`` 交给外面的是游戏分辨率下的坐标
+    （因为 flow.json 里的 region 就是这个语义）。但框选识别要拿它去原始截图上
+    裁剪，截图尺寸往往和脚本声明的分辨率不一致（启动器 1920×1080 vs 脚本
+    1370×771），不换算就会裁到画面另一块，一个字都读不到。
+    """
+    gw = max(1, int(game.width))
+    gh = max(1, int(game.height))
+    if (gw, gh) == (shot_w, shot_h):
+        return [int(v) for v in region]
+    sx = shot_w / gw
+    sy = shot_h / gh
+    left = round(int(region[0]) * sx)
+    top = round(int(region[1]) * sy)
+    right = round(int(region[2]) * sx)
+    bottom = round(int(region[3]) * sy)
+    left = max(0, min(left, shot_w - 1))
+    top = max(0, min(top, shot_h - 1))
+    right = max(left + 1, min(right, shot_w))
+    bottom = max(top + 1, min(bottom, shot_h))
+    return [left, top, right, bottom]
+
+
 def _ocr_region_text(game, dialog: QWidget | None = None) -> tuple[str, str]:
     """框一块画面 → OCR 读出里面的字。
 
-    返回 ``(文字, 失败原因)``。成功时原因为空串；用户取消时两者都为空。
-    把"为什么没读到"分清楚很重要——之前一律弹"框歪了"，可实际最常见的
-    原因是**游戏窗口根本没开**，用户按提示去重框怎么框都没用。
+    返回 ``(文字, 失败原因)``。成功时原因为空；用户取消时两者都为空。
 
-    跟 :func:`_region_row` 的区别是那边填的是坐标，这边填的是**文字**。
+    两个曾经踩过的坑：
 
-    ``allow_launcher=True``：框选识别**必须**包含启动器窗口。
-    用户点这个按钮时游戏多半还没启动，要框的正是启动器上的「开始游戏」。
+    1. **必须用拾取器自己的那张截图去裁剪**。事后再截一次游戏窗口不可靠：
+       拾取器是置顶全屏窗口，一关 studio 主窗口就恢复显示，这时 BitBlt
+       可能截到没刷新的画面。``pick_region_with_image`` 直接把那张图带回来。
+    2. **框的坐标要用截图坐标**，不是换算后的游戏坐标。脚本写 1370×771、
+       窗口实际 1920×1080 时，游戏坐标 y≈615 拿去裁 1080 高的图，裁到的是
+       画面中间那块空白——一个字都认不出来。``region_shot`` 就是这个。
     """
-    from .picker import find_game_window, grab_client_bytes, pick_region
+    from .picker import find_game_window, pick_region_with_image
 
     hwnd = find_game_window(game.name, allow_launcher=True)
     if not hwnd:
         return "", (f"没找到「{game.name}」的游戏窗口，也没找到它的启动器窗口。\n"
                     f"先把游戏或启动器打开，再点框选识别。")
-    grabbed = grab_client_bytes(hwnd)
-    if grabbed is None:
-        return "", "找到了窗口，但截不到画面（可能被独占全屏挡住或窗口正在切换）。再点一次试试。"
-    data, width, height = grabbed
-    region = pick_region(int(game.width), int(game.height), hide_widget=None,
-                         window_title=game.name, allow_launcher=True)
-    if region is None:
-        return "", ""          # 用户按了取消
-    from .ocr_probe import crop_image_bytes, read_region_text
 
-    text = read_region_text(data, width, height, region)
+    snap = pick_region_with_image(int(game.width), int(game.height),
+                                  window_title=game.name, allow_launcher=True)
+    if snap is None:
+        # 用户取消，或者截图失败。两种都不该弹窗（截图失败极少见）
+        return "", ""
+
+    from .ocr_probe import read_png_region_text
+
+    png = _image_to_png(snap.image)
+    if not png:
+        return "", "拿到的截图是空的，再点一次试试。"
+    # 注意：这里给的是 **PNG**，所以用 read_png_region_text。
+    # 把 PNG 塞进 read_region_text（它要的是 BGRA 原始像素）会长度对不上，
+    # 直接返回空串，表现出来就是"随便框哪都认不出字"。
+    text = read_png_region_text(png, snap.shot_region)
     if not text:
         return "", ("框里没认出字。\n"
                     "• 框太小或框歪了（把整行字都框进去，宽一点没关系）\n"
                     "• OCR 服务没开（「设置」页里配的地址）\n"
                     "• 那块本来就没什么字")
     return text, ""
-    return read_region_text(data, width, height, region)
+
+
+def _image_to_png(image) -> bytes:
+    """把 QImage 编成 PNG 字节——OCR 服务只吃图片字节。"""
+    if image is None or image.isNull():
+        return b""
+    try:
+        from PySide6.QtCore import QBuffer, QByteArray
+    except ImportError:
+        return b""
+    array = QByteArray()
+    buffer = QBuffer(array)
+    buffer.open(QBuffer.WriteOnly)
+    try:
+        image.save(buffer, "PNG")
+        return bytes(array.data())
+    finally:
+        buffer.close()
 
 
 def _text_with_ocr_row(dialog: QWidget, line: QLineEdit, game_of) -> QWidget:

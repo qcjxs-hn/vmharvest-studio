@@ -338,6 +338,8 @@ class RegionPicker(QDialog):
         self._start: QPoint | None = None
         self._current: QPoint | None = None
         self._result: list[int] | None = None
+        #: 同一块框在**截图**上的坐标。框选识别拿它去裁原图，不能用换算后的。
+        self._result_shot: list[int] | None = None
         #: 取点模式下单击得到的点（已换算成游戏坐标）
         self._point: tuple[int, int] | None = None
         #: _place_buttons 的重入保险，见该方法说明
@@ -557,6 +559,9 @@ class RegionPicker(QDialog):
             self.update()
             return
         self._result = self.capture.to_game(rect)
+        self._result_shot = [rect.left(), rect.top(),
+                             rect.left() + rect.width(),
+                             rect.top() + rect.height()]
         self.accept()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
@@ -567,6 +572,14 @@ class RegionPicker(QDialog):
 
     def region(self) -> list[int] | None:
         return self._result
+
+    def region_shot(self) -> list[int] | None:
+        """拖出来的框在**截图**上的坐标（不是换算后的游戏坐标）。
+
+        框选识别要用这个：它拿同一张截图去裁剪，坐标必须是那张图的。
+        用 ``to_game`` 的结果去裁原图，分辨率不一致时会裁到画面另一块。
+        """
+        return self._result_shot
 
 
 def _alive(obj) -> bool:
@@ -664,6 +677,57 @@ def pick_region(game_width: int, game_height: int,
                         hide_widget.setEnabled(True)
             except RuntimeError:
                 pass
+
+
+class PickSnapshot:
+    """框选结果：截图本体 + 框在截图上的坐标。
+
+    框选识别必须拿**同一张图**去裁剪。事后再截一次游戏窗口不可靠——
+    拾取器是置顶全屏窗口，它一关，studio 主窗口立刻恢复显示，
+    这时 BitBlt 截到的可能是还没刷新或压着别的窗口的画面。
+    """
+
+    __slots__ = ("image", "shot_region", "game_key")
+
+    def __init__(self, image, shot_region, game_key=""):
+        self.image = image
+        self.shot_region = shot_region
+        self.game_key = game_key
+
+
+def pick_region_with_image(game_width: int, game_height: int,
+                           window_title: str = "",
+                           delay_ms: int = 320,
+                           allow_launcher: bool = False) -> "PickSnapshot | None":
+    """截图 → 框选 → 返回 ``(截图, 框在截图上的坐标)``，给 OCR 用。
+
+    跟 :func:`pick_region` 走同一条流程，区别是保留截图本身，
+    并把框换算成**截图坐标**（``region_shot``）而不是游戏坐标。
+    用户取消返回 ``None``。
+    """
+    from PySide6.QtCore import QEventLoop
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    if app is None:
+        return None
+    picker: RegionPicker | None = None
+    try:
+        capture = _capture_blocking(game_width, game_height, window_title,
+                                    max(0, delay_ms),
+                                    allow_launcher=allow_launcher)
+        if not isinstance(capture, Capture):
+            return None
+        picker = RegionPicker(capture, None)
+        if not picker.exec():
+            return None
+        box = picker.region_shot()
+        if box is None:
+            return None
+        return PickSnapshot(capture.image, box, window_title)
+    finally:
+        if picker is not None:
+            picker.deleteLater()
 
 
 def pick_point(game_width: int, game_height: int,

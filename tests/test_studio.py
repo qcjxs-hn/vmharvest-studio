@@ -2427,6 +2427,115 @@ def test_rebuild_does_not_leak_widgets() -> None:
     canvas.deleteLater()
 
 
+def test_read_png_region_text_crops_and_ocrs() -> None:
+    """框选识别传的是 PNG，必须用 read_png_region_text。
+
+    真实故障：把 PNG 塞进 read_region_text（它要 BGRA 原始像素）时，
+    ``crop_image_bytes`` 发现长度不够直接返回 b""，于是不管框哪都"没读到字"，
+    看起来像 OCR 坏了——其实 OCR 一点问题没有。
+    """
+    pytest.importorskip("PIL")
+    from PIL import Image, ImageDraw
+
+    from studio.ocr_probe import read_png_region_text, read_region_text
+
+    # 造一张图，右上角画点东西当"文字区"
+    image = Image.new("RGB", (200, 100), (20, 20, 24))
+    ImageDraw.Draw(image).rectangle([120, 20, 180, 60], fill=(240, 240, 240))
+    buffer = __import__("io").BytesIO()
+    image.save(buffer, "PNG")
+    png = buffer.getvalue()
+
+    class _Block:
+        text = "1号客户端"
+        left, top, right, bottom = 0, 0, 10, 10
+        score = 0.99
+
+    class FakeOcr:
+        def __init__(self):
+            self.got = []
+
+        def recognize(self, data, width=0, height=0):
+            self.got.append((len(data), width, height))
+            return [_Block()]
+
+    ocr = FakeOcr()
+    got = read_png_region_text(png, [100, 10, 190, 70], ocr=ocr)
+    assert got, "PNG 路径裁完应该交给 OCR"
+    # 交给 OCR 的必须是**裁过**的图，不是原图
+    assert ocr.got and ocr.got[0][0] < len(png), ocr.got
+
+    # 空 PNG -> 空串，不抛
+    assert read_png_region_text(b"", [0, 0, 10, 10], ocr=ocr) == ""
+    # 把 PNG 当原始像素喂给 read_region_text 会拿不到图（这正是当初的 bug）
+    assert read_region_text(png, 200, 100, [100, 10, 190, 70], ocr=ocr) == ""
+
+
+def test_ocr_pick_uses_snapshot_image() -> None:
+    """框选识别必须用拾取器带回来的那张图，不能事后再截一次。"""
+    import inspect
+
+    from studio import dialogs, picker
+
+    assert hasattr(picker, "pick_region_with_image"), \
+        "少了 pick_region_with_image，框选识别只能事后重截（会截到没刷新的画面）"
+    snapshot = inspect.signature(picker.pick_region_with_image)
+    assert "allow_launcher" in snapshot.parameters
+
+    source = inspect.getsource(dialogs._ocr_region_text)
+    assert "pick_region_with_image" in source, "没用快照，又回去重截图了"
+    assert "read_png_region_text" in source, \
+        "PNG 必须走 read_png_region_text，塞给 read_region_text 会永远读不到"
+
+
+def test_region_shot_is_capture_coordinates() -> None:
+    """拾取器要能给出「框在截图上」的坐标，不能只有换算后的游戏坐标。
+
+    脚本写 1370×771、窗口实际 1920×1080 时，游戏坐标拿去裁截图会裁到别处。
+    """
+    from studio import picker
+
+    region_picker_cls = picker.RegionPicker
+    assert hasattr(region_picker_cls, "region_shot"), \
+        "RegionPicker 少了 region_shot()"
+
+
+def test_region_to_shot_undoes_resolution_scaling() -> None:
+    """框选返回的是**游戏坐标**，拿去裁**原始截图**之前必须反换算。
+
+    真实故障：脚本写 1370×771，启动器窗口实际 1920×1080。用户在截图上框住
+    「1号客户端」（约 y=861），拾取器按比例换算出游戏坐标 y≈615，再拿 615
+    去 1080 高的截图里裁 —— 裁到的是画面中间那块空白，一个字都读不出来。
+    """
+    from studio.dialogs import _region_to_shot
+    from studio.model import Game
+
+    game = Game(key="g", name="G", width=1370, height=771)
+    shot_w, shot_h = 1920, 1080
+
+    # 游戏坐标 -> 截图坐标，要能还原成原来的框
+    shot_box = [1385, 855, 1545, 905]
+    sx, sy = game.width / shot_w, game.height / shot_h
+    game_box = [round(shot_box[0] * sx), round(shot_box[1] * sy),
+                round(shot_box[2] * sx), round(shot_box[3] * sy)]
+    assert game_box == [988, 610, 1102, 646], game_box
+
+    back = _region_to_shot(game_box, game, shot_w, shot_h)
+    assert back == [1385, 854, 1544, 905], back
+    # 还原后的框必须落在用户框的那块附近（±2px）
+    for got, want in zip(back, shot_box):
+        assert abs(got - want) <= 2, (back, shot_box)
+
+    # 尺寸一致时不换算，原样返回
+    same = [10, 20, 30, 40]
+    assert _region_to_shot(same, game, 1370, 771) == same
+
+    # 结果必须夹在画面内且非空
+    wild = _region_to_shot([9999, 9999, 9999, 9999], game, shot_w, shot_h)
+    assert 0 <= wild[0] < wild[2] <= shot_w
+    assert 0 <= wild[1] < wild[3] <= shot_h
+
+
 def test_find_game_window_can_include_launcher() -> None:
     """框选识别必须能截到启动器窗口。
 
