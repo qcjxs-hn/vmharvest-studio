@@ -270,13 +270,16 @@ schema / game / keymap / advance / dismiss / account / login /
 blocks / flows / flow / fragments
 ```
 
+`game` 段里有个 ``dispatcher_game_id``（游戏信息页「调度器 game_id」），见下一节。
+
 示例（节选）：
 
 ```json
 {
   "schema": 2,
   "game": { "key": "mhxzx", "name": "梦幻新诛仙：轻享",
-            "package": "com.pwrd.mzlite.laohu", "width": 720, "height": 1280 },
+            "package": "com.pwrd.mzlite.laohu", "width": 720, "height": 1280,
+            "dispatcher_game_id": 9004 },
   "keymap": { "bag_entry": [672, 474] },
   "blocks": {
     "open_menu": { "label": "打开主菜单",
@@ -292,6 +295,25 @@ blocks / flows / flow / fragments
   "fragments": { "core": ["open_bag", "back_to_main", "open_pets", "back_to_main"] }
 }
 ```
+
+## 调度器 game_id（2026-11-19）
+
+「游戏信息」页的 **调度器 game_id**（如 `9005`）会写进 `flow.json` 的
+`game.dispatcher_game_id`。
+
+为什么需要它：采集端是按**数字 game_id** 接单的（调度器派 `9005` 这种），
+而脚本服务器按 `key`（`fengyan`）分目录。两边原本靠采集端一张**写死的映射表**
+对齐，于是调度器一加新游戏、采集端就得改代码重新打包；更麻烦的是装在远程机上
+时，采集端拉不到调度器游戏表就完全认不出这些脚本。
+
+写进脚本后，采集端读 `flow.json` 就知道自己是哪个游戏——**远程机零配置**。
+建议每个游戏都填上。不填也能跑（采集端会按游戏名猜，再用内置表兜底），
+但发布结果里会提醒一句。
+
+可信度顺序（采集端）：脚本自带编号 → 中文名与调度器一致 → 内置表 → 界面手工填。
+
+注意名字常常对不上，所以别指望名字兜底：脚本叫「梦幻新诛仙：轻享」，
+调度器叫「梦幻新诛仙」。这类情况只有编号能救。
 
 ## 验证（都跑过）
 
