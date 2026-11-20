@@ -81,11 +81,13 @@ releases/<game_key>/<version>/
     { "match": { "by": "ocr", "text": "重新登录" }, "press": "esc" }
   ],
   "failure": {
-    "abort_after": 2,
-    "relaunch": true,
-    "relaunch_rounds": 1,
-    "guard": { "blank": true, "frozen": true },
-    "frozen_frames": 3
+    "rules": [
+      { "when": "text",        "text": "重新连接", "action": "relaunch", "rounds": 1 },
+      { "when": "fail_streak", "count": 2,         "action": "relaunch", "rounds": 1 },
+      { "when": "text",        "text": "连接失败", "action": "retry" },
+      { "when": "frozen",      "frames": 5,        "action": "wait", "seconds": 30 },
+      { "when": "blank",                            "action": "stop" }
+    ]
   }
 }
 ```
@@ -113,29 +115,83 @@ releases/<game_key>/<version>/
 > **四种写法实测全部解析失败**。这份文档与 `rules._parse_dismiss` 不一致，
 > 请一并订正（见 §6）。
 
-### 2.3 `failure` —— 突发失败策略
+### 2.3 `failure` —— 突发失败规则（**列表，不是固定开关**）
 
 与 `steps[].on_missing` 不是一回事：那是**某一步**找不到怎么办，
-这里管**整条流程连着崩**和**采集前画面自检**。
+这里是采集时整体出岔子怎么兜底。
 
-| 键 | 类型 | 含义 | 缺省 |
+**规则是一个列表，按顺序试，第一条命中的执行**——跟 `flows` / `blocks` 一个路子。
+想加几条加几条，不限于固定几种情况。
+
+```json
+"failure": {
+  "rules": [
+    { "when": "text",        "text": "重新连接",  "action": "relaunch", "rounds": 1 },
+    { "when": "fail_streak", "count": 2,          "action": "relaunch", "rounds": 1 },
+    { "when": "text",        "text": "连接失败",  "action": "retry" },
+    { "when": "frozen",      "frames": 5,         "action": "wait", "seconds": 30 },
+    { "when": "blank",                            "action": "stop" }
+  ]
+}
+```
+
+#### `when` —— 什么情况（六种，全部要支持）
+
+| 值 | 含义 | 附加参数 | 判定建议 |
 |---|---|---|---|
-| `abort_after` | int | 连续这么多步失败就认定整条流崩了；`0`/缺省 = 不启用 | 0 |
-| `relaunch` | bool | 崩了先回桌面重新拉起游戏再重跑 | false |
-| `relaunch_rounds` | int | 最多重来几轮（≥1） | 1 |
-| `guard.blank` | bool | 采集前自检：整屏几乎全黑/全白 → 判定挂死，停下报原因 | false |
-| `guard.frozen` | bool | 采集前自检：连拍 N 张一模一样 → 判定卡住 | false |
-| `guard.empty_ocr` | bool | 采集前自检：整张图一个字都认不出 | false |
-| `frozen_frames` | int | 上面 `frozen` 的 N（≥2） | 3 |
+| `text` | 屏幕上出现某段文字 | `text`（必填，包含匹配） | 对当前帧 OCR 结果做包含匹配 |
+| `fail_streak` | 连续 N 步都没成功 | `count`（≥1，默认 2） | **连续**计数，任何一步成功就清零 |
+| `frozen` | 画面一直没变（卡加载） | `frames`（≥2，默认 3） | 连拍 N 帧 PNG 哈希全相同 |
+| `blank` | 全黑或全白（游戏挂了） | — | 整屏亮度极差很小 / 近乎单色 |
+| `timeout` | 某一步超时 | — | 沿现有 `Step.timeout` 的超时点 |
+| `empty_ocr` | OCR 认不出任何字 | — | 整帧 OCR 结果为空 |
 
-**语义要求**
+#### `action` —— 就干什么（六种，全部要支持）
 
-- `abort_after`：**连续**失败计数，任何一步成功就清零。
-- `relaunch`：重新拉起走**已有的启动流程**（`windowdevice.py` 的 launch 路径），
-  失败就放弃并上报，不要无限重试。轮次用完仍失败 → 任务失败。
-- `guard.*`：在**真正采集之前**跑，命中就**不录图**，直接把原因写进任务结果/日志。
-  这三个检查是"别浪费一轮采集录一堆废图"，不是致命错误，要能区分「跳过这次」和「报故障」。
-- `empty_ocr` 默认关闭是有原因的：**纯画面页**（没有文字的场景）也会命中，只有用户显式打开才起作用。
+| 值 | 含义 | 附加参数 |
+|---|---|---|
+| `relaunch` | 回桌面重新启动游戏，再重跑 | `rounds`（≥1，默认 1） |
+| `retry` | 重试当前这一步 | — |
+| `skip` | 跳过这一步继续 | — |
+| `dismiss` | 关掉弹窗再试 | `press`（默认 `"esc"`，同 `dismiss` 的按键写法） |
+| `stop` | 停下来报警，等人看 | — |
+| `wait` | 等一会儿再试 | `seconds`（默认 10） |
+
+#### 语义要求
+
+- **按顺序**试，**第一条命中就执行，不继续往下匹配**（跟 `dismiss` 一致）。
+  所以通用的、温柔的放后面，狠的放前面也行——顺序由用户排。
+- `wait` / `retry` 要**有次数上限**，别把 `wait → 还是卡 → wait` 变成死循环。
+  建议沿用 `MAX_DISMISS` 那种常量思路，给每条规则一个 `max_hits`。
+- `relaunch` 走**已有的启动流程**（`windowdevice.py` 的 launch 路径），
+  用完 `rounds` 仍失败 → 任务失败并上报，不要无限重试。
+- `stop` 要能区分于普通失败：结果里写明**是哪条规则**命中的（`when` + 描述），
+  否则用户看到"失败了"不知道为什么。
+- `empty_ocr` 当触发条件要小心：**纯画面页**（没有文字的场景）天然命中，
+  所以 studio 不默认加这条；引擎侧按规则执行即可，不要自己判断"该不该"。
+- 规则里的 `text` 同样是**包含匹配**，别要求完全相等。
+
+#### 兼容
+
+老配置（studio 第一版）是这几个固定字段，**必须能读**：
+
+```json
+{ "abort_after": 2, "relaunch": true, "relaunch_rounds": 3,
+  "guard": { "blank": true, "frozen": true }, "frozen_frames": 5 }
+```
+
+等价于：
+
+```json
+{ "rules": [
+  { "when": "fail_streak", "count": 2, "action": "relaunch", "rounds": 3 },
+  { "when": "blank",  "action": "stop" },
+  { "when": "frozen", "frames": 5, "action": "stop" }
+] }
+```
+
+studio 读的时候已经自动做这个转换了（`model._legacy_rules`），
+所以**磁盘上的老数据不会丢**；采集端如果自己也要读老文件，照这个规则翻。
 
 ---
 
@@ -272,8 +328,11 @@ studio 目前按"实现"这一侧生成数据。
       **确认整份 flow 会不会挂**；如果会挂，说明这里是硬失败点，要在加载阶段兜住并跳过这条规则。
 - [ ] `launch.json` 覆盖 `launch_buttons` 后，启动器点的是对的按钮（换一种叫法如「进入江湖」也能命中）。
 - [ ] `launch.json` 里**不含** `game_exe`/`launcher`，且本机路径没有被覆盖。
-- [ ] `guard.blank` 打开时，对着黑屏跑一次 → 不产生截图，结果里写明原因。
-- [ ] `abort_after: 2` 时，连续两步失败 → 停下并按 `relaunch` 重新拉起（`relaunch_rounds` 上限生效）。
+- [ ] `when: blank` 的规则命中时，对着黑屏跑一次 → 不产生截图，结果里写明是哪条规则命中的。
+- [ ] `when: fail_streak, count: 2` + `action: relaunch` → 连续两步失败后重新拉起，`rounds` 上限生效。
+- [ ] `when: frozen, frames: 5` + `action: wait, seconds: 30` → 卡加载会等，且**不会无限等**。
+- [ ] 规则列表**按顺序**匹配，第一条命中就执行（后面的不再试）。
+- [ ] 六种 `when` × 六种 `action` 组合都至少跑通一次，没有哪一种被静默忽略。
 - [ ] 老版本 exe 读新的 `flow.json`（含未知 `failure` 段）**不报错**。
       （引擎侧已实测通过：`parse_game_flow` 对顶层未知段宽容，见 §5。）
 

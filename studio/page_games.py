@@ -9,8 +9,9 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFrame, QGridL
                                QScrollArea, QSpinBox, QStackedWidget, QVBoxLayout, QWidget)
 
 from . import themes
-from .model import (FailureSetting, Game, LaunchSetting, Match, new_id, now_iso,
-                    slugify, unique_key)
+from .model import (FAILURE_ACTION_LABELS, FAILURE_ACTIONS, FAILURE_TRIGGER_LABELS,
+                    FAILURE_TRIGGERS, FailureRule, FailureSetting, Game, LaunchSetting,
+                    Match, new_id, now_iso, slugify, unique_key)
 from .themes import icon
 from .widgets import (Card, clear_layout, EmptyState, hbox, PageHeader, Pill,
                       SafeComboBox, SafeSpinBox, Separator)
@@ -32,6 +33,15 @@ def _hint_label(text: str) -> QLabel:
     label.setObjectName("Dim")
     label.setWordWrap(True)
     return label
+
+
+#: 突发失败的常用规则，一键加。只是起手式，加完可以再改。
+FAILURE_PRESETS = (
+    ("卡加载就等", FailureRule(when="frozen", frames=5, action="wait", seconds=30)),
+    ("黑屏就停", FailureRule(when="blank", action="stop")),
+    ("掉线重进", FailureRule(when="text", text="连接失败", action="relaunch")),
+    ("连挂两步停", FailureRule(when="fail_streak", count=2, action="stop")),
+)
 
 
 def _dismiss_action_label(entry: dict) -> str:
@@ -372,76 +382,58 @@ class GamePage(QWidget):
         dis.add_layout(preset_row)
         dis.add_layout(dis_add)
 
-        # 突发失败策略：整条流连着崩、画面异常时怎么兜底。
-        # 跟单步 on_missing 是两回事——那是某一步找不到，这里是整条流崩了。
+        # 突发失败策略：一串「什么情况 → 就干什么」的规则，按顺序试。
+        # 跟单步 on_missing 是两回事——那是某一步找不到，这里是采集整体出岔子。
         dis.add(Separator())
         fail_title = QLabel("采集时突发失败怎么办")
         fail_title.setStyleSheet("font-weight: 600;")
         dis.add(fail_title)
-        fail_hint = QLabel(
-            "单独存一份 failure.json，推送时跟流程一起发，采集端优先读它——"
-            "改弹窗/兜底不用重发整个流程，flow.json 里也照带一份给老版本用。")
-        fail_hint.setObjectName("Dim")
-        fail_hint.setWordWrap(True)
-        dis.add(fail_hint)
+        dis.add(_hint_label(
+            "跟流程一样是个列表：从上往下试，第一条命中的执行。想加几条加几条——"
+            "卡加载、掉线、黑屏、连续失败，各写一条。"
+            "单独存一份 failure.json，改它不用重发整个流程。"))
+        self.rule_host = QWidget()
+        self.rule_layout = QVBoxLayout(self.rule_host)
+        self.rule_layout.setContentsMargins(0, 0, 0, 0)
+        self.rule_layout.setSpacing(6)
+        dis.add(self.rule_host)
 
-        fail_row = QHBoxLayout()
-        fail_row.setSpacing(8)
-        self.chk_abort = QCheckBox("整条流连续失败就停")
-        self.spin_abort = SafeSpinBox()
-        self.spin_abort.setRange(1, 10)
-        self.spin_abort.setValue(2)
-        self.spin_abort.setFixedWidth(60)
-        self.chk_relaunch = QCheckBox("先回桌面重进游戏再重跑")
-        self.spin_relaunch = SafeSpinBox()
-        self.spin_relaunch.setRange(1, 5)
-        self.spin_relaunch.setValue(1)
-        self.spin_relaunch.setFixedWidth(60)
-        fail_row.addWidget(self.chk_abort)
-        fail_row.addWidget(QLabel("连挂"))
-        fail_row.addWidget(self.spin_abort)
-        fail_row.addWidget(QLabel("步"))
-        fail_row.addSpacing(12)
-        fail_row.addWidget(self.chk_relaunch)
-        fail_row.addWidget(QLabel("最多重来"))
-        fail_row.addWidget(self.spin_relaunch)
-        fail_row.addWidget(QLabel("轮"))
-        fail_row.addStretch(1)
-        dis.add_layout(fail_row)
+        rule_add = QGridLayout()
+        rule_add.setHorizontalSpacing(8)
+        rule_add.setVerticalSpacing(6)
+        self.rule_when = SafeComboBox()
+        for key in FAILURE_TRIGGERS:
+            self.rule_when.addItem(FAILURE_TRIGGER_LABELS[key], key)
+        self.rule_arg = QLineEdit()
+        self.rule_arg.setPlaceholderText("要认的文字，如「连接失败」「服务器维护」")
+        self.rule_action = SafeComboBox()
+        for key in FAILURE_ACTIONS:
+            self.rule_action.addItem(FAILURE_ACTION_LABELS[key], key)
+        btn_rule_add = QPushButton("＋ 添加规则")
+        btn_rule_add.clicked.connect(self._add_rule)
+        rule_add.addWidget(self.rule_when, 0, 0)
+        rule_add.addWidget(self.rule_arg, 0, 1)
+        rule_add.addWidget(self.rule_action, 0, 2)
+        rule_add.addWidget(btn_rule_add, 0, 3)
+        rule_add.setColumnStretch(1, 1)
+        dis.add_layout(rule_add)
+        self.rule_when.currentIndexChanged.connect(self._sync_rule_arg)
+        self._sync_rule_arg()
 
-        guard_row = QHBoxLayout()
-        guard_row.setSpacing(8)
-        guard_hint = QLabel("采集前自检：")
-        guard_hint.setObjectName("Muted")
-        guard_row.addWidget(guard_hint)
-        self.chk_guard_blank = QCheckBox("黑屏")
-        self.chk_guard_blank.setToolTip("整屏几乎全黑或全白：游戏挂了/没渲染，先停了报出来，别录一堆废图")
-        self.chk_guard_frozen = QCheckBox("画面卡住")
-        self.chk_guard_frozen.setToolTip("连拍多张一模一样：卡在加载或卡死，先停了报出来")
-        self.spin_frozen = SafeSpinBox()
-        self.spin_frozen.setRange(2, 20)
-        self.spin_frozen.setValue(3)
-        self.spin_frozen.setFixedWidth(60)
-        self.chk_guard_empty = QCheckBox("OCR 一个字都认不出")
-        self.chk_guard_empty.setToolTip(
-            "整张图没有识别到任何文字：多半是分辨率不对或被遮挡。\n"
-            "注意：纯画面页（没有文字的场景）也会命中，按需开")
-        guard_row.addWidget(self.chk_guard_blank)
-        guard_row.addWidget(self.chk_guard_frozen)
-        guard_row.addWidget(QLabel("连拍"))
-        guard_row.addWidget(self.spin_frozen)
-        guard_row.addWidget(QLabel("张一样"))
-        guard_row.addWidget(self.chk_guard_empty)
-        guard_row.addStretch(1)
-        dis.add_layout(guard_row)
+        preset_rules = QHBoxLayout()
+        preset_rules.setSpacing(6)
+        lbl = QLabel("常用一键加：")
+        lbl.setObjectName("Muted")
+        preset_rules.addWidget(lbl)
+        for caption, rule in FAILURE_PRESETS:
+            btn = QPushButton(caption)
+            btn.setObjectName("Ghost")
+            btn.setFixedHeight(26)
+            btn.clicked.connect(lambda _c=False, r=rule: self._preset_rule(r))
+            preset_rules.addWidget(btn)
+        preset_rules.addStretch(1)
+        dis.add_layout(preset_rules)
         self.detail_layout.addWidget(dis)
-        # 信号在卡片建好之后再接：_build_detail 里上面那段是「游戏信息」，
-        # 失败策略的控件到这里才存在
-        for check in (self.chk_abort, self.chk_relaunch, self.chk_guard_blank,
-                      self.chk_guard_frozen, self.chk_guard_empty):
-            check.toggled.connect(self._apply_failure)
-        for spin in (self.spin_abort, self.spin_relaunch, self.spin_frozen):
-            spin.valueChanged.connect(self._apply_failure)
 
         # 启动方式：按游戏记一份，推 launch.json 热更，**不写进 flow.json**
         launch = Card("启动方式",
@@ -587,11 +579,9 @@ class GamePage(QWidget):
     def _set_enabled(self, value: bool) -> None:
         for widget in (self.f_name, self.f_key, self.f_package, self.f_activity,
                        self.f_w, self.f_h, self.f_icon, self.f_note, self.f_servers,
-                       self.f_game_id, self.dis_text, self.dis_act, self.f_buttons):
-            widget.setEnabled(value)
-        for widget in (self.chk_abort, self.chk_relaunch, self.chk_guard_blank,
-                       self.chk_guard_frozen, self.chk_guard_empty,
-                       self.chk_click_launcher, self.chk_prefer_launcher):
+                       self.f_game_id, self.dis_text, self.dis_act, self.f_buttons,
+                       self.f_client, self.rule_when, self.rule_arg, self.rule_action,
+                       self.chk_click_launcher, self.chk_prefer_launcher, self.chk_check):
             widget.setEnabled(value)
         self.btn_del.setEnabled(value)
         self.btn_dup.setEnabled(value)
@@ -786,46 +776,122 @@ class GamePage(QWidget):
         self.changed.emit()
 
     # ------------------------------------------------------------------
-    # 突发失败策略（game.failure）
+    # 突发失败策略（game.failure）：一串「什么情况 → 就干什么」的规则
     # ------------------------------------------------------------------
     def _load_failure(self, game: Game) -> None:
-        failure = game.failure or FailureSetting()
-        self._loading = True
-        try:
-            self.chk_abort.setChecked(failure.abort_after > 0)
-            self.spin_abort.setValue(max(1, failure.abort_after or 2))
-            self.chk_relaunch.setChecked(failure.relaunch)
-            self.spin_relaunch.setValue(max(1, failure.relaunch_rounds))
-            self.chk_guard_blank.setChecked(failure.guard_blank)
-            self.chk_guard_frozen.setChecked(failure.guard_frozen)
-            self.spin_frozen.setValue(max(2, failure.frozen_frames))
-            self.chk_guard_empty.setChecked(failure.guard_empty_ocr)
-        finally:
-            self._loading = False
-        self._sync_failure_enabled()
+        self._rebuild_rules()
 
-    def _sync_failure_enabled(self) -> None:
-        abort = self.chk_abort.isChecked()
-        self.spin_abort.setEnabled(abort)
-        self.chk_relaunch.setEnabled(abort)
-        self.spin_relaunch.setEnabled(abort and self.chk_relaunch.isChecked())
-        self.spin_frozen.setEnabled(self.chk_guard_frozen.isChecked())
+    def _sync_rule_arg(self) -> None:
+        """只有「屏幕上有某段字」这条规则需要填文字。"""
+        is_text = self.rule_when.currentData() == "text"
+        self.rule_arg.setVisible(is_text)
+        self.rule_arg.setEnabled(is_text)
 
-    def _apply_failure(self) -> None:
-        if self._loading or self.current is None:
-            return
+    def _rebuild_rules(self) -> None:
+        clear_layout(self.rule_layout)
         game = self.current
-        self._sync_failure_enabled()
-        game.failure = FailureSetting(
-            abort_after=self.spin_abort.value() if self.chk_abort.isChecked() else 0,
-            relaunch=self.chk_relaunch.isChecked(),
-            relaunch_rounds=self.spin_relaunch.value(),
-            guard_blank=self.chk_guard_blank.isChecked(),
-            guard_frozen=self.chk_guard_frozen.isChecked(),
-            guard_empty_ocr=self.chk_guard_empty.isChecked(),
-            frozen_frames=self.spin_frozen.value(),
-        )
-        game.updated = now_iso()
+        if game is None:
+            return
+        rules = game.failure.rules if game.failure is not None else []
+        if not rules:
+            self.rule_layout.addWidget(_hint_label(
+                "还没配规则：卡加载、掉线、黑屏出现时不会有任何兜底，"
+                "会一路失败到超时。"))
+            return
+        for index, rule in enumerate(rules):
+            self.rule_layout.addWidget(self._rule_row(index, rule))
+
+    def _rule_row(self, index: int, rule: FailureRule) -> QWidget:
+        row = QWidget()
+        line = QHBoxLayout(row)
+        line.setContentsMargins(10, 6, 10, 6)
+        line.setSpacing(8)
+        num = QLabel(f"{index + 1}")
+        num.setObjectName("Dim")
+        line.addWidget(num)
+        text = QLabel(rule.summary())
+        text.setWordWrap(True)
+        line.addWidget(text, 1)
+        up = QPushButton("↑")
+        up.setObjectName("Ghost")
+        up.setFixedSize(26, 26)
+        up.setEnabled(index > 0)
+        up.clicked.connect(lambda _c=False, i=index: self._move_rule(i, -1))
+        line.addWidget(up)
+        down = QPushButton("↓")
+        down.setObjectName("Ghost")
+        down.setFixedSize(26, 26)
+        down.setEnabled(index < len(self.current.failure.rules) - 1)
+        down.clicked.connect(lambda _c=False, i=index: self._move_rule(i, 1))
+        line.addWidget(down)
+        btn = QPushButton("移除")
+        btn.setObjectName("Ghost")
+        btn.setFixedHeight(26)
+        btn.clicked.connect(lambda _c=False, i=index: self._remove_rule(i))
+        line.addWidget(btn)
+        row.setStyleSheet("background: rgba(255,255,255,0.04); border-radius: 8px;")
+        return row
+
+    def _ensure_failure(self) -> FailureSetting:
+        game = self.current
+        if game.failure is None:
+            game.failure = FailureSetting()
+        return game.failure
+
+    def _append_rule(self, rule: FailureRule) -> None:
+        if self.current is None:
+            return
+        self._ensure_failure().rules.append(rule)
+        self.current.updated = now_iso()
+        self._rebuild_rules()
+        self.changed.emit()
+
+    def _add_rule(self) -> None:
+        if self.current is None:
+            return
+        when = self.rule_when.currentData() or "text"
+        action = self.rule_action.currentData() or "stop"
+        text = self.rule_arg.text().strip()
+        if when == "text" and not text:
+            QMessageBox.information(self, "还差一步",
+                                    "选了「屏幕上有某段字」，得在中间填上要认的文字。\n"
+                                    "只想按画面状态兜底的话，把左边换成「画面一直没变」之类。")
+            return
+        self.rule_arg.clear()
+        self._append_rule(FailureRule(when=when, action=action, text=text))
+
+    def _preset_rule(self, rule: FailureRule) -> None:
+        if self.current is None:
+            return
+        existing = self._ensure_failure().rules
+        # 同样的情况 + 同样的动作就别重复加了
+        if any(r.when == rule.when and r.action == rule.action
+               and r.text.strip() == rule.text.strip() for r in existing):
+            QMessageBox.information(self, "已经有了", f"「{rule.summary()}」这条已经在列表里了")
+            return
+        self._append_rule(FailureRule.from_dict(rule.as_dict()))
+
+    def _remove_rule(self, index: int) -> None:
+        if self.current is None or self.current.failure is None:
+            return
+        rules = self.current.failure.rules
+        if not 0 <= index < len(rules):
+            return
+        rules.pop(index)
+        self.current.updated = now_iso()
+        self._rebuild_rules()
+        self.changed.emit()
+
+    def _move_rule(self, index: int, delta: int) -> None:
+        if self.current is None or self.current.failure is None:
+            return
+        rules = self.current.failure.rules
+        target = index + delta
+        if not (0 <= index < len(rules) and 0 <= target < len(rules)):
+            return
+        rules[index], rules[target] = rules[target], rules[index]
+        self.current.updated = now_iso()
+        self._rebuild_rules()
         self.changed.emit()
 
     # ------------------------------------------------------------------

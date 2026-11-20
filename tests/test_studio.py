@@ -18,9 +18,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from studio import publish as pub  # noqa: E402
-from studio.model import (Block, FailureSetting, Flow, Game, InputSetting,  # noqa: E402
-                          KeyBinding, LaunchSetting, Match, Step, Workspace,
-                          demo_workspace, slugify, unique_key)
+from studio.model import (FAILURE_ACTIONS, FAILURE_TRIGGERS, Block, FailureRule,  # noqa: E402
+                          FailureSetting, Flow, Game, InputSetting, KeyBinding,
+                          LaunchSetting, Match, Step, Workspace, demo_workspace,
+                          slugify, unique_key)
 
 #: 真实推送过的脚本（优先用本仓库 exports 里的，其次 app 实机那份）
 REAL_FLOW = next(
@@ -332,9 +333,11 @@ def test_failure_json_ships_beside_flow_json(tmp_path: Path) -> None:
     game = demo_workspace().games[0]
     game.dismiss = [{"match": {"by": "ocr", "text": "关闭"}},
                     {"match": {"by": "ocr", "text": "公 告"}, "press": "esc"}]
-    game.failure = FailureSetting(abort_after=2, relaunch=True,
-                                  guard_blank=True, guard_frozen=True,
-                                  frozen_frames=4)
+    game.failure = FailureSetting(rules=[
+        FailureRule(when="fail_streak", count=2, action="relaunch", rounds=1),
+        FailureRule(when="blank", action="stop"),
+        FailureRule(when="frozen", frames=4, action="wait", seconds=30),
+    ])
     result = pub.publish_release(game, tmp_path)
     assert result.ok, result.message
     root = _game_release_root(tmp_path, game.key)
@@ -346,10 +349,11 @@ def test_failure_json_ships_beside_flow_json(tmp_path: Path) -> None:
     assert payload["schema"] == pub.FAILURE_SCHEMA
     assert payload["game"]["key"] == game.key
     assert payload["dismiss"] == game.dismiss
-    assert payload["failure"] == {"abort_after": 2, "relaunch": True,
-                                 "relaunch_rounds": 1,
-                                 "guard": {"blank": True, "frozen": True},
-                                 "frozen_frames": 4}
+    assert payload["failure"] == {"rules": [
+        {"when": "fail_streak", "count": 2, "action": "relaunch", "rounds": 1},
+        {"when": "blank", "action": "stop"},
+        {"when": "frozen", "frames": 4, "action": "wait", "seconds": 30.0},
+    ]}
 
     # latest.json 要把这份列进去，但 required=false —— 老采集端不认它
     latest = json.loads((root / "latest.json").read_text(encoding="utf-8"))
@@ -368,7 +372,7 @@ def test_failure_json_ships_beside_flow_json(tmp_path: Path) -> None:
     # flow.json 里照样带这两段，老采集端不认单独文件也能兜底
     flow = json.loads((root / result.version / "flow.json").read_text(encoding="utf-8"))
     assert flow["dismiss"] == game.dismiss
-    assert flow["failure"]["abort_after"] == 2
+    assert flow["failure"]["rules"][0]["action"] == "relaunch"
 
 
 def test_failure_json_skipped_when_nothing_configured(tmp_path: Path) -> None:
@@ -387,15 +391,52 @@ def test_failure_json_skipped_when_nothing_configured(tmp_path: Path) -> None:
 def test_failure_setting_roundtrips_through_flow_json() -> None:
     game = demo_workspace().games[0]
     game.dismiss = [{"match": {"by": "ocr", "text": "公告"}, "key": "back"}]
-    game.failure = FailureSetting(abort_after=3, relaunch=True,
-                                  relaunch_rounds=2, guard_empty_ocr=True)
+    game.failure = FailureSetting(rules=[
+        FailureRule(when="text", text="连接失败", action="relaunch", rounds=2),
+        FailureRule(when="empty_ocr", action="stop"),
+    ])
     flow = pub.game_to_flow_json(game)
     assert flow["dismiss"] == game.dismiss
-    assert flow["failure"] == {"abort_after": 3, "relaunch": True, "relaunch_rounds": 2,
-                              "guard": {"empty_ocr": True}}
+    assert flow["failure"] == {"rules": [
+        {"when": "text", "text": "连接失败", "action": "relaunch", "rounds": 2},
+        {"when": "empty_ocr", "action": "stop"},
+    ]}
     back = pub.game_from_flow_json(json.loads(json.dumps(flow)))
     assert back.dismiss == game.dismiss
     assert back.failure.as_dict() == game.failure.as_dict()
+
+
+def test_failure_setting_reads_legacy_fixed_fields() -> None:
+    """第一版是固定几个字段，老配置要能读成规则，不能丢。"""
+    legacy = {"abort_after": 2, "relaunch": True, "relaunch_rounds": 3,
+              "guard": {"blank": True, "frozen": True}, "frozen_frames": 5}
+    setting = FailureSetting.from_dict(legacy)
+    assert [r.summary() for r in setting.rules] == [
+        "连挂 2 步 → 重进游戏（最多 3 轮）",
+        "全黑或全白（游戏挂了） → 停下来报警",
+        "连拍 5 张一样 → 停下来报警",
+    ]
+
+
+def test_failure_rules_are_a_real_list() -> None:
+    """规则是列表：想加多少条加多少条，按顺序试，不是几个固定开关。"""
+    rules = [FailureRule(when="text", text=f"错误{i}", action="stop") for i in range(12)]
+    setting = FailureSetting(rules=rules)
+    assert len(setting.as_dict()["rules"]) == 12
+    # 每种情况、每种动作都必须能配出来
+    for when in FAILURE_TRIGGERS:
+        for action in FAILURE_ACTIONS:
+            leak = FailureSetting(rules=[FailureRule(when=when, action=action, text="x")])
+            issues: list = []
+            leak.validate(issues)
+            assert not [i for i in issues if i.level == "error"], (when, action, issues)
+    setting.validate(issues)
+
+
+def test_failure_rule_validation() -> None:
+    issues: list = []
+    FailureSetting(rules=[FailureRule(when="text", text="", action="stop")]).validate(issues)
+    assert any("文字没填" in i.message for i in issues)
 
 
 def test_launch_json_ships_and_stays_out_of_flow_json(tmp_path: Path) -> None:

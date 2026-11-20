@@ -695,79 +695,186 @@ class InputSetting:
         return self.LABELS.get(self.mode, self.mode)
 
 
+#: 突发失败规则能认的「什么情况」
+FAILURE_TRIGGERS = ("text", "fail_streak", "frozen", "blank", "timeout", "empty_ocr")
+FAILURE_TRIGGER_LABELS = {
+    "text": "屏幕上有某段字",
+    "fail_streak": "连续几步都没成功",
+    "frozen": "画面一直没变（卡加载）",
+    "blank": "全黑或全白（游戏挂了）",
+    "timeout": "某一步超时",
+    "empty_ocr": "OCR 认不出任何字",
+}
+#: 突发失败规则能做的「就干什么」
+FAILURE_ACTIONS = ("relaunch", "retry", "skip", "dismiss", "stop", "wait")
+FAILURE_ACTION_LABELS = {
+    "relaunch": "重进游戏（回桌面重新启动）",
+    "retry": "重试当前这一步",
+    "skip": "跳过这一步继续",
+    "dismiss": "关掉弹窗再试",
+    "stop": "停下来报警",
+    "wait": "等一会儿再试",
+}
+
+
+@dataclass
+class FailureRule:
+    """一条突发失败规则：**什么情况 → 就干什么**。
+
+    跟流程/积木是一个路子：规则是列表，按顺序试，想加多少条加多少条，
+    不限于几个固定复选框。
+
+    ::
+
+        {"when": "text", "text": "连接失败", "action": "relaunch"}
+        {"when": "frozen", "frames": 5, "action": "wait", "seconds": 30}
+        {"when": "fail_streak", "count": 2, "action": "stop"}
+
+      ``when``      -- 见 :data:`FAILURE_TRIGGERS`
+      ``action``    -- 见 :data:`FAILURE_ACTIONS`
+      ``text``      -- when=text 时要认的文字（也可填弹窗动作见 dismiss_*）
+      ``count``     -- when=fail_streak 时连续几步
+      ``frames``    -- when=frozen 时连拍几张一样
+      ``seconds``   -- action=wait 时等多少秒
+      ``rounds``    -- action=relaunch 时最多重来几轮
+      ``dismiss``   -- action=dismiss 时怎么关，格式同 game.dismiss
+    """
+
+    when: str = "text"
+    action: str = "stop"
+    text: str = ""
+    count: int = 2
+    frames: int = 3
+    seconds: float = 10.0
+    rounds: int = 1
+    #: action=dismiss 时用哪条关闭动作（复用 game.dismiss 的写法）
+    dismiss_press: str = "esc"
+
+    def as_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {"when": self.when}
+        if self.when == "text":
+            data["text"] = self.text.strip()
+        elif self.when == "fail_streak":
+            data["count"] = max(1, int(self.count))
+        elif self.when == "frozen":
+            data["frames"] = max(2, int(self.frames))
+        data["action"] = self.action
+        if self.action == "relaunch":
+            data["rounds"] = max(1, int(self.rounds))
+        elif self.action == "wait":
+            data["seconds"] = float(self.seconds)
+        elif self.action == "dismiss":
+            data["press"] = self.dismiss_press or "esc"
+        return data
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> "FailureRule":
+        raw = raw if isinstance(raw, dict) else {}
+        when = str(raw.get("when") or "text")
+        if when not in FAILURE_TRIGGERS:
+            when = "text"
+        action = str(raw.get("action") or "stop")
+        if action not in FAILURE_ACTIONS:
+            action = "stop"
+        return cls(
+            when=when, action=action,
+            text=str(raw.get("text") or ""),
+            count=max(1, _int_or_zero(raw.get("count")) or 2),
+            frames=max(2, _int_or_zero(raw.get("frames")) or 3),
+            seconds=float(raw.get("seconds") or 10.0),
+            rounds=max(1, _int_or_zero(raw.get("rounds")) or 1),
+            dismiss_press=str(raw.get("press") or "esc"),
+        )
+
+    def summary(self) -> str:
+        if self.when == "text":
+            what = f'出现「{self.text.strip() or "？"}」'
+        elif self.when == "fail_streak":
+            what = f"连挂 {self.count} 步"
+        elif self.when == "frozen":
+            what = f"连拍 {self.frames} 张一样"
+        else:
+            what = FAILURE_TRIGGER_LABELS.get(self.when, self.when)
+        doing = FAILURE_ACTION_LABELS.get(self.action, self.action)
+        if self.action == "wait":
+            doing = f"等 {self.seconds:g} 秒再试"
+        elif self.action == "relaunch":
+            doing = f"重进游戏（最多 {self.rounds} 轮）"
+        return f"{what} → {doing}"
+
+    def validate(self, where: str, issues: list[Issue]) -> None:
+        if self.when not in FAILURE_TRIGGERS:
+            issues.append(Issue("error", where, f"情况 {self.when!r} 不支持",
+                                f"可选：{' / '.join(FAILURE_TRIGGERS)}"))
+        if self.action not in FAILURE_ACTIONS:
+            issues.append(Issue("error", where, f"动作 {self.action!r} 不支持",
+                                f"可选：{' / '.join(FAILURE_ACTIONS)}"))
+        if self.when == "text" and not self.text.strip():
+            issues.append(Issue("error", where, "要认的文字没填"))
+
+
 @dataclass
 class FailureSetting:
-    """突发失败策略：采集时整条流出岔子了怎么办。
+    """突发失败策略：一串规则，按顺序试，第一条命中的执行。
 
-    跟你配的「单步失败怎么办」（``steps[].on_missing``）不是一回事：
-    那是**某一步**找不到东西怎么办，这里是**整条流程连着崩**时怎么兜底，
-    以及采集前先自检有没有画面异常。写在 ``failure.json`` 里，
-    ``flow.json`` 的同名段也照带一份（老采集端不认单独文件也能用）::
+    跟 ``steps[].on_missing`` 不是一回事：那是**某一步**找不到东西怎么办，
+    这里是**采集时整体出岔子**怎么兜底（卡加载、掉线、黑屏、连续失败…）。
+
+    写成 ``failure.json``，``flow.json`` 的同名段也照带一份::
 
         "failure": {
-          "abort_after": 2,        // 连续几步失败就认定这条流崩了，0=不启用
-          "relaunch": true,        // 崩了先回桌面重新拉起游戏再重跑
-          "relaunch_rounds": 1,    // 最多重来几轮
-          "guard": {
-            "blank": true,         // 全黑/全白：游戏挂死或没渲染
-            "frozen": true,        // 连拍几张一模一样：卡在加载/卡死
-            "empty_ocr": false     // 一张图一个字都认不出
-          },
-          "frozen_frames": 3       // 连拍几张一样才算卡住
+          "rules": [
+            {"when": "text", "text": "连接失败", "action": "relaunch", "rounds": 1},
+            {"when": "frozen", "frames": 5, "action": "wait", "seconds": 30},
+            {"when": "fail_streak", "count": 2, "action": "stop"}
+          ]
         }
     """
 
-    #: 连续失败多少步就认定整条流崩了；0 = 不启用整条流兜底
-    abort_after: int = 0
-    #: 崩了先回桌面重新拉起游戏，再重跑这条流
-    relaunch: bool = False
-    #: 最多重来几轮
-    relaunch_rounds: int = 1
-    #: 采集前自检：黑屏告警
-    guard_blank: bool = False
-    #: 采集前自检：连续同款画面告警
-    guard_frozen: bool = False
-    #: 采集前自检：OCR 一个字都没认出告警
-    guard_empty_ocr: bool = False
-    #: 连拍几张一样算卡住
-    frozen_frames: int = 3
+    rules: list[FailureRule] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
-        guard: dict[str, bool] = {}
-        if self.guard_blank:
-            guard["blank"] = True
-        if self.guard_frozen:
-            guard["frozen"] = True
-        if self.guard_empty_ocr:
-            guard["empty_ocr"] = True
-        data: dict[str, Any] = {}
-        if self.abort_after > 0:
-            data["abort_after"] = int(self.abort_after)
-            if self.relaunch:
-                data["relaunch"] = True
-                data["relaunch_rounds"] = max(1, int(self.relaunch_rounds))
-        if guard:
-            data["guard"] = guard
-            if self.guard_frozen:
-                data["frozen_frames"] = max(2, int(self.frozen_frames))
-        return data
+        if not self.rules:
+            return {}
+        return {"rules": [r.as_dict() for r in self.rules]}
 
     @classmethod
     def from_dict(cls, raw: Any) -> "FailureSetting":
         raw = raw if isinstance(raw, dict) else {}
-        guard = raw.get("guard") if isinstance(raw.get("guard"), dict) else {}
-        return cls(
-            abort_after=_int_or_zero(raw.get("abort_after")),
-            relaunch=bool(raw.get("relaunch", False)),
-            relaunch_rounds=max(1, _int_or_zero(raw.get("relaunch_rounds")) or 1),
-            guard_blank=bool(guard.get("blank", False)),
-            guard_frozen=bool(guard.get("frozen", False)),
-            guard_empty_ocr=bool(guard.get("empty_ocr", False)),
-            frozen_frames=max(2, _int_or_zero(raw.get("frozen_frames")) or 3),
-        )
+        rows = raw.get("rules")
+        if not isinstance(rows, list):
+            # 兼容旧的固定字段写法（abort_after / relaunch / guard.*），翻成规则
+            return cls(rules=_legacy_rules(raw))
+        return cls(rules=[FailureRule.from_dict(r) for r in rows])
 
     def enabled(self) -> bool:
-        return bool(self.as_dict())
+        return bool(self.rules)
+
+    def validate(self, issues: list[Issue]) -> None:
+        for index, rule in enumerate(self.rules):
+            rule.validate(f"突发失败 #{index + 1}", issues)
+
+
+def _legacy_rules(raw: dict[str, Any]) -> list[FailureRule]:
+    """把第一版的固定字段翻成规则列表，老配置不丢。"""
+    rules: list[FailureRule] = []
+    abort = _int_or_zero(raw.get("abort_after"))
+    if abort > 0:
+        relaunch = bool(raw.get("relaunch", False))
+        rules.append(FailureRule(
+            when="fail_streak", count=abort,
+            action="relaunch" if relaunch else "stop",
+            rounds=max(1, _int_or_zero(raw.get("relaunch_rounds")) or 1)))
+    guard = raw.get("guard") if isinstance(raw.get("guard"), dict) else {}
+    if guard.get("blank"):
+        rules.append(FailureRule(when="blank", action="stop"))
+    if guard.get("frozen"):
+        rules.append(FailureRule(
+            when="frozen", frames=max(2, _int_or_zero(raw.get("frozen_frames")) or 3),
+            action="stop"))
+    if guard.get("empty_ocr"):
+        rules.append(FailureRule(when="empty_ocr", action="stop"))
+    return rules
 
 
 @dataclass
@@ -1503,6 +1610,8 @@ class Game:
         self._validate_dismiss(issues)
         if self.ocr is not None:
             self.ocr.validate(issues)
+        if self.failure is not None:
+            self.failure.validate(issues)
         if not self.blocks:
             issues.append(Issue("warn", "积木", "还没有任何积木，流程只能走内联步骤"))
 

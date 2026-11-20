@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from studio.model import FailureSetting, Workspace  # noqa: E402
+from studio.model import FailureRule, FailureSetting, Workspace  # noqa: E402
 
 PATH = ROOT / "data" / "studio.json"
 
@@ -54,15 +54,35 @@ EXTRA = {
     ],
 }
 
-#: 突发失败兜底：窗口模式（generic）的两款游戏先开起来，
-#: 模拟器那款依赖 mumu 自己的重连，就别乱回桌面重进了。
-FAILURE = {
-    "mhxzx": FailureSetting(guard_blank=True, guard_frozen=True, frozen_frames=3),
-    "fengyan": FailureSetting(abort_after=2, relaunch=True, relaunch_rounds=1,
-                              guard_blank=True, guard_frozen=True, frozen_frames=3),
-    "tlbbhj": FailureSetting(abort_after=2, relaunch=True, relaunch_rounds=1,
-                             guard_blank=True, guard_frozen=True, frozen_frames=3),
+#: 突发失败兜底。规则列表，从上往下试，第一条命中的执行。
+#:
+#: 窗口模式（generic）的两款：掉线/卡加载都自己兜一下，崩两次就停。
+#: mumu 那款只做画面自检，不自动回桌面重进——模拟器自己有重连，横插一脚反而乱。
+FAILURE_COMMON = [
+    # 掉线类：先重进游戏给一次机会
+    FailureRule(when="text", text="连接失败", action="retry"),
+    FailureRule(when="text", text="与服务器断开", action="retry"),
+    # 卡加载：等一会儿再看，别当成失败
+    FailureRule(when="frozen", frames=5, action="wait", seconds=30),
+    # 游戏挂了：停，别浪费一轮去录黑屏
+    FailureRule(when="blank", action="stop"),
+]
+
+FAILURE_EXTRA = {
+    "mhxzx": [],
+    "fengyan": [
+        FailureRule(when="text", text="重新连接", action="relaunch", rounds=1),
+        FailureRule(when="fail_streak", count=2, action="relaunch", rounds=1),
+    ],
+    "tlbbhj": [
+        FailureRule(when="text", text="重新连接", action="relaunch", rounds=1),
+        FailureRule(when="fail_streak", count=2, action="relaunch", rounds=1),
+    ],
 }
+
+
+def failure_for(key: str) -> FailureSetting:
+    return FailureSetting(rules=FAILURE_EXTRA.get(key, []) + FAILURE_COMMON)
 
 
 def main() -> None:
@@ -86,8 +106,8 @@ def main() -> None:
             seen.add(text)
             kept.append(row)
         game.dismiss = kept
-        game.failure = FAILURE.get(game.key, FailureSetting())
-        print(f"{game.key}: {len(kept)} 条弹窗，failure={game.failure.as_dict()}")
+        game.failure = failure_for(game.key)
+        print(f"{game.key}: {len(kept)} 条弹窗, {len(game.failure.rules)} 条失败规则")
 
     ws.save(PATH)
     # 回读确认真的落到文件里了
@@ -97,6 +117,7 @@ def main() -> None:
         all_rows = EXTRA.get(game.key, []) + COMMON
         want = len({str((r.get("match") or r).get("text") or "") for r in all_rows})
         assert len(game.dismiss) == want, (game.key, len(game.dismiss), want)
+        assert game.failure.rules, game.key
         errs = [i for i in game.validate() if i.level == "error"]
         assert not errs, (game.key, [(e.where, e.message) for e in errs])
     print("已写入并回读确认：", PATH)

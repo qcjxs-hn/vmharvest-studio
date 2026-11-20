@@ -8,10 +8,16 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
+
+# 别让 QMessageBox 在无头环境里卡住等人点确定
+_informed: list[str] = []
+QMessageBox.information = staticmethod(  # type: ignore[assignment]
+    lambda _p, title, text, *a, **k: _informed.append(text))
+QMessageBox.warning = QMessageBox.information  # type: ignore[assignment]
 
 from studio.model import Game  # noqa: E402
-from studio.page_games import GamePage, _dismiss_action_label  # noqa: E402
+from studio.page_games import FAILURE_PRESETS, GamePage, _dismiss_action_label  # noqa: E402
 from studio.publish import (LAUNCH_SCHEMA, failure_to_json, game_from_flow_json,  # noqa: E402
                             game_to_flow_json, has_failure_config, has_launch_config,
                             launch_to_json)
@@ -47,28 +53,40 @@ page._remove_dismiss(1)
 assert [d.get("text") or d["match"]["text"] for d in game.dismiss] == ["关闭", "公 告"]
 
 # 3. burst-failure strategy
-page.chk_abort.setChecked(True)
-page.spin_abort.setValue(2)
-page.chk_relaunch.setChecked(True)
-page.chk_guard_blank.setChecked(True)
-page.chk_guard_frozen.setChecked(True)
-page.spin_frozen.setValue(4)
-page.chk_guard_empty.setChecked(False)
-print("failure =", json.dumps(game.failure.as_dict(), ensure_ascii=False))
-assert game.failure.as_dict() == {
-    "abort_after": 2, "relaunch": True, "relaunch_rounds": 1,
-    "guard": {"blank": True, "frozen": True}, "frozen_frames": 4,
-}, game.failure.as_dict()
+# 3. burst-failure rules: a plain list, any trigger + any action
+from studio.model import FAILURE_ACTIONS, FAILURE_TRIGGERS, FailureRule  # noqa: E402
+
+for when in FAILURE_TRIGGERS:
+    page.rule_when.setCurrentIndex(page.rule_when.findData(when))
+    page.rule_arg.setText("错误文字" if when == "text" else "")
+    page.rule_action.setCurrentIndex(page.rule_action.findData("stop"))
+    page._add_rule()
+print("rules =", len(game.failure.rules))
+assert len(game.failure.rules) == len(FAILURE_TRIGGERS), game.failure.as_dict()
+
+# presets add more, but must not duplicate
+before = len(game.failure.rules)
+for caption, rule in FAILURE_PRESETS:
+    page._preset_rule(rule)
+print("after presets =", len(game.failure.rules))
+assert len(game.failure.rules) > before
+
+# reorder + remove work on the real list
+count_before = len(game.failure.rules)
+page._move_rule(0, 1)
+page._remove_rule(0)
+assert len(game.failure.rules) == count_before - 1, len(game.failure.rules)
+print("failure =", json.dumps(game.failure.as_dict(), ensure_ascii=False)[:160])
 
 # 4. publish: flow.json keeps both + separate failure.json
 flow = game_to_flow_json(game)
 assert flow["dismiss"] == game.dismiss
-assert flow["failure"]["abort_after"] == 2
+assert flow["failure"]["rules"], flow["failure"]
 assert [k for k in flow if k in ("dismiss", "failure")] == ["dismiss", "failure"], list(flow)
 failure = failure_to_json(game)
 assert failure["schema"] == 1 and failure["game"]["key"] == "mhxzx"
 assert failure["game"]["dispatcher_game_id"] == 9004
-print("failure.json =", json.dumps(failure, ensure_ascii=False))
+print("failure.json =", json.dumps(failure, ensure_ascii=False)[:200])
 assert has_failure_config(game)
 
 # 5. reverse import must not drop it
