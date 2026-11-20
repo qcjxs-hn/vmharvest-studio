@@ -69,7 +69,8 @@ def _ocr_text_cell(page: QWidget, line: QLineEdit) -> QHBoxLayout:
             return
         from PySide6.QtWidgets import QApplication, QMessageBox
 
-        from .dialogs import _ocr_region_text, _alive
+        from .dialogs import _ocr_region_text
+        from .picker import _alive
 
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:

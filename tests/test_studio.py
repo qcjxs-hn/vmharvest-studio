@@ -2423,6 +2423,53 @@ def test_rebuild_does_not_leak_widgets() -> None:
     canvas.deleteLater()
 
 
+def test_ocr_pick_handler_imports_resolve() -> None:
+    """「框选识别」按钮的回调必须真的能跑起来。
+
+    这些 import 写在回调**函数内部**（延迟导入），模块级 import 检查和
+    "能建出界面"都查不到——只有真点一下按钮才会炸。这里直接调用回调，
+    把它点一遍，确保里面的名字都解析得到。
+    """
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication, QLineEdit
+
+    QApplication.instance() or QApplication([])
+    from studio import page_games
+    from studio.model import Game
+
+    game = Game(key="t", name="T")
+    line = QLineEdit()
+
+    class _Page:
+        # _ocr_text_cell 只用这两样
+        def __init__(self):
+            self.current = game
+
+        def window(self):
+            return self
+
+    holder = None
+    row = page_games._ocr_text_cell(_Page(), line)
+    for index in range(row.count()):
+        widget = row.itemAt(index).widget()
+        if widget is not None and getattr(widget, "text", lambda: "")() == "框选识别":
+            holder = widget
+    assert holder is not None, "没找到框选识别按钮"
+
+    # 别真的去截图：把拾取函数换掉，但**保留回调内部的所有 import**，
+    # 那样导入错名字依然会炸。
+    calls = []
+    import studio.dialogs as dialogs_mod
+    original = dialogs_mod._ocr_region_text
+    dialogs_mod._ocr_region_text = lambda *a, **k: calls.append(1) or "读出来的字"
+    try:
+        holder.click()
+    finally:
+        dialogs_mod._ocr_region_text = original
+    assert calls, "点击没走到拾取逻辑"
+    assert line.text() == "读出来的字", line.text()
+
+
 def test_read_region_text_joins_without_separators() -> None:
     """框选识别读出来的字要能直接当 match.text 用。
 
