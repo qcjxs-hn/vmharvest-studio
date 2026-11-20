@@ -50,8 +50,8 @@ from typing import Any, Callable
 from urllib import error as urlerror
 from urllib import request as urlrequest
 
-from .model import (Block, Flow, Game, InputSetting, Issue, KeyBinding, Match,
-                    OcrSetting, Step, Target, Workspace, _int_or_zero, new_id,
+from .model import (Block, FailureSetting, Flow, Game, InputSetting, Issue, KeyBinding,
+                    Match, OcrSetting, Step, Target, Workspace, _int_or_zero, new_id,
                     now_iso, slugify)
 
 LogFn = Callable[[str], None]
@@ -176,6 +176,12 @@ def game_to_flow_json(game: Game) -> dict[str, Any]:
         payload["advance"] = rows
     if game.dismiss:
         payload["dismiss"] = json.loads(json.dumps(game.dismiss, ensure_ascii=False))
+    # 突发失败策略：单独一份 failure.json 才是主入口，但这里也带一份，
+    # 老采集端不认那个文件时照样能按整套失败兜底跑。
+    if game.failure is not None:
+        failure = game.failure.as_dict()
+        if failure:
+            payload["failure"] = failure
     if game.account:
         payload["account"] = json.loads(json.dumps(game.account, ensure_ascii=False))
     if game.login:
@@ -190,13 +196,51 @@ def game_to_flow_json(game: Game) -> dict[str, Any]:
         if segment != {"mode": "auto"}:
             payload["input"] = segment
     # 协议里段的顺序不影响解析，但固定顺序 diff 更干净
-    order = ["schema", "game", "account", "login", "dismiss", "advance",
+    order = ["schema", "game", "account", "login", "dismiss", "failure", "advance",
              "keymap", "blocks", "flows", "flow", "fragments", "ocr", "input"]
     return {key: payload[key] for key in order if key in payload}
 
 
 def flow_json_text(game: Game) -> str:
     return json.dumps(game_to_flow_json(game), ensure_ascii=False, indent=2) + "\n"
+
+
+#: failure.json 的协议版本。跟 flow.json 分开升，互不影响。
+FAILURE_SCHEMA = 1
+
+
+def failure_to_json(game: Game) -> dict[str, Any]:
+    """把「弹窗处理 + 突发失败策略」单独打一份 ``failure.json``。
+
+    为什么单独一份：这两段是**采集时出岔子的兜底**，改的频率比流程高得多
+    （新弹窗几乎每周都有），单独成文件就能只推失败策略、不重发整个流程，
+    采集端也能先拉这一小份做自检。``flow.json`` 里**照样带**这两段，
+    老版本采集端不认这个文件也能正常工作。
+    """
+    payload: dict[str, Any] = {
+        "schema": FAILURE_SCHEMA,
+        "game": {"key": game.key, "name": game.name},
+    }
+    if game.dispatcher_game_id:
+        payload["game"]["dispatcher_game_id"] = int(game.dispatcher_game_id)
+    if game.dismiss:
+        payload["dismiss"] = json.loads(json.dumps(game.dismiss, ensure_ascii=False))
+    if game.failure is not None:
+        failure = game.failure.as_dict()
+        if failure:
+            payload["failure"] = failure
+    return payload
+
+
+def failure_json_text(game: Game) -> str:
+    return json.dumps(failure_to_json(game), ensure_ascii=False, indent=2) + "\n"
+
+
+def has_failure_config(game: Game) -> bool:
+    """配过失败兜底吗？没配就别往发布包里塞空文件。"""
+    if game.dismiss:
+        return True
+    return bool(game.failure is not None and game.failure.as_dict())
 
 
 # --- 从已有 flow.json 反向导入（接手别人发出去的脚本） ---------------------
@@ -252,6 +296,8 @@ def game_from_flow_json(raw: dict[str, Any], name: str = "") -> Game:
             match = Match.from_dict(item)
         game.advance.append(match)
     game.dismiss = json.loads(json.dumps(raw.get("dismiss") or [], ensure_ascii=False))
+    if "failure" in raw:
+        game.failure = FailureSetting.from_dict(raw.get("failure"))
     game.account = json.loads(json.dumps(raw.get("account") or {}, ensure_ascii=False))
     game.login = json.loads(json.dumps(raw.get("login") or {}, ensure_ascii=False))
     # OCR 段：导出时会写（见 game_to_flow_json），导入也必须读回来，
@@ -273,6 +319,7 @@ class ReleaseResult:
     version: str = ""
     latest_path: Path | None = None
     flow_path: Path | None = None
+    failure_path: Path | None = None
     sha256: str = ""
     size: int = 0
     message: str = ""
@@ -396,6 +443,25 @@ def publish_release(game: Game, releases_root: Path, version: str = "",
     write_atomic(flow_path, data)
 
     digest = hashlib.sha256(data).hexdigest()
+    files: list[dict[str, Any]] = [{
+        "path": "flow.json",
+        "size": len(data),
+        "sha256": digest,
+        "required": True,
+    }]
+    failure_path: Path | None = None
+    # 失败兜底单独一份：改弹窗策略不用重发整个流程。
+    # required=False —— 老采集端不认这个文件，缺了也不能拦下载。
+    if has_failure_config(game):
+        fdata = failure_json_text(game).encode("utf-8")
+        failure_path = work / "failure.json"
+        write_atomic(failure_path, fdata)
+        files.append({
+            "path": "failure.json",
+            "size": len(fdata),
+            "sha256": hashlib.sha256(fdata).hexdigest(),
+            "required": False,
+        })
     latest = {
         "schema": SYNC_SCHEMA,
         "version": version,
@@ -403,12 +469,7 @@ def publish_release(game: Game, releases_root: Path, version: str = "",
         "min_app_version": int(min_app_version),
         "notes": (notes or "")[:1000],
         "published_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "files": [{
-            "path": "flow.json",
-            "size": len(data),
-            "sha256": digest,
-            "required": True,
-        }],
+        "files": files,
     }
     body = json.dumps(latest, ensure_ascii=False, indent=2).encode("utf-8")
     # 游戏自己的入口：/releases/<game_key>/latest.json
@@ -417,12 +478,14 @@ def publish_release(game: Game, releases_root: Path, version: str = "",
     # 兼容入口：/releases/latest.json 指向最近发布的那个游戏
     write_atomic(root / "latest.json", body)
     message = f"已发布 {version}（{len(data)} 字节）"
+    if failure_path is not None:
+        message += "；另附 failure.json（弹窗/失败策略可单独热更）"
     if not game.dispatcher_game_id:
         # 不填也能跑（采集端按名字猜 + 内置表兜底），但装到远程机上会不稳
         message += "；没填调度器 game_id，采集端只能按游戏名猜"
     return ReleaseResult(True, version=version, latest_path=latest_path, flow_path=flow_path,
                          sha256=digest, size=len(data),
-                         message=message, latest=latest)
+                         message=message, latest=latest, failure_path=failure_path)
 
 
 def verify_release(releases_root: Path, base_url: str = "",

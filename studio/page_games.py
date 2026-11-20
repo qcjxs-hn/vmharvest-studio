@@ -4,15 +4,39 @@ from __future__ import annotations
 
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import (QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
-                               QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea,
-                               QSpinBox, QStackedWidget, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout,
+                               QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
+                               QScrollArea, QSpinBox, QStackedWidget, QVBoxLayout, QWidget)
 
 from . import themes
-from .model import Game, Match, new_id, now_iso, slugify, unique_key
+from .model import (FailureSetting, Game, Match, new_id, now_iso, slugify, unique_key)
 from .themes import icon
 from .widgets import (Card, clear_layout, EmptyState, hbox, PageHeader, Pill,
                       SafeComboBox, SafeSpinBox, Separator)
+
+
+#: 「弹窗处理」的常用预设：(按钮文字, 匹配文字, 动作)
+#: 动作 ``tap`` 点文字本身，``esc``/``back``/``home`` 走模拟器按键通道。
+DISMISS_PRESETS = (
+    ("关闭", "关闭", "tap"),
+    ("我知道了", "我知道了", "tap"),
+    ("公告", "公 告", "esc"),
+    ("重试", "重试", "tap"),
+)
+
+
+def _dismiss_action_label(entry: dict) -> str:
+    """把一条 dismiss 规则的动作翻成人话，跟引擎 _parse_dismiss 的四种写法对齐。"""
+    if "press" in entry:
+        return f"按 {str(entry['press']).upper()}"
+    if "key" in entry:
+        return {"back": "按返回", "home": "按 Home"}.get(str(entry["key"]), str(entry["key"]))
+    if "tap" in entry:
+        tap = entry["tap"]
+        if isinstance(tap, (list, tuple)) and len(tap) == 2:
+            return f"点 ({tap[0]},{tap[1]})"
+        return "点坐标"
+    return "点这个字"
 
 
 class GameCard(QFrame):
@@ -299,6 +323,117 @@ class GamePage(QWidget):
         adv.add_layout(add_row)
         self.detail_layout.addWidget(adv)
 
+        # 弹窗处理：定位找不到东西之前，先按顺序试一遍这里，命中就关掉它
+        dis = Card("弹窗处理",
+                   "每次找东西失败，先按顺序试这里的规则，命中就关掉再重试。"
+                   "最多连关 3 个；公告这类位置乱跳的建议用 ESC 关")
+        self.dis_host = QWidget()
+        self.dis_layout = QVBoxLayout(self.dis_host)
+        self.dis_layout.setContentsMargins(0, 0, 0, 0)
+        self.dis_layout.setSpacing(6)
+        dis.add(self.dis_host)
+        dis_add = QGridLayout()
+        dis_add.setHorizontalSpacing(8)
+        dis_add.setVerticalSpacing(6)
+        self.dis_text = QLineEdit()
+        self.dis_text.setPlaceholderText("弹窗上认得出的字，如「今日不再提示」「版本公告」")
+        self.dis_act = SafeComboBox()
+        for caption, data in (("点这个字", "tap"), ("按 ESC", "esc"),
+                              ("按返回键", "back"), ("按 Home", "home")):
+            self.dis_act.addItem(caption, data)
+        self.dis_act.setToolTip(
+            "点这个字：点 OCR 命中的文字本身（按钮文字要选得够特别，别只写「确定」）\n"
+            "按 ESC / 返回键 / Home：适合按钮位置乱跳的公告弹窗，比点坐标稳")
+        btn_dis_add = QPushButton("＋ 添加")
+        btn_dis_add.clicked.connect(self._add_dismiss)
+        dis_add.addWidget(self.dis_text, 0, 0)
+        dis_add.addWidget(self.dis_act, 0, 1)
+        dis_add.addWidget(btn_dis_add, 0, 2)
+        preset_row = QHBoxLayout()
+        preset_hint = QLabel("常用一键加：")
+        preset_hint.setObjectName("Muted")
+        preset_row.addWidget(preset_hint)
+        for caption, text, action in DISMISS_PRESETS:
+            btn = QPushButton(caption)
+            btn.setObjectName("Ghost")
+            btn.setFixedHeight(26)
+            btn.clicked.connect(lambda _c=False, t=text, a=action: self._preset_dismiss(t, a))
+            preset_row.addWidget(btn)
+        preset_row.addStretch(1)
+        dis.add_layout(preset_row)
+        dis.add_layout(dis_add)
+
+        # 突发失败策略：整条流连着崩、画面异常时怎么兜底。
+        # 跟单步 on_missing 是两回事——那是某一步找不到，这里是整条流崩了。
+        dis.add(Separator())
+        fail_title = QLabel("采集时突发失败怎么办")
+        fail_title.setStyleSheet("font-weight: 600;")
+        dis.add(fail_title)
+        fail_hint = QLabel(
+            "单独存一份 failure.json，推送时跟流程一起发，采集端优先读它——"
+            "改弹窗/兜底不用重发整个流程，flow.json 里也照带一份给老版本用。")
+        fail_hint.setObjectName("Dim")
+        fail_hint.setWordWrap(True)
+        dis.add(fail_hint)
+
+        fail_row = QHBoxLayout()
+        fail_row.setSpacing(8)
+        self.chk_abort = QCheckBox("整条流连续失败就停")
+        self.spin_abort = SafeSpinBox()
+        self.spin_abort.setRange(1, 10)
+        self.spin_abort.setValue(2)
+        self.spin_abort.setFixedWidth(60)
+        self.chk_relaunch = QCheckBox("先回桌面重进游戏再重跑")
+        self.spin_relaunch = SafeSpinBox()
+        self.spin_relaunch.setRange(1, 5)
+        self.spin_relaunch.setValue(1)
+        self.spin_relaunch.setFixedWidth(60)
+        fail_row.addWidget(self.chk_abort)
+        fail_row.addWidget(QLabel("连挂"))
+        fail_row.addWidget(self.spin_abort)
+        fail_row.addWidget(QLabel("步"))
+        fail_row.addSpacing(12)
+        fail_row.addWidget(self.chk_relaunch)
+        fail_row.addWidget(QLabel("最多重来"))
+        fail_row.addWidget(self.spin_relaunch)
+        fail_row.addWidget(QLabel("轮"))
+        fail_row.addStretch(1)
+        dis.add_layout(fail_row)
+
+        guard_row = QHBoxLayout()
+        guard_row.setSpacing(8)
+        guard_hint = QLabel("采集前自检：")
+        guard_hint.setObjectName("Muted")
+        guard_row.addWidget(guard_hint)
+        self.chk_guard_blank = QCheckBox("黑屏")
+        self.chk_guard_blank.setToolTip("整屏几乎全黑或全白：游戏挂了/没渲染，先停了报出来，别录一堆废图")
+        self.chk_guard_frozen = QCheckBox("画面卡住")
+        self.chk_guard_frozen.setToolTip("连拍多张一模一样：卡在加载或卡死，先停了报出来")
+        self.spin_frozen = SafeSpinBox()
+        self.spin_frozen.setRange(2, 20)
+        self.spin_frozen.setValue(3)
+        self.spin_frozen.setFixedWidth(60)
+        self.chk_guard_empty = QCheckBox("OCR 一个字都认不出")
+        self.chk_guard_empty.setToolTip(
+            "整张图没有识别到任何文字：多半是分辨率不对或被遮挡。\n"
+            "注意：纯画面页（没有文字的场景）也会命中，按需开")
+        guard_row.addWidget(self.chk_guard_blank)
+        guard_row.addWidget(self.chk_guard_frozen)
+        guard_row.addWidget(QLabel("连拍"))
+        guard_row.addWidget(self.spin_frozen)
+        guard_row.addWidget(QLabel("张一样"))
+        guard_row.addWidget(self.chk_guard_empty)
+        guard_row.addStretch(1)
+        dis.add_layout(guard_row)
+        self.detail_layout.addWidget(dis)
+        # 信号在卡片建好之后再接：_build_detail 里上面那段是「游戏信息」，
+        # 失败策略的控件到这里才存在
+        for check in (self.chk_abort, self.chk_relaunch, self.chk_guard_blank,
+                      self.chk_guard_frozen, self.chk_guard_empty):
+            check.toggled.connect(self._apply_failure)
+        for spin in (self.spin_abort, self.spin_relaunch, self.spin_frozen):
+            spin.valueChanged.connect(self._apply_failure)
+
         # 导出/危险区
         tools = Card("快照与迁移", "把当前游戏导出成独立文件，或从文件导入")
         bar = QHBoxLayout()
@@ -366,11 +501,16 @@ class GamePage(QWidget):
         self._loading = False
         self._refresh_stats()
         self._rebuild_advance()
+        self._rebuild_dismiss()
+        self._load_failure(game)
 
     def _set_enabled(self, value: bool) -> None:
         for widget in (self.f_name, self.f_key, self.f_package, self.f_activity,
                        self.f_w, self.f_h, self.f_icon, self.f_note, self.f_servers,
-                       self.f_game_id):
+                       self.f_game_id, self.dis_text, self.dis_act):
+            widget.setEnabled(value)
+        for widget in (self.chk_abort, self.chk_relaunch, self.chk_guard_blank,
+                       self.chk_guard_frozen, self.chk_guard_empty):
             widget.setEnabled(value)
         self.btn_del.setEnabled(value)
         self.btn_dup.setEnabled(value)
@@ -438,6 +578,166 @@ class GamePage(QWidget):
             return
         self.current.advance.pop(index)
         self._rebuild_advance()
+        self.changed.emit()
+
+    # ------------------------------------------------------------------
+    # 弹窗处理（game.dismiss）
+    # ------------------------------------------------------------------
+    def _rebuild_dismiss(self) -> None:
+        clear_layout(self.dis_layout)
+        game = self.current
+        if game is None:
+            return
+        if not game.dismiss:
+            hint = QLabel("还没配弹窗处理：遇到「公告 / 活动推送 / 断线重连」这类弹窗，"
+                          "找东西会一直失败到超时")
+            hint.setObjectName("Dim")
+            hint.setWordWrap(True)
+            self.dis_layout.addWidget(hint)
+            return
+        for index, entry in enumerate(game.dismiss):
+            self.dis_layout.addWidget(self._dismiss_row(index, entry))
+
+    def _dismiss_row(self, index: int, entry: dict) -> QWidget:
+        row = QWidget()
+        line = QHBoxLayout(row)
+        line.setContentsMargins(10, 6, 10, 6)
+        line.setSpacing(8)
+        num = QLabel(f"{index + 1}")
+        num.setObjectName("Dim")
+        line.addWidget(num)
+        match = entry.get("match") if isinstance(entry.get("match"), dict) else {}
+        text = str(match.get("text") or "").strip()
+        label = QLabel(f"看到「{text}」" if text else "看到（未填文字）")
+        line.addWidget(label, 1)
+        action = _dismiss_action_label(entry)
+        act = QLabel(action)
+        act.setObjectName("Dim")
+        line.addWidget(act)
+        up = QPushButton("↑")
+        up.setObjectName("Ghost")
+        up.setFixedSize(26, 26)
+        up.setEnabled(index > 0)
+        up.clicked.connect(lambda _c=False, i=index: self._move_dismiss(i, -1))
+        line.addWidget(up)
+        down = QPushButton("↓")
+        down.setObjectName("Ghost")
+        down.setFixedSize(26, 26)
+        down.setEnabled(index < len(self.current.dismiss) - 1)
+        down.clicked.connect(lambda _c=False, i=index: self._move_dismiss(i, 1))
+        line.addWidget(down)
+        btn = QPushButton("移除")
+        btn.setObjectName("Ghost")
+        btn.setFixedHeight(26)
+        btn.clicked.connect(lambda _c=False, i=index: self._remove_dismiss(i))
+        line.addWidget(btn)
+        row.setStyleSheet("background: rgba(255,255,255,0.04); border-radius: 8px;")
+        return row
+
+    def _append_dismiss(self, entry: dict) -> None:
+        game = self.current
+        if game is None:
+            return
+        game.dismiss.append(entry)
+        game.updated = now_iso()
+        self._rebuild_dismiss()
+        self.changed.emit()
+
+    def _add_dismiss(self) -> None:
+        text = self.dis_text.text().strip()
+        if self.current is None or not text:
+            return
+        action = self.dis_act.currentData() or "tap"
+        entry: dict = {"match": {"by": "ocr", "text": text}}
+        if action == "tap":
+            pass
+        elif action == "esc":
+            entry["press"] = "esc"
+            entry["//"] = f"「{text}」多半是公告，位置乱跳，用 ESC 关更稳"
+        else:
+            entry["key"] = action
+        self.dis_text.clear()
+        self._append_dismiss(entry)
+
+    def _preset_dismiss(self, text: str, action: str) -> None:
+        if self.current is None:
+            return
+        for entry in self.current.dismiss:
+            match = entry.get("match") if isinstance(entry.get("match"), dict) else {}
+            if str(match.get("text") or "").strip() == text:
+                QMessageBox.information(self, "已经有了", f"「{text}」这条已经在列表里了")
+                return
+        entry: dict = {"match": {"by": "ocr", "text": text}}
+        if action == "tap":
+            pass
+        elif action == "esc":
+            entry["press"] = "esc"
+            entry["//"] = f"「{text}」多半是公告，位置乱跳，用 ESC 关更稳"
+        else:
+            entry["key"] = action
+        self._append_dismiss(entry)
+
+    def _remove_dismiss(self, index: int) -> None:
+        if self.current is None or not 0 <= index < len(self.current.dismiss):
+            return
+        self.current.dismiss.pop(index)
+        self.current.updated = now_iso()
+        self._rebuild_dismiss()
+        self.changed.emit()
+
+    def _move_dismiss(self, index: int, delta: int) -> None:
+        if self.current is None:
+            return
+        target = index + delta
+        items = self.current.dismiss
+        if not (0 <= index < len(items) and 0 <= target < len(items)):
+            return
+        items[index], items[target] = items[target], items[index]
+        self.current.updated = now_iso()
+        self._rebuild_dismiss()
+        self.changed.emit()
+
+    # ------------------------------------------------------------------
+    # 突发失败策略（game.failure）
+    # ------------------------------------------------------------------
+    def _load_failure(self, game: Game) -> None:
+        failure = game.failure or FailureSetting()
+        self._loading = True
+        try:
+            self.chk_abort.setChecked(failure.abort_after > 0)
+            self.spin_abort.setValue(max(1, failure.abort_after or 2))
+            self.chk_relaunch.setChecked(failure.relaunch)
+            self.spin_relaunch.setValue(max(1, failure.relaunch_rounds))
+            self.chk_guard_blank.setChecked(failure.guard_blank)
+            self.chk_guard_frozen.setChecked(failure.guard_frozen)
+            self.spin_frozen.setValue(max(2, failure.frozen_frames))
+            self.chk_guard_empty.setChecked(failure.guard_empty_ocr)
+        finally:
+            self._loading = False
+        self._sync_failure_enabled()
+
+    def _sync_failure_enabled(self) -> None:
+        abort = self.chk_abort.isChecked()
+        self.spin_abort.setEnabled(abort)
+        self.chk_relaunch.setEnabled(abort)
+        self.spin_relaunch.setEnabled(abort and self.chk_relaunch.isChecked())
+        self.spin_frozen.setEnabled(self.chk_guard_frozen.isChecked())
+
+    def _apply_failure(self) -> None:
+        if self._loading or self.current is None:
+            return
+        game = self.current
+        self._sync_failure_enabled()
+        game.failure = FailureSetting(
+            abort_after=self.spin_abort.value() if self.chk_abort.isChecked() else 0,
+            relaunch=self.chk_relaunch.isChecked(),
+            relaunch_rounds=self.spin_relaunch.value(),
+            guard_blank=self.chk_guard_blank.isChecked(),
+            guard_frozen=self.chk_guard_frozen.isChecked(),
+            guard_empty_ocr=self.chk_guard_empty.isChecked(),
+            frozen_frames=self.spin_frozen.value(),
+        )
+        game.updated = now_iso()
         self.changed.emit()
 
     # ------------------------------------------------------------------

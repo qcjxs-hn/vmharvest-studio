@@ -696,6 +696,81 @@ class InputSetting:
 
 
 @dataclass
+class FailureSetting:
+    """突发失败策略：采集时整条流出岔子了怎么办。
+
+    跟你配的「单步失败怎么办」（``steps[].on_missing``）不是一回事：
+    那是**某一步**找不到东西怎么办，这里是**整条流程连着崩**时怎么兜底，
+    以及采集前先自检有没有画面异常。写在 ``failure.json`` 里，
+    ``flow.json`` 的同名段也照带一份（老采集端不认单独文件也能用）::
+
+        "failure": {
+          "abort_after": 2,        // 连续几步失败就认定这条流崩了，0=不启用
+          "relaunch": true,        // 崩了先回桌面重新拉起游戏再重跑
+          "relaunch_rounds": 1,    // 最多重来几轮
+          "guard": {
+            "blank": true,         // 全黑/全白：游戏挂死或没渲染
+            "frozen": true,        // 连拍几张一模一样：卡在加载/卡死
+            "empty_ocr": false     // 一张图一个字都认不出
+          },
+          "frozen_frames": 3       // 连拍几张一样才算卡住
+        }
+    """
+
+    #: 连续失败多少步就认定整条流崩了；0 = 不启用整条流兜底
+    abort_after: int = 0
+    #: 崩了先回桌面重新拉起游戏，再重跑这条流
+    relaunch: bool = False
+    #: 最多重来几轮
+    relaunch_rounds: int = 1
+    #: 采集前自检：黑屏告警
+    guard_blank: bool = False
+    #: 采集前自检：连续同款画面告警
+    guard_frozen: bool = False
+    #: 采集前自检：OCR 一个字都没认出告警
+    guard_empty_ocr: bool = False
+    #: 连拍几张一样算卡住
+    frozen_frames: int = 3
+
+    def as_dict(self) -> dict[str, Any]:
+        guard: dict[str, bool] = {}
+        if self.guard_blank:
+            guard["blank"] = True
+        if self.guard_frozen:
+            guard["frozen"] = True
+        if self.guard_empty_ocr:
+            guard["empty_ocr"] = True
+        data: dict[str, Any] = {}
+        if self.abort_after > 0:
+            data["abort_after"] = int(self.abort_after)
+            if self.relaunch:
+                data["relaunch"] = True
+                data["relaunch_rounds"] = max(1, int(self.relaunch_rounds))
+        if guard:
+            data["guard"] = guard
+            if self.guard_frozen:
+                data["frozen_frames"] = max(2, int(self.frozen_frames))
+        return data
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> "FailureSetting":
+        raw = raw if isinstance(raw, dict) else {}
+        guard = raw.get("guard") if isinstance(raw.get("guard"), dict) else {}
+        return cls(
+            abort_after=_int_or_zero(raw.get("abort_after")),
+            relaunch=bool(raw.get("relaunch", False)),
+            relaunch_rounds=max(1, _int_or_zero(raw.get("relaunch_rounds")) or 1),
+            guard_blank=bool(guard.get("blank", False)),
+            guard_frozen=bool(guard.get("frozen", False)),
+            guard_empty_ocr=bool(guard.get("empty_ocr", False)),
+            frozen_frames=max(2, _int_or_zero(raw.get("frozen_frames")) or 3),
+        )
+
+    def enabled(self) -> bool:
+        return bool(self.as_dict())
+
+
+@dataclass
 class OcrSetting:
     """OCR 模式：写进 ``flow.json`` 的 ``ocr`` 段，推一次就生效。
 
@@ -890,6 +965,8 @@ class Game:
     #: 操作模式（写进 flow.json 的 input 段；None = 不写，采集端保持 auto）
     #: 字段名避开内置 ``input``，导出时再映射成协议里的 ``input`` 段
     input_mode: "InputSetting | None" = field(default_factory=InputSetting)
+    #: 突发失败策略（写进 failure.json，flow.json 里也带一份；None = 没配）
+    failure: "FailureSetting | None" = field(default_factory=FailureSetting)
     created: str = field(default_factory=now_iso)
     updated: str = field(default_factory=now_iso)
 
@@ -1208,6 +1285,7 @@ class Game:
             "login": copy.deepcopy(self.login),
             "ocr": self.ocr.as_dict() if self.ocr is not None else None,
             "input_mode": self.input_mode.as_dict() if self.input_mode is not None else None,
+            "failure": self.failure.as_dict() if self.failure is not None else None,
             "created": self.created, "updated": self.updated,
         }
 
@@ -1242,6 +1320,8 @@ class Game:
             ocr=OcrSetting.from_dict(raw["ocr"]) if raw.get("ocr") is not None else None,
             input_mode=(InputSetting.from_dict(raw["input_mode"])
                         if raw.get("input_mode") is not None else None),
+            failure=(FailureSetting.from_dict(raw["failure"])
+                     if raw.get("failure") is not None else None),
             created=str(raw.get("created") or now_iso()),
             updated=str(raw.get("updated") or now_iso()),
         )

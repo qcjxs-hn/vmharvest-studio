@@ -18,9 +18,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from studio import publish as pub  # noqa: E402
-from studio.model import (Block, Flow, Game, InputSetting, KeyBinding,  # noqa: E402
-                          Match, Step, Workspace, demo_workspace, slugify,
-                          unique_key)
+from studio.model import (Block, FailureSetting, Flow, Game, InputSetting,  # noqa: E402
+                          KeyBinding, Match, Step, Workspace, demo_workspace,
+                          slugify, unique_key)
 
 #: 真实推送过的脚本（优先用本仓库 exports 里的，其次 app 实机那份）
 REAL_FLOW = next(
@@ -325,6 +325,77 @@ def test_publish_release_writes_protocol_layout(tmp_path: Path) -> None:
     # sha256 必须是小写十六进制（app 用严格正则校验）
     assert item["sha256"] == item["sha256"].lower()
     assert len(item["sha256"]) == 64
+
+
+def test_failure_json_ships_beside_flow_json(tmp_path: Path) -> None:
+    """弹窗/失败策略单独一份 failure.json：改兜底不用重发整个流程。"""
+    game = demo_workspace().games[0]
+    game.dismiss = [{"match": {"by": "ocr", "text": "关闭"}},
+                    {"match": {"by": "ocr", "text": "公 告"}, "press": "esc"}]
+    game.failure = FailureSetting(abort_after=2, relaunch=True,
+                                  guard_blank=True, guard_frozen=True,
+                                  frozen_frames=4)
+    result = pub.publish_release(game, tmp_path)
+    assert result.ok, result.message
+    root = _game_release_root(tmp_path, game.key)
+    failure_path = root / result.version / "failure.json"
+    assert failure_path.is_file()
+    assert result.failure_path == failure_path
+
+    payload = json.loads(failure_path.read_text(encoding="utf-8"))
+    assert payload["schema"] == pub.FAILURE_SCHEMA
+    assert payload["game"]["key"] == game.key
+    assert payload["dismiss"] == game.dismiss
+    assert payload["failure"] == {"abort_after": 2, "relaunch": True,
+                                 "relaunch_rounds": 1,
+                                 "guard": {"blank": True, "frozen": True},
+                                 "frozen_frames": 4}
+
+    # latest.json 要把这份列进去，但 required=false —— 老采集端不认它
+    latest = json.loads((root / "latest.json").read_text(encoding="utf-8"))
+    entries = {f["path"]: f for f in latest["files"]}
+    assert set(entries) == {"flow.json", "failure.json"}
+    assert entries["failure.json"]["required"] is False
+    assert entries["failure.json"]["required"] is not True
+    data = failure_path.read_bytes()
+    assert entries["failure.json"]["size"] == len(data)
+    assert entries["failure.json"]["sha256"] == hashlib.sha256(data).hexdigest()
+
+    # 回读校验也得认这份文件
+    ok, message = pub.verify_release(tmp_path, game_key=game.key)
+    assert ok, message
+
+    # flow.json 里照样带这两段，老采集端不认单独文件也能兜底
+    flow = json.loads((root / result.version / "flow.json").read_text(encoding="utf-8"))
+    assert flow["dismiss"] == game.dismiss
+    assert flow["failure"]["abort_after"] == 2
+
+
+def test_failure_json_skipped_when_nothing_configured(tmp_path: Path) -> None:
+    game = demo_workspace().games[0]
+    game.dismiss = []
+    game.failure = FailureSetting()
+    result = pub.publish_release(game, tmp_path)
+    assert result.ok, result.message
+    assert result.failure_path is None
+    root = _game_release_root(tmp_path, game.key)
+    assert not (root / result.version / "failure.json").exists()
+    latest = json.loads((root / "latest.json").read_text(encoding="utf-8"))
+    assert [f["path"] for f in latest["files"]] == ["flow.json"]
+
+
+def test_failure_setting_roundtrips_through_flow_json() -> None:
+    game = demo_workspace().games[0]
+    game.dismiss = [{"match": {"by": "ocr", "text": "公告"}, "key": "back"}]
+    game.failure = FailureSetting(abort_after=3, relaunch=True,
+                                  relaunch_rounds=2, guard_empty_ocr=True)
+    flow = pub.game_to_flow_json(game)
+    assert flow["dismiss"] == game.dismiss
+    assert flow["failure"] == {"abort_after": 3, "relaunch": True, "relaunch_rounds": 2,
+                              "guard": {"empty_ocr": True}}
+    back = pub.game_from_flow_json(json.loads(json.dumps(flow)))
+    assert back.dismiss == game.dismiss
+    assert back.failure.as_dict() == game.failure.as_dict()
 
 
 def test_release_verify_roundtrip(tmp_path: Path) -> None:

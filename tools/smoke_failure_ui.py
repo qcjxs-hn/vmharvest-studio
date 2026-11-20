@@ -1,0 +1,91 @@
+"""Smoke: dismiss + failure-strategy card renders, saves, and round-trips."""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from studio.model import Game  # noqa: E402
+from studio.page_games import GamePage, _dismiss_action_label  # noqa: E402
+from studio.publish import (failure_to_json, game_from_flow_json,  # noqa: E402
+                            game_to_flow_json, has_failure_config)
+
+app = QApplication.instance() or QApplication([])
+
+game = Game(key="mhxzx", name="MH", dispatcher_game_id=9004)
+page = GamePage()
+page.bind([game])
+
+# 1. presets
+page._preset_dismiss("关闭", "tap")
+page._preset_dismiss("公 告", "esc")
+print("dismiss =", json.dumps(game.dismiss, ensure_ascii=False))
+assert game.dismiss == [
+    {"match": {"by": "ocr", "text": "关闭"}},
+    {"match": {"by": "ocr", "text": "公 告"}, "press": "esc",
+     "//": "「公 告」多半是公告，位置乱跳，用 ESC 关更稳"},
+], game.dismiss
+
+# 2. manual add + reorder + remove
+page.dis_text.setText("重试")
+page.dis_act.setCurrentIndex(2)          # by back key
+page._add_dismiss()
+assert game.dismiss[-1] == {"match": {"by": "ocr", "text": "重试"}, "key": "back"}, game.dismiss[-1]
+page._move_dismiss(2, -1)
+assert game.dismiss[1]["match"]["text"] == "重试"
+page._remove_dismiss(1)
+assert [d["match"]["text"] for d in game.dismiss] == ["关闭", "公 告"]
+
+# 3. burst-failure strategy
+page.chk_abort.setChecked(True)
+page.spin_abort.setValue(2)
+page.chk_relaunch.setChecked(True)
+page.chk_guard_blank.setChecked(True)
+page.chk_guard_frozen.setChecked(True)
+page.spin_frozen.setValue(4)
+page.chk_guard_empty.setChecked(False)
+print("failure =", json.dumps(game.failure.as_dict(), ensure_ascii=False))
+assert game.failure.as_dict() == {
+    "abort_after": 2, "relaunch": True, "relaunch_rounds": 1,
+    "guard": {"blank": True, "frozen": True}, "frozen_frames": 4,
+}, game.failure.as_dict()
+
+# 4. publish: flow.json keeps both + separate failure.json
+flow = game_to_flow_json(game)
+assert flow["dismiss"] == game.dismiss
+assert flow["failure"]["abort_after"] == 2
+assert [k for k in flow if k in ("dismiss", "failure")] == ["dismiss", "failure"], list(flow)
+failure = failure_to_json(game)
+assert failure["schema"] == 1 and failure["game"]["key"] == "mhxzx"
+assert failure["game"]["dispatcher_game_id"] == 9004
+print("failure.json =", json.dumps(failure, ensure_ascii=False))
+assert has_failure_config(game)
+
+# 5. reverse import must not drop it
+back = game_from_flow_json(json.loads(json.dumps(flow)))
+assert back.dismiss == game.dismiss
+assert back.failure.as_dict() == game.failure.as_dict()
+
+# 6. nothing configured -> no empty section/file
+empty = Game(key="empty")
+assert not has_failure_config(empty)
+assert "failure" not in game_to_flow_json(empty)
+assert failure_to_json(empty) == {"schema": 1, "game": {"key": "empty", "name": "新游戏"}}
+
+# 7. action labels
+assert _dismiss_action_label({"match": {"by": "ocr", "text": "x"}}) == "点这个字"
+assert _dismiss_action_label({"press": "esc"}) == "按 ESC"
+assert _dismiss_action_label({"key": "back"}) == "按返回"
+assert _dismiss_action_label({"tap": [10, 20]}) == "点 (10,20)"
+
+# 8. unchecking abort drops the whole abort group
+game.failure.abort_after = 0
+game.failure.relaunch = False
+assert "abort_after" not in game.failure.as_dict()
+
+print("SMOKE OK")
