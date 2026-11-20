@@ -148,8 +148,8 @@ releases/<game_key>/<version>/
   "schema": 1,
   "game": { "key": "fengyan", "name": "烽烟破晓", "dispatcher_game_id": 9005 },
   "launch": {
-    "launch_buttons": ["1号客户端", "开始游戏"],
-    "client_index": 1,
+    "launch_buttons": ["开始游戏", "进入江湖", "登 录"],
+    "client_slot": "2号",
     "launch_timeout_s": 150.0
   }
 }
@@ -157,18 +157,41 @@ releases/<game_key>/<version>/
 
 ### 3.2 字段与对应关系
 
-这些字段**一一对应** `WindowBinding` 上已有的属性（`windowdevice.py:110-126`），
-所以实现上就是"用文件里的值覆盖本机绑定上的同名属性"：
+| `launch.*` | 含义 | 采集端怎么用 | 缺省 |
+|---|---|---|---|
+| `launch_buttons` | 进游戏按钮上真实显示的文字，按优先级排 | 逐个对 OCR 结果做**包含匹配**（现有 `launcher.find_button` 就是这个语义） | `[]` → 用 `launcher.DEFAULT_BUTTONS` |
+| `client_slot` | 多个账号位时，要点的那个位子上显示的字 | 见 §3.3，**自由文本，不是数字** | `""` → 不区分，按顺序点第一个 |
+| `click_launcher` | 走启动器时要不要点按钮 | `.click_launcher` | true |
+| `check_after_click` | 点完按钮后核对游戏窗口是否真的出来了 | 见 §3.4 | true |
+| `launch_timeout_s` | 点了之后最多等窗口多久 | `.launch_timeout_s` | 120.0 |
+| `prefer_launcher` | 有启动器就优先走启动器 | `gameruntime.make_plan(prefer_launcher=…)` | true |
 
-| `launch.*` | 覆盖的 `WindowBinding` 字段 | 缺省 |
-|---|---|---|
-| `launch_buttons` | `.launch_buttons`（空列表 = 用 `launcher.DEFAULT_BUTTONS`） | `[]` |
-| `client_index` | `.client_index`（0 = 不区分） | 0 |
-| `click_launcher` | `.click_launcher` | true |
-| `launch_timeout_s` | `.launch_timeout_s` | 120.0 |
-| `prefer_launcher` | 传给 `gameruntime.make_plan(prefer_launcher=…)` | true |
+### 3.3 `client_slot` —— 为什么不是数字
 
-### 3.3 **绝对不要放进来的东西**
+**每个启动器对账号位的叫法都不一样**：`1号客户端` / `2号` / `一号` / `角色B` / `甲服`…
+studio 里写死过「多客户端选第 N 个」，被否了——界面根本不叫"客户端"。
+
+所以这里存的是**界面上真实显示的那几个字**，用**包含匹配**：
+
+```
+在候选按钮的文字里，优先挑「包含 client_slot 的那一个」；
+挑不到就按 launch_buttons 的顺序点第一个（不要报错，那只是没命中偏好）。
+```
+
+匹配前两边都去掉空白（`launcher._squash` 已经在做这件事，OCR 常把 `1号 客户端` 拆开）。
+多个候选用 `；` 分隔，按顺序试。留空 = 不区分。
+
+> **兼容**：老数据里是 `"client_index": 1`（数字），studio 读的时候会转成
+> `client_slot = "1号"`，所以两种都能读。新写入的一律用 `client_slot`。
+
+### 3.4 `check_after_click`
+
+勾上（默认）时：点完按钮 → 等一小会儿 → **确认游戏窗口真的出来了**才算启动成功；
+没出来就报「点了没进去」，而不是闷头继续跑后面的步骤
+（现在没这个核对的话，点空了也要等到超时才报，日志里看不出来是哪儿出的问题）。
+实现上直接复用 `windowdevice` 里已有的窗口等待逻辑，不要新写一套。
+
+### 3.5 绝对不要放进来的东西
 
 `game_exe` / `launcher` **不在** `launch.json` 里，且**永远不要**用脚本里的值去覆盖它们。
 那两个是**这台机器**的文件路径，`E:\FengYan\fy.exe` 换台机器就没了。
@@ -247,7 +270,7 @@ studio 目前按"实现"这一侧生成数据。
 - [ ] `failure.json` 的 `schema` 改成 `99` → 忽略该文件并 log，任务不失败。
 - [ ] `failure.json` 的 `dismiss` 里塞一条 `{"match": {"by":"ocr","text":"x"}}` →
       **确认整份 flow 会不会挂**；如果会挂，说明这里是硬失败点，要在加载阶段兜住并跳过这条规则。
-- [ ] `launch.json` 覆盖 `launch_buttons` / `client_index` 后，启动器点的是正确的客户端。
+- [ ] `launch.json` 覆盖 `launch_buttons` 后，启动器点的是对的按钮（换一种叫法如「进入江湖」也能命中）。
 - [ ] `launch.json` 里**不含** `game_exe`/`launcher`，且本机路径没有被覆盖。
 - [ ] `guard.blank` 打开时，对着黑屏跑一次 → 不产生截图，结果里写明原因。
 - [ ] `abort_after: 2` 时，连续两步失败 → 停下并按 `relaunch` 重新拉起（`relaunch_rounds` 上限生效）。
@@ -263,7 +286,7 @@ studio 目前按"实现"这一侧生成数据。
 | `vmharvest_agent_pc/update.py:183-225` | 已能下载并校验任意 `files[]` 条目，**无需改动** |
 | `vmharvest_agent_pc/engine_bridge.py:728` | `dismiss=[],` —— flow 加载后接两个新文件的入口 |
 | `vmharvest_agent_pc/windowdevice.py:110-126` | `WindowBinding` 的 5 个 launch 字段，被 `launch.json` 覆盖 |
-| `vmharvest_agent_pc/windowdevice.py:411-469` | `_click_launcher`，用 `launch_buttons` / `client_index` |
+| `vmharvest_agent_pc/windowdevice.py:411-469` | `_click_launcher`，用 `launch_buttons` / `client_index`；`client_slot` 要接在这里 |
 | `vmharvest_agent_pc/windowdevice.py:493-552` | 启动流程，`launch_timeout_s` / `click_launcher` 在这里生效 |
 | `vmharvest/rules.py:863-890` | `_parse_dismiss`，`dismiss` 的格式由它定义 |
 | `vmharvest/runner.py:648-691` | `dismiss_cover` / `_dismiss_hit`，弹窗动作的分发处 |

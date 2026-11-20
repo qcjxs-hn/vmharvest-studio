@@ -446,51 +446,52 @@ class GamePage(QWidget):
         # 启动方式：按游戏记一份，推 launch.json 热更，**不写进 flow.json**
         launch = Card("启动方式",
                       "这个游戏怎么启动。按游戏存一份，可单独热更——"
-                      "换客户端版本按钮改了，推一次 launch.json 就行，不用重发流程")
+                      "换了版本按钮文字变了，推一次 launch.json 就行，不用重发流程")
         launch.add(_hint_label(
             "采集端那台机器的游戏路径（game_exe/launcher）不在这里配：那是机器的属性，"
             "换台机器就不一样。这里只管跨机器通用的部分。"))
-        grid2 = QGridLayout()
-        grid2.setHorizontalSpacing(10)
-        grid2.setVerticalSpacing(8)
         self.f_buttons = QLineEdit()
-        self.f_buttons.setPlaceholderText("1号客户端；2号客户端；开始游戏")
-        self.f_buttons.setToolTip(
-            "按优先级排，用「；」或「,」分隔。\n"
-            "写界面上真实显示的文字，包含即可匹配（写「客户端」能匹配「1号客户端」）。\n"
-            "留空 = 用采集端内置通用词（开始游戏/进入游戏/启动游戏…）")
-        row_i = 0
+        self.f_buttons.setPlaceholderText("开始游戏；进入游戏；启动游戏")
         cap = QLabel("进游戏按钮文字")
         cap.setObjectName("Muted")
-        grid2.addWidget(cap, row_i, 0)
-        grid2.addWidget(self.f_buttons, row_i, 1, 1, 3)
+        launch.add(cap)
+        launch.add(self.f_buttons)
         launch.add(_hint_label(
-            "按优先级排，用「；」或「,」分隔。写界面上真实显示的文字，"
-            "包含即可匹配（写「客户端」能匹配「1号客户端」）。留空 = 用内置通用词。"))
+            "填启动器上真正显示的那几个字，按优先级用「；」或「,」分开。"
+            "界面上叫什么就写什么——「开始游戏」「进入江湖」「登 录」都行，"
+            "不限于某个说法。留空 = 用内置通用词。"))
 
-        row_i += 1
-        self.spin_client = SafeSpinBox()
-        self.spin_client.setRange(0, 20)
-        self.spin_client.setSpecialValueText("不区分")
-        self.spin_client.setFixedWidth(90)
-        self.spin_client.setToolTip("多客户端启动器上选第几个账号位；0 = 不区分")
+        # 账号位：每个启动器叫法都不一样（1号客户端 / 2号 / 一号 / 甲服…），
+        # 所以不写死数字，让人直接填界面上那几个字。
+        self.f_client = QLineEdit()
+        self.f_client.setPlaceholderText("留空 = 随便点第一个；例如 2号  或  二号  或  角色B")
+        cap2 = QLabel("要开哪一个（可留空）")
+        cap2.setObjectName("Muted")
+        launch.add(cap2)
+        launch.add(self.f_client)
+        launch.add(_hint_label(
+            "启动器上有多个账号位时，填上你要的那个位子上显示的字，"
+            "多个候选用「；」分开。命中不了就按顺序点第一个。"
+            "只有一个按钮的游戏留空即可。"))
+
         self.spin_timeout = SafeSpinBox()
         self.spin_timeout.setRange(10, 600)
         self.spin_timeout.setSingleStep(10)
         self.spin_timeout.setSuffix(" 秒")
         self.spin_timeout.setFixedWidth(110)
-        launch_row = QHBoxLayout()
-        launch_row.addWidget(QLabel("多客户端选第"))
-        launch_row.addWidget(self.spin_client)
-        launch_row.addWidget(QLabel("个"))
-        launch_row.addSpacing(16)
-        launch_row.addWidget(QLabel("等窗口最多"))
-        launch_row.addWidget(self.spin_timeout)
-        launch_row.addStretch(1)
-        launch.add_layout(launch_row)
+        self.chk_check = QCheckBox("先点一下确认按钮，再检查有没有进去")
+        self.chk_check.setToolTip(
+            "勾上后：点完按钮等一会儿，确认游戏窗口真的出来了才算成功；\n"
+            "没出来就报「点了没进去」，而不是闷头继续跑。")
+        timeout_row = QHBoxLayout()
+        timeout_row.addWidget(QLabel("点了之后最多等"))
+        timeout_row.addWidget(self.spin_timeout)
+        timeout_row.addSpacing(16)
+        timeout_row.addWidget(self.chk_check)
+        timeout_row.addStretch(1)
+        launch.add_layout(timeout_row)
 
-        row_i += 1
-        self.chk_click_launcher = QCheckBox("走启动器时点进游戏按钮")
+        self.chk_click_launcher = QCheckBox("走启动器时点按钮")
         self.chk_click_launcher.setToolTip(
             "少数启动器自己会进游戏，那就关掉这个。\n"
             "反之（绝大多数情况）要勾上，否则会卡在启动器界面。")
@@ -506,11 +507,10 @@ class GamePage(QWidget):
         self.launch_hint = _hint_label("")
         launch.add(self.launch_hint)
         self.detail_layout.addWidget(launch)
-        for widget in (self.f_buttons,):
+        for widget in (self.f_buttons, self.f_client):
             widget.editingFinished.connect(self._apply_launch)
-        for spin in (self.spin_client, self.spin_timeout):
-            spin.valueChanged.connect(self._apply_launch)
-        for check in (self.chk_click_launcher, self.chk_prefer_launcher):
+        self.spin_timeout.valueChanged.connect(self._apply_launch)
+        for check in (self.chk_click_launcher, self.chk_prefer_launcher, self.chk_check):
             check.toggled.connect(self._apply_launch)
 
         # 导出/危险区
@@ -836,10 +836,11 @@ class GamePage(QWidget):
         self._loading = True
         try:
             self.f_buttons.setText("；".join(launch.launch_buttons))
-            self.spin_client.setValue(max(0, launch.client_index))
+            self.f_client.setText(launch.client_slot)
             self.spin_timeout.setValue(int(round(launch.launch_timeout_s)))
             self.chk_click_launcher.setChecked(launch.click_launcher)
             self.chk_prefer_launcher.setChecked(launch.prefer_launcher)
+            self.chk_check.setChecked(launch.check_after_click)
         finally:
             self._loading = False
         self._refresh_launch_hint()
@@ -855,9 +856,11 @@ class GamePage(QWidget):
             return
         buttons = "、".join(launch.launch_buttons) if launch.launch_buttons else "内置通用词"
         parts = [f"按钮：{buttons}"]
-        if launch.client_index:
-            parts.append(f"第 {launch.client_index} 个客户端")
+        if launch.client_slot.strip():
+            parts.append(f"认「{launch.client_slot.strip()}」那个位子")
         parts.append("点启动器按钮" if launch.click_launcher else "不点启动器按钮")
+        if not launch.check_after_click:
+            parts.append("点完不核对")
         if not launch.prefer_launcher:
             parts.append("直接启动本体")
         parts.append(f"等窗口 {launch.launch_timeout_s:.0f} 秒")
@@ -869,8 +872,9 @@ class GamePage(QWidget):
         game = self.current
         game.launch = LaunchSetting(
             launch_buttons=LaunchSetting.split_buttons(self.f_buttons.text()),
-            client_index=self.spin_client.value(),
+            client_slot=self.f_client.text().strip(),
             click_launcher=self.chk_click_launcher.isChecked(),
+            check_after_click=self.chk_check.isChecked(),
             launch_timeout_s=float(self.spin_timeout.value()),
             prefer_launcher=self.chk_prefer_launcher.isChecked(),
         )

@@ -776,17 +776,23 @@ class LaunchSetting:
 
     为什么跟采集端的「启动配置」不是一回事：采集端那份是**这台机器**的属性
     （``E:\\FengYan\\fy.exe`` 换台机器就不存在），而这里存的是**这个游戏怎么进**
-    ——按钮叫什么、启动器要不要点、多客户端选第几号。这些跨机器通用，
+    ——按钮叫什么、要不要点按钮、多个账号位选哪一个。这些跨机器通用，
     所以放 studio 里按游戏记一份，推一份 ``launch.json`` 就能热更。
 
     采集端把本机的 ``game_exe``/``launcher`` 路径留着，只覆盖这里这几项。
 
+    **不写死任何按钮叫法**：不同游戏、不同启动器爱怎么叫就怎么叫
+    （开始游戏 / 进入江湖 / 登录 / 登 录），这里存的是界面上真实显示的文字，
+    采集端做「包含即匹配」。账号位同理：不存数字序号，直接存那几个字
+    （``2号`` / ``二号`` / ``角色B`` 都行）。
+
     契约::
 
         "launch": {
-          "launch_buttons": ["1号客户端", "2号客户端", "开始游戏"],
-          "client_index": 1,
+          "launch_buttons": ["开始游戏", "进入游戏", "登录"],
+          "client_slot": "2号",
           "click_launcher": true,
+          "check_after_click": true,
           "launch_timeout_s": 120,
           "prefer_launcher": true
         }
@@ -794,10 +800,12 @@ class LaunchSetting:
 
     #: 进游戏按钮的文字，按优先级排；空 = 用采集端内置通用词
     launch_buttons: list[str] = field(default_factory=list)
-    #: 多客户端启动器选第几个；0 = 不区分
-    client_index: int = 0
+    #: 多个账号位时，要点的那个位子上显示的字（留空 = 不区分，点第一个）
+    client_slot: str = ""
     #: 走启动器时要不要点按钮（少数启动器自己会进游戏）
     click_launcher: bool = True
+    #: 点完按钮后核对游戏窗口是否真的出来了
+    check_after_click: bool = True
     #: 启动后等窗口出现最多几秒
     launch_timeout_s: float = 120.0
     #: 有启动器就优先走启动器
@@ -807,10 +815,12 @@ class LaunchSetting:
         data: dict[str, Any] = {}
         if self.launch_buttons:
             data["launch_buttons"] = [str(b) for b in self.launch_buttons]
-        if self.client_index:
-            data["client_index"] = int(self.client_index)
+        if self.client_slot.strip():
+            data["client_slot"] = self.client_slot.strip()
         if not self.click_launcher:
             data["click_launcher"] = False
+        if not self.check_after_click:
+            data["check_after_click"] = False
         if abs(float(self.launch_timeout_s) - 120.0) > 0.01:
             data["launch_timeout_s"] = float(self.launch_timeout_s)
         if not self.prefer_launcher:
@@ -821,10 +831,16 @@ class LaunchSetting:
     def from_dict(cls, raw: Any) -> "LaunchSetting":
         raw = raw if isinstance(raw, dict) else {}
         buttons = raw.get("launch_buttons")
+        # 兼容老数据里的 client_index（数字）：转成能匹配 `N号` 的写法
+        slot = str(raw.get("client_slot") or "").strip()
+        if not slot:
+            index = _int_or_zero(raw.get("client_index"))
+            slot = f"{index}号" if index else ""
         return cls(
             launch_buttons=[str(b).strip() for b in (buttons or []) if str(b).strip()],
-            client_index=max(0, _int_or_zero(raw.get("client_index"))),
+            client_slot=slot,
             click_launcher=bool(raw.get("click_launcher", True)),
+            check_after_click=bool(raw.get("check_after_click", True)),
             launch_timeout_s=float(raw.get("launch_timeout_s") or 120.0),
             prefer_launcher=bool(raw.get("prefer_launcher", True)),
         )
