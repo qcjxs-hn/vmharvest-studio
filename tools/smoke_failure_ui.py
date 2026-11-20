@@ -112,19 +112,20 @@ game.failure.relaunch = False
 assert "abort_after" not in game.failure.as_dict()
 
 # 9. launch config: full-width separators must split, not become one button
-page.f_buttons.setText("开始游戏；进入江湖，登 录")
-page.f_client.setText("2号")
+page.f_slot.setText("3号客户端")
+page._add_slot()
+page.f_slot.setText("1号客户端2号客户端")   # one OCR blurb covering two entries
+page._add_slot()
 page.spin_timeout.setValue(180)
 page.chk_click_launcher.setChecked(False)
 page.chk_prefer_launcher.setChecked(True)
 page._apply_launch()
 print("launch =", json.dumps(game.launch.as_dict(), ensure_ascii=False))
-# no fixed vocabulary: any wording the launcher uses must survive verbatim
-assert game.launch.launch_buttons == ["开始游戏", "进入江湖", "登 录"], \
-    game.launch.launch_buttons
+# 想开几个就开几个，顺序按添加顺序；一次读回来两个要能拆
+assert game.launch.slots == ["3号客户端", "1号客户端", "2号客户端"], game.launch.slots
 assert game.launch.as_dict() == {
-    "launch_buttons": ["开始游戏", "进入江湖", "登 录"],
-    "client_slot": "2号", "click_launcher": False, "launch_timeout_s": 180.0,
+    "slots": ["3号客户端", "1号客户端", "2号客户端"],
+    "click_launcher": False, "launch_timeout_s": 180.0,
 }
 assert "launch.json" in page.launch_hint.text()
 
@@ -133,7 +134,7 @@ assert "launch" not in game_to_flow_json(game)
 launch_payload = launch_to_json(game)
 assert launch_payload["schema"] == LAUNCH_SCHEMA
 assert launch_payload["game"]["key"] == "mhxzx"
-assert launch_payload["launch"]["client_slot"] == "2号"
+assert launch_payload["launch"]["slots"] == ["3号客户端", "1号客户端", "2号客户端"]
 assert has_launch_config(game)
 
 # 11. blank launch = nothing to push

@@ -883,21 +883,19 @@ class LaunchSetting:
 
     为什么跟采集端的「启动配置」不是一回事：采集端那份是**这台机器**的属性
     （``E:\\FengYan\\fy.exe`` 换台机器就不存在），而这里存的是**这个游戏怎么进**
-    ——按钮叫什么、要不要点按钮、多个账号位选哪一个。这些跨机器通用，
+    ——启动器上有几个入口、每个入口叫什么。这些跨机器通用，
     所以放 studio 里按游戏记一份，推一份 ``launch.json`` 就能热更。
 
     采集端把本机的 ``game_exe``/``launcher`` 路径留着，只覆盖这里这几项。
 
-    **不写死任何按钮叫法**：不同游戏、不同启动器爱怎么叫就怎么叫
-    （开始游戏 / 进入江湖 / 登录 / 登 录），这里存的是界面上真实显示的文字，
-    采集端做「包含即匹配」。账号位同理：不存数字序号，直接存那几个字
-    （``2号`` / ``二号`` / ``角色B`` 都行）。
+    **几个客户端就开几个**：``slots`` 是一个列表，一条 = 一个要开的入口。
+    启动器上写着「1号客户端」「2号客户端」就加两条；只有一个「开始游戏」就加一条。
+    不写死任何叫法，存的就是界面上那几个字，采集端做「包含即匹配」。
 
     契约::
 
         "launch": {
-          "launch_buttons": ["开始游戏", "进入游戏", "登录"],
-          "client_slot": "2号",
+          "slots": ["1号客户端", "2号客户端"],
           "click_launcher": true,
           "check_after_click": true,
           "launch_timeout_s": 120,
@@ -905,10 +903,8 @@ class LaunchSetting:
         }
     """
 
-    #: 进游戏按钮的文字，按优先级排；空 = 用采集端内置通用词
-    launch_buttons: list[str] = field(default_factory=list)
-    #: 多个账号位时，要点的那个位子上显示的字（留空 = 不区分，点第一个）
-    client_slot: str = ""
+    #: 要开的入口，一条一个，按顺序点；空 = 用采集端内置通用词
+    slots: list[str] = field(default_factory=list)
     #: 走启动器时要不要点按钮（少数启动器自己会进游戏）
     click_launcher: bool = True
     #: 点完按钮后核对游戏窗口是否真的出来了
@@ -920,10 +916,8 @@ class LaunchSetting:
 
     def as_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {}
-        if self.launch_buttons:
-            data["launch_buttons"] = [str(b) for b in self.launch_buttons]
-        if self.client_slot.strip():
-            data["client_slot"] = self.client_slot.strip()
+        if self.slots:
+            data["slots"] = [str(s) for s in self.slots]
         if not self.click_launcher:
             data["click_launcher"] = False
         if not self.check_after_click:
@@ -937,15 +931,12 @@ class LaunchSetting:
     @classmethod
     def from_dict(cls, raw: Any) -> "LaunchSetting":
         raw = raw if isinstance(raw, dict) else {}
-        buttons = raw.get("launch_buttons")
-        # 兼容老数据里的 client_index（数字）：转成能匹配 `N号` 的写法
-        slot = str(raw.get("client_slot") or "").strip()
-        if not slot:
-            index = _int_or_zero(raw.get("client_index"))
-            slot = f"{index}号" if index else ""
+        slots = raw.get("slots")
+        if not isinstance(slots, list):
+            # 兼容旧结构：launch_buttons（通用词）+ client_slot（账号位）
+            slots = _legacy_slots(raw)
         return cls(
-            launch_buttons=[str(b).strip() for b in (buttons or []) if str(b).strip()],
-            client_slot=slot,
+            slots=[str(s).strip() for s in (slots or []) if str(s).strip()],
             click_launcher=bool(raw.get("click_launcher", True)),
             check_after_click=bool(raw.get("check_after_click", True)),
             launch_timeout_s=float(raw.get("launch_timeout_s") or 120.0),
@@ -965,6 +956,33 @@ class LaunchSetting:
         for full, half in (("；", ";"), ("，", ";"), (",", ";"), ("、", ";")):
             text = str(text or "").replace(full, half)
         return [part.strip() for part in text.split(";") if part.strip()]
+
+
+def _legacy_slots(raw: dict[str, Any]) -> list[str]:
+    """把旧的两个字段合成现在的「入口列表」，老配置不丢。
+
+    旧结构是 ``launch_buttons``（通用词）+ ``client_slot``（账号位），
+    实际含义只有一个：启动器上那个入口叫什么。合并规则：
+
+    * 两者都有 → 账号位是更精确的，用它一条；通用词留着做备选；
+    * 只有按钮 → 原样用；
+    * 只有账号位 → 用它。
+
+    这样「1号客户端 + 2号客户端」这种被误填进一个框的情况也能读出来
+    （``split_buttons`` 会拆开）。
+    """
+    buttons = [str(b).strip() for b in (raw.get("launch_buttons") or []) if str(b).strip()]
+    slot = str(raw.get("client_slot") or "").strip()
+    if not slot:
+        index = _int_or_zero(raw.get("client_index"))
+        slot = f"{index}号" if index else ""
+    merged: list[str] = []
+    if slot:
+        merged.append(slot)
+    for word in buttons:
+        if word not in merged:
+            merged.append(word)
+    return merged
 
 
 @dataclass

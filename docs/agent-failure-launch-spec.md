@@ -204,8 +204,7 @@ studio 读的时候已经自动做这个转换了（`model._legacy_rules`），
   "schema": 1,
   "game": { "key": "fengyan", "name": "烽烟破晓", "dispatcher_game_id": 9005 },
   "launch": {
-    "launch_buttons": ["开始游戏", "进入江湖", "登 录"],
-    "client_slot": "2号",
+    "slots": ["1号客户端", "2号客户端"],
     "launch_timeout_s": 150.0
   }
 }
@@ -215,30 +214,30 @@ studio 读的时候已经自动做这个转换了（`model._legacy_rules`），
 
 | `launch.*` | 含义 | 采集端怎么用 | 缺省 |
 |---|---|---|---|
-| `launch_buttons` | 进游戏按钮上真实显示的文字，按优先级排 | 逐个对 OCR 结果做**包含匹配**（现有 `launcher.find_button` 就是这个语义） | `[]` → 用 `launcher.DEFAULT_BUTTONS` |
-| `client_slot` | 多个账号位时，要点的那个位子上显示的字 | 见 §3.3，**自由文本，不是数字** | `""` → 不区分，按顺序点第一个 |
+| `slots` | **这次要开哪几个入口**，一条一个，按顺序开 | 见 §3.3，逐个对 OCR 结果做**包含匹配** | `[]` → 用 `launcher.DEFAULT_BUTTONS` |
 | `click_launcher` | 走启动器时要不要点按钮 | `.click_launcher` | true |
 | `check_after_click` | 点完按钮后核对游戏窗口是否真的出来了 | 见 §3.4 | true |
 | `launch_timeout_s` | 点了之后最多等窗口多久 | `.launch_timeout_s` | 120.0 |
 | `prefer_launcher` | 有启动器就优先走启动器 | `gameruntime.make_plan(prefer_launcher=…)` | true |
 
-### 3.3 `client_slot` —— 为什么不是数字
+### 3.3 `slots` —— 想开几个就开几个
 
-**每个启动器对账号位的叫法都不一样**：`1号客户端` / `2号` / `一号` / `角色B` / `甲服`…
-studio 里写死过「多客户端选第 N 个」，被否了——界面根本不叫"客户端"。
+**启动器上摆着几个，不等于要开几个。** 有 5 个客户端也可以只开 2 个，
+`slots` 就是用户勾出来的这份名单，长度由用户定，没有上限。
 
-所以这里存的是**界面上真实显示的那几个字**，用**包含匹配**：
+不写死任何叫法：存的是**界面上真实显示的那几个字**，逐个做**包含匹配**：
 
 ```
-在候选按钮的文字里，优先挑「包含 client_slot 的那一个」；
-挑不到就按 launch_buttons 的顺序点第一个（不要报错，那只是没命中偏好）。
+对 slots 里的每一项，在 OCR 结果里找包含它的按钮，找到就点；
+每一项点一次，按列表顺序来。某一项找不到就记日志跳过，不要让整轮启动失败。
 ```
 
 匹配前两边都去掉空白（`launcher._squash` 已经在做这件事，OCR 常把 `1号 客户端` 拆开）。
-多个候选用 `；` 分隔，按顺序试。留空 = 不区分。
 
-> **兼容**：老数据里是 `"client_index": 1`（数字），studio 读的时候会转成
-> `client_slot = "1号"`，所以两种都能读。新写入的一律用 `client_slot`。
+> **兼容**：老结构是 `launch_buttons`（通用词列表）+ `client_slot`（账号位单个字符串），
+> 语义其实是同一个东西。读到老结构时按
+> `slots = [client_slot] + launch_buttons`（去重）合并；
+> `client_index`（数字）翻成 `"N号"`。新写入的一律用 `slots`。
 
 ### 3.4 `check_after_click`
 
@@ -326,7 +325,7 @@ studio 目前按"实现"这一侧生成数据。
 - [ ] `failure.json` 的 `schema` 改成 `99` → 忽略该文件并 log，任务不失败。
 - [ ] `failure.json` 的 `dismiss` 里塞一条 `{"match": {"by":"ocr","text":"x"}}` →
       **确认整份 flow 会不会挂**；如果会挂，说明这里是硬失败点，要在加载阶段兜住并跳过这条规则。
-- [ ] `launch.json` 覆盖 `launch_buttons` 后，启动器点的是对的按钮（换一种叫法如「进入江湖」也能命中）。
+- [ ] `launch.json` 的 `slots` 有几项就开几个入口，顺序按列表；某一项找不到只记日志，不影响其它项。
 - [ ] `launch.json` 里**不含** `game_exe`/`launcher`，且本机路径没有被覆盖。
 - [ ] `when: blank` 的规则命中时，对着黑屏跑一次 → 不产生截图，结果里写明是哪条规则命中的。
 - [ ] `when: fail_streak, count: 2` + `action: relaunch` → 连续两步失败后重新拉起，`rounds` 上限生效。
@@ -345,7 +344,7 @@ studio 目前按"实现"这一侧生成数据。
 | `vmharvest_agent_pc/update.py:183-225` | 已能下载并校验任意 `files[]` 条目，**无需改动** |
 | `vmharvest_agent_pc/engine_bridge.py:728` | `dismiss=[],` —— flow 加载后接两个新文件的入口 |
 | `vmharvest_agent_pc/windowdevice.py:110-126` | `WindowBinding` 的 5 个 launch 字段，被 `launch.json` 覆盖 |
-| `vmharvest_agent_pc/windowdevice.py:411-469` | `_click_launcher`，用 `launch_buttons` / `client_index`；`client_slot` 要接在这里 |
+| `vmharvest_agent_pc/windowdevice.py:411-469` | `_click_launcher`，目前用 `launch_buttons` / `client_index`；要改成按 `slots` 逐个点 |
 | `vmharvest_agent_pc/windowdevice.py:493-552` | 启动流程，`launch_timeout_s` / `click_launcher` 在这里生效 |
 | `vmharvest/rules.py:863-890` | `_parse_dismiss`，`dismiss` 的格式由它定义 |
 | `vmharvest/runner.py:648-691` | `dismiss_cover` / `_dismiss_hit`，弹窗动作的分发处 |

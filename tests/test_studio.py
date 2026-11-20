@@ -442,8 +442,8 @@ def test_failure_rule_validation() -> None:
 def test_launch_json_ships_and_stays_out_of_flow_json(tmp_path: Path) -> None:
     """启动方式：按游戏存一份、单独推 launch.json，**不进 flow.json**。"""
     game = demo_workspace().games[0]
-    game.launch = LaunchSetting(launch_buttons=["开始游戏", "进入游戏"],
-                               client_slot="2号", click_launcher=False,
+    game.launch = LaunchSetting(slots=["1号客户端", "2号客户端"],
+                               click_launcher=False,
                                launch_timeout_s=180.0)
     result = pub.publish_release(game, tmp_path)
     assert result.ok, result.message
@@ -455,8 +455,8 @@ def test_launch_json_ships_and_stays_out_of_flow_json(tmp_path: Path) -> None:
     payload = json.loads(launch_path.read_text(encoding="utf-8"))
     assert payload["schema"] == pub.LAUNCH_SCHEMA
     assert payload["game"]["key"] == game.key
-    assert payload["launch"] == {"launch_buttons": ["开始游戏", "进入游戏"],
-                                "client_slot": "2号", "click_launcher": False,
+    assert payload["launch"] == {"slots": ["1号客户端", "2号客户端"],
+                                "click_launcher": False,
                                 "launch_timeout_s": 180.0}
 
     # flow.json 是对外定死的协议，不能因为加启动配置就多出一段
@@ -486,7 +486,7 @@ def test_launch_json_skipped_at_defaults(tmp_path: Path) -> None:
 def test_launch_setting_survives_studio_json() -> None:
     """launch 要跟着 studio.json 存下来，否则关一次 studio 就丢了。"""
     game = Game(key="g", name="G")
-    game.launch = LaunchSetting(launch_buttons=["江湖"], client_slot="二号",
+    game.launch = LaunchSetting(slots=["1号客户端", "2号客户端", "开始游戏"],
                                click_launcher=False, launch_timeout_s=90.0,
                                prefer_launcher=False, check_after_click=False)
     back = Game.from_dict(json.loads(json.dumps(game.as_dict())))
@@ -554,13 +554,31 @@ def test_shipped_default_configs_parse_in_engine() -> None:
         assert parsed.dismiss, f"{game.key}: 弹窗配置被引擎丢了"
 
 
-def test_launch_setting_reads_legacy_client_index() -> None:
-    """老数据里存的是 client_index（数字），要能读成「N号」而不是丢掉。"""
+def test_launch_setting_reads_legacy_fields() -> None:
+    """老数据（launch_buttons + client_slot / client_index）要能读，不能丢。"""
     back = LaunchSetting.from_dict({"client_index": 3, "launch_buttons": ["a"]})
-    assert back.client_slot == "3号"
-    assert LaunchSetting.from_dict({"client_index": 0}).client_slot == ""
-    # 新的自由写法优先
-    assert LaunchSetting.from_dict({"client_index": 3, "client_slot": "二号"}).client_slot == "二号"
+    assert "3号" in back.slots and "a" in back.slots, back.slots
+
+    only_slot = LaunchSetting.from_dict({"client_slot": "二号"})
+    assert only_slot.slots == ["二号"]
+
+    only_buttons = LaunchSetting.from_dict({"launch_buttons": ["开始游戏"]})
+    assert only_buttons.slots == ["开始游戏"]
+
+    # 空 -> 空
+    assert LaunchSetting.from_dict({}).slots == []
+
+
+def test_launch_slots_is_open_ended() -> None:
+    """要开几个由用户说了算：启动器上有 5 个也可以只开 2 个，也可以开 5 个。"""
+    two = LaunchSetting(slots=["3号客户端", "5号客户端"])
+    assert two.as_dict()["slots"] == ["3号客户端", "5号客户端"]
+
+    five = LaunchSetting(slots=[f"{i}号客户端" for i in range(1, 6)])
+    assert len(five.as_dict()["slots"]) == 5
+
+    # 不等于启动器上摆着几个，也没有上限
+    assert len(LaunchSetting(slots=[f"入口{i}" for i in range(30)]).as_dict()["slots"]) == 30
 
 
 def test_release_verify_roundtrip(tmp_path: Path) -> None:

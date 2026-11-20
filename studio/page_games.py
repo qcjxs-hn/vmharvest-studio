@@ -44,11 +44,14 @@ FAILURE_PRESETS = (
 )
 
 
-def _ocr_text_cell(page: QWidget, line: QLineEdit) -> QHBoxLayout:
+def _ocr_text_cell(page: QWidget, line: QLineEdit, multiline: bool = False) -> QHBoxLayout:
     """给一个文字输入框配上「框选识别」按钮。
 
     本软件里凡是需要填"界面上那串字"的地方都该有它：不用手打，
     框一下让 OCR 读出来，也不会打错字。
+
+    ``multiline=True`` 时用多行输入框——那种「一条一个入口」的列表
+    经常要一次填好几个，单行挤不下也看不清。
     """
     row = QHBoxLayout()
     row.setContentsMargins(0, 0, 0, 0)
@@ -84,12 +87,44 @@ def _ocr_text_cell(page: QWidget, line: QLineEdit) -> QHBoxLayout:
                 QMessageBox.information(page, "没读到文字",
                                         why + "\n\n也可以直接在左边手填。")
             return
+        # 多行框：读回来的是连在一起的一串，先按已知的入口名拆开再填
+        if multiline:
+            names = _split_slot_names(text)
+            text = "；".join(names) if len(names) > 1 else text
         line.setText(text)
         line.setFocus()
 
     button.clicked.connect(_pick)
     row.addWidget(button)
     return row
+
+
+def _split_slot_names(text: str) -> list[str]:
+    """把一次框选读回来的一串字拆成入口名。
+
+    启动器上几个入口常常挨着排（「1号客户端」「2号客户端」），
+    一次框进去 OCR 会读成 ``1号客户端2号客户端``。按 ``N号…`` 的规律切开，
+    切不出来就原样返回一条。
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return []
+    parts = LaunchSetting.split_buttons(raw)
+    if len(parts) > 1:
+        return parts
+    import re
+    # 「1号客户端2号客户端」→ ['1号客户端', '2号客户端']
+    hits = [m.start() for m in re.finditer(r"(?=[0-9一二三四五六七八九十]+号)", raw)]
+    if len(hits) > 1:
+        cuts = hits[1:]
+        pieces = []
+        start = 0
+        for cut in cuts:
+            pieces.append(raw[start:cut].strip())
+            start = cut
+        pieces.append(raw[start:].strip())
+        return [p for p in pieces if p]
+    return [raw]
 
 
 def _dismiss_action_label(entry: dict) -> str:
@@ -485,34 +520,30 @@ class GamePage(QWidget):
 
         # 启动方式：按游戏记一份，推 launch.json 热更，**不写进 flow.json**
         launch = Card("启动方式",
-                      "这个游戏怎么启动。按游戏存一份，可单独热更——"
+                      "你想开哪几个，就加哪几条。按游戏存一份，可单独热更——"
                       "换了版本按钮文字变了，推一次 launch.json 就行，不用重发流程")
         launch.add(_hint_label(
             "采集端那台机器的游戏路径（game_exe/launcher）不在这里配：那是机器的属性，"
-            "换台机器就不一样。这里只管跨机器通用的部分。"))
-        self.f_buttons = QLineEdit()
-        self.f_buttons.setPlaceholderText("开始游戏；进入游戏；启动游戏")
-        cap = QLabel("进游戏按钮文字")
-        cap.setObjectName("Muted")
-        launch.add(cap)
-        launch.add_layout(_ocr_text_cell(self, self.f_buttons))
-        launch.add(_hint_label(
-            "填启动器上真正显示的那几个字，按优先级用「；」或「,」分开。"
-            "界面上叫什么就写什么——「开始游戏」「进入江湖」「登 录」都行，"
-            "不限于某个说法。留空 = 用内置通用词。"))
+            "换台机器就不一样。这里只管「这次要开哪些入口」。"))
 
-        # 账号位：每个启动器叫法都不一样（1号客户端 / 2号 / 一号 / 甲服…），
-        # 所以不写死数字，让人直接填界面上那几个字。
-        self.f_client = QLineEdit()
-        self.f_client.setPlaceholderText("留空 = 随便点第一个；例如 2号  或  二号  或  角色B")
-        cap2 = QLabel("要开哪一个（可留空）")
-        cap2.setObjectName("Muted")
-        launch.add(cap2)
-        launch.add_layout(_ocr_text_cell(self, self.f_client))
+        self.launch_host = QWidget()
+        self.launch_layout = QVBoxLayout(self.launch_host)
+        self.launch_layout.setContentsMargins(0, 0, 0, 0)
+        self.launch_layout.setSpacing(6)
+        launch.add(self.launch_host)
+
+        add = QHBoxLayout()
+        self.f_slot = QLineEdit()
+        self.f_slot.setPlaceholderText("要开的那个入口叫什么，如 1号客户端 / 开始游戏")
+        btn_slot_add = QPushButton("＋ 添加")
+        btn_slot_add.clicked.connect(self._add_slot)
+        add.addLayout(_ocr_text_cell(self, self.f_slot, multiline=True), 1)
+        add.addWidget(btn_slot_add)
+        launch.add_layout(add)
         launch.add(_hint_label(
-            "启动器上有多个账号位时，填上你要的那个位子上显示的字，"
-            "多个候选用「；」分开。命中不了就按顺序点第一个。"
-            "只有一个按钮的游戏留空即可。"))
+            "一条 = 一个要开的入口。启动器上有 5 个但只想开 2 个，就只加 2 条；"
+            "开哪几个你说了算，跟启动器上摆着几个无关。"
+            "留空 = 用内置通用词。框选识别可以一次框进多个，会自动拆成几条。"))
 
         self.spin_timeout = SafeSpinBox()
         self.spin_timeout.setRange(10, 600)
@@ -547,8 +578,6 @@ class GamePage(QWidget):
         self.launch_hint = _hint_label("")
         launch.add(self.launch_hint)
         self.detail_layout.addWidget(launch)
-        for widget in (self.f_buttons, self.f_client):
-            widget.editingFinished.connect(self._apply_launch)
         self.spin_timeout.valueChanged.connect(self._apply_launch)
         for check in (self.chk_click_launcher, self.chk_prefer_launcher, self.chk_check):
             check.toggled.connect(self._apply_launch)
@@ -627,8 +656,8 @@ class GamePage(QWidget):
     def _set_enabled(self, value: bool) -> None:
         for widget in (self.f_name, self.f_key, self.f_package, self.f_activity,
                        self.f_w, self.f_h, self.f_icon, self.f_note, self.f_servers,
-                       self.f_game_id, self.dis_text, self.dis_act, self.f_buttons,
-                       self.f_client, self.rule_when, self.rule_arg, self.rule_action,
+                       self.f_game_id, self.dis_text, self.dis_act, self.f_slot,
+                       self.rule_when, self.rule_arg, self.rule_action,
                        self.chk_click_launcher, self.chk_prefer_launcher, self.chk_check):
             widget.setEnabled(value)
         self.btn_del.setEnabled(value)
@@ -944,20 +973,123 @@ class GamePage(QWidget):
 
     # ------------------------------------------------------------------
     # 启动方式（game.launch，推 launch.json，不进 flow.json）
+    #   一条 slot = 一个要开的入口。几个客户端就加几条。
     # ------------------------------------------------------------------
     def _load_launch(self, game: Game) -> None:
         launch = game.launch or LaunchSetting()
         self._loading = True
         try:
-            self.f_buttons.setText("；".join(launch.launch_buttons))
-            self.f_client.setText(launch.client_slot)
             self.spin_timeout.setValue(int(round(launch.launch_timeout_s)))
             self.chk_click_launcher.setChecked(launch.click_launcher)
             self.chk_prefer_launcher.setChecked(launch.prefer_launcher)
             self.chk_check.setChecked(launch.check_after_click)
         finally:
             self._loading = False
+        self._rebuild_slots()
         self._refresh_launch_hint()
+
+    def _rebuild_slots(self) -> None:
+        clear_layout(self.launch_layout)
+        game = self.current
+        if game is None:
+            return
+        slots = game.launch.slots if game.launch is not None else []
+        if not slots:
+            self.launch_layout.addWidget(_hint_label(
+                "还没配入口：会按内置通用词点一下。要精确指定就加一条。"))
+            return
+        for index, name in enumerate(slots):
+            self.launch_layout.addWidget(self._slot_row(index, name))
+
+    def _slot_row(self, index: int, name: str) -> QWidget:
+        row = QWidget()
+        line = QHBoxLayout(row)
+        line.setContentsMargins(10, 6, 10, 6)
+        line.setSpacing(8)
+        num = QLabel(f"{index + 1}")
+        num.setObjectName("Dim")
+        line.addWidget(num)
+        label = QLabel(f"开「{name}」")
+        label.setWordWrap(True)
+        line.addWidget(label, 1)
+        up = QPushButton("↑")
+        up.setObjectName("Mini")
+        up.setFixedSize(26, 26)
+        up.setEnabled(index > 0)
+        up.clicked.connect(lambda _c=False, i=index: self._move_slot(i, -1))
+        line.addWidget(up)
+        down = QPushButton("↓")
+        down.setObjectName("Mini")
+        down.setFixedSize(26, 26)
+        down.setEnabled(index < len(self.current.launch.slots) - 1)
+        down.clicked.connect(lambda _c=False, i=index: self._move_slot(i, 1))
+        line.addWidget(down)
+        btn = QPushButton("移除")
+        btn.setObjectName("Ghost")
+        btn.setFixedHeight(26)
+        btn.clicked.connect(lambda _c=False, i=index: self._remove_slot(i))
+        line.addWidget(btn)
+        row.setStyleSheet("background: rgba(255,255,255,0.04); border-radius: 8px;")
+        return row
+
+    def _ensure_launch(self) -> LaunchSetting:
+        game = self.current
+        if game.launch is None:
+            game.launch = LaunchSetting()
+        return game.launch
+
+    def _append_slots(self, names: list[str]) -> None:
+        if self.current is None:
+            return
+        slots = self._ensure_launch().slots
+        added = 0
+        for name in names:
+            if name and name not in slots:
+                slots.append(name)
+                added += 1
+        if not added:
+            return
+        self.current.updated = now_iso()
+        self._rebuild_slots()
+        self._refresh_launch_hint()
+        self.changed.emit()
+
+    def _add_slot(self) -> None:
+        if self.current is None:
+            return
+        raw = self.f_slot.text().strip()
+        if not raw:
+            return
+        # 一次框选进来好几个（比如「1号客户端2号客户端」）也要能拆开
+        names = LaunchSetting.split_buttons(raw)
+        if len(names) <= 1:
+            names = _split_slot_names(raw)
+        self.f_slot.clear()
+        self._append_slots([n for n in names if n])
+
+    def _remove_slot(self, index: int) -> None:
+        if self.current is None or self.current.launch is None:
+            return
+        slots = self.current.launch.slots
+        if not 0 <= index < len(slots):
+            return
+        slots.pop(index)
+        self.current.updated = now_iso()
+        self._rebuild_slots()
+        self._refresh_launch_hint()
+        self.changed.emit()
+
+    def _move_slot(self, index: int, delta: int) -> None:
+        if self.current is None or self.current.launch is None:
+            return
+        slots = self.current.launch.slots
+        target = index + delta
+        if not (0 <= index < len(slots) and 0 <= target < len(slots)):
+            return
+        slots[index], slots[target] = slots[target], slots[index]
+        self.current.updated = now_iso()
+        self._rebuild_slots()
+        self.changed.emit()
 
     def _refresh_launch_hint(self) -> None:
         game = self.current
@@ -968,10 +1100,9 @@ class GamePage(QWidget):
             self.launch_hint.setText(
                 "现在全是默认值，不会生成 launch.json；改动任意一项就会开始推送。")
             return
-        buttons = "、".join(launch.launch_buttons) if launch.launch_buttons else "内置通用词"
-        parts = [f"按钮：{buttons}"]
-        if launch.client_slot.strip():
-            parts.append(f"认「{launch.client_slot.strip()}」那个位子")
+        parts = []
+        parts.append(f"要开 {len(launch.slots)} 个：" + "、".join(launch.slots)
+                     if launch.slots else "入口：内置通用词")
         parts.append("点启动器按钮" if launch.click_launcher else "不点启动器按钮")
         if not launch.check_after_click:
             parts.append("点完不核对")
@@ -984,14 +1115,11 @@ class GamePage(QWidget):
         if self._loading or self.current is None:
             return
         game = self.current
-        game.launch = LaunchSetting(
-            launch_buttons=LaunchSetting.split_buttons(self.f_buttons.text()),
-            client_slot=self.f_client.text().strip(),
-            click_launcher=self.chk_click_launcher.isChecked(),
-            check_after_click=self.chk_check.isChecked(),
-            launch_timeout_s=float(self.spin_timeout.value()),
-            prefer_launcher=self.chk_prefer_launcher.isChecked(),
-        )
+        launch = self._ensure_launch()
+        launch.click_launcher = self.chk_click_launcher.isChecked()
+        launch.check_after_click = self.chk_check.isChecked()
+        launch.launch_timeout_s = float(self.spin_timeout.value())
+        launch.prefer_launcher = self.chk_prefer_launcher.isChecked()
         game.updated = now_iso()
         self._refresh_launch_hint()
         self.changed.emit()
