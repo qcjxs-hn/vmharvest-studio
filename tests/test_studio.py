@@ -2423,6 +2423,57 @@ def test_rebuild_does_not_leak_widgets() -> None:
     canvas.deleteLater()
 
 
+def test_read_region_text_joins_without_separators() -> None:
+    """框选识别读出来的字要能直接当 match.text 用。
+
+    引擎的 text 是**包含匹配**，所以拼行时不能插空格/换行——
+    否则「今天不再提示」变成「今天 不再 提示」就永远匹配不上。
+    """
+
+    class Block:
+        def __init__(self, text, left, top, right, bottom):
+            self.text, self.left, self.top = text, left, top
+            self.right, self.bottom = right, bottom
+
+    class FakeOcr:
+        def __init__(self, blocks):
+            self.blocks = blocks
+
+        def recognize(self, png, width=0, height=0):
+            return list(self.blocks)
+
+    from studio.ocr_probe import read_region_text
+
+    frame = b"\x00" * (100 * 100 * 4)
+    one_line = FakeOcr([Block("今天", 10, 100, 60, 130),
+                        Block("不再", 65, 101, 115, 131),
+                        Block("提示", 120, 99, 170, 129)])
+    got = read_region_text(frame, 100, 100, None, ocr=one_line)
+    assert got == "今天不再提示", got
+
+    two_lines = FakeOcr([Block("连接失败", 10, 50, 200, 80),
+                         Block("请重新登录", 10, 120, 220, 150)])
+    got = read_region_text(frame, 100, 100, None, ocr=two_lines)
+    assert got == "连接失败请重新登录", got
+    assert "\n" not in got and " " not in got
+
+    # OCR 挂了 / 没结果 -> 空串，不能抛
+    class Boom:
+        def recognize(self, *a, **k):
+            raise RuntimeError("down")
+
+    assert read_region_text(frame, 100, 100, None, ocr=Boom()) == ""
+    assert read_region_text(frame, 100, 100, None, ocr=FakeOcr([])) == ""
+
+
+def test_crop_rejects_truncated_frame() -> None:
+    """截屏偶尔拿回半帧（窗口刚变大小），不能让 PIL 抛异常打崩界面。"""
+    from studio.ocr_probe import crop_image_bytes
+
+    png, dx, dy = crop_image_bytes(b"\x00" * 10, 100, 100, None)
+    assert png == b"" and (dx, dy) == (0, 0)
+
+
 def test_mini_buttons_fit_their_glyph() -> None:
     """↑/↓ 这种小的方按钮，文字必须塞得进去。
 

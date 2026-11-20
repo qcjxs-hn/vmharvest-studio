@@ -44,6 +44,57 @@ FAILURE_PRESETS = (
 )
 
 
+def _ocr_text_cell(page: QWidget, line: QLineEdit) -> QHBoxLayout:
+    """给一个文字输入框配上「框选识别」按钮。
+
+    本软件里凡是需要填"界面上那串字"的地方都该有它：不用手打，
+    框一下让 OCR 读出来，也不会打错字。
+    """
+    row = QHBoxLayout()
+    row.setContentsMargins(0, 0, 0, 0)
+    row.setSpacing(6)
+    row.addWidget(line, 1)
+
+    button = QPushButton("框选识别")
+    button.setObjectName("Ghost")
+    button.setCursor(Qt.PointingHandCursor)
+    button.setFixedHeight(28)
+    button.setToolTip(
+        "截一张游戏画面 → 框出那个按钮/文字 → 自动 OCR 读出上面的字填进来。\n"
+        "也可以在左边直接手填。")
+
+    def _pick() -> None:
+        game = page.current if hasattr(page, "current") else None
+        if game is None:
+            return
+        from PySide6.QtWidgets import QApplication, QMessageBox
+
+        from .dialogs import _ocr_region_text, _alive
+
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            text = _ocr_region_text(game, page)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not _alive(line):
+            return
+        if not text:
+            QMessageBox.information(
+                page, "没读到文字",
+                "框里没认出字。可能是：\n"
+                "• 框太小或框歪了（把整行字都框进去，宽一点没关系）\n"
+                "• OCR 服务没开（设置页里配的地址）\n"
+                "• 那块本来就没什么字\n\n"
+                "也可以直接在左边手填。")
+            return
+        line.setText(text)
+        line.setFocus()
+
+    button.clicked.connect(_pick)
+    row.addWidget(button)
+    return row
+
+
 def _dismiss_action_label(entry: dict) -> str:
     """把一条 dismiss 规则的动作翻成人话，跟引擎 _parse_dismiss 的四种写法对齐。"""
     if "press" in entry:
@@ -337,7 +388,7 @@ class GamePage(QWidget):
         self.adv_text.setPlaceholderText("要点的按钮文字，如「踏入仙途」")
         btn_add = QPushButton("＋ 添加")
         btn_add.clicked.connect(self._add_advance)
-        add_row.addWidget(self.adv_text, 1)
+        add_row.addLayout(_ocr_text_cell(self, self.adv_text), 1)
         add_row.addWidget(btn_add)
         adv.add_layout(add_row)
         self.detail_layout.addWidget(adv)
@@ -365,7 +416,7 @@ class GamePage(QWidget):
             "按 ESC / 返回键 / Home：适合按钮位置乱跳的公告弹窗，比点坐标稳")
         btn_dis_add = QPushButton("＋ 添加")
         btn_dis_add.clicked.connect(self._add_dismiss)
-        dis_add.addWidget(self.dis_text, 0, 0)
+        dis_add.addLayout(_ocr_text_cell(self, self.dis_text), 0, 0)
         dis_add.addWidget(self.dis_act, 0, 1)
         dis_add.addWidget(btn_dis_add, 0, 2)
         preset_row = QHBoxLayout()
@@ -412,7 +463,7 @@ class GamePage(QWidget):
         btn_rule_add = QPushButton("＋ 添加规则")
         btn_rule_add.clicked.connect(self._add_rule)
         rule_add.addWidget(self.rule_when, 0, 0)
-        rule_add.addWidget(self.rule_arg, 0, 1)
+        rule_add.addLayout(_ocr_text_cell(self, self.rule_arg), 0, 1)
         rule_add.addWidget(self.rule_action, 0, 2)
         rule_add.addWidget(btn_rule_add, 0, 3)
         rule_add.setColumnStretch(1, 1)
@@ -447,7 +498,7 @@ class GamePage(QWidget):
         cap = QLabel("进游戏按钮文字")
         cap.setObjectName("Muted")
         launch.add(cap)
-        launch.add(self.f_buttons)
+        launch.add_layout(_ocr_text_cell(self, self.f_buttons))
         launch.add(_hint_label(
             "填启动器上真正显示的那几个字，按优先级用「；」或「,」分开。"
             "界面上叫什么就写什么——「开始游戏」「进入江湖」「登 录」都行，"
@@ -460,7 +511,7 @@ class GamePage(QWidget):
         cap2 = QLabel("要开哪一个（可留空）")
         cap2.setObjectName("Muted")
         launch.add(cap2)
-        launch.add(self.f_client)
+        launch.add_layout(_ocr_text_cell(self, self.f_client))
         launch.add(_hint_label(
             "启动器上有多个账号位时，填上你要的那个位子上显示的字，"
             "多个候选用「；」分开。命中不了就按顺序点第一个。"

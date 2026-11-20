@@ -115,7 +115,7 @@ class MatchEditor(QWidget):
             self.text = QLineEdit(match.text)
             self.text.setPlaceholderText("要识别的文字，如「整理」")
             self.text.editingFinished.connect(self._emit)
-            self._add_row("文字", self.text)
+            self._add_row("文字", _text_with_ocr_row(self, self.text, lambda: self.game))
             self.contains = QCheckBox("包含即可（不要求完全相同）")
             self.contains.setChecked(match.contains)
             self.contains.toggled.connect(self._emit)
@@ -1440,6 +1440,86 @@ def _region_row(dialog: QWidget, line: QLineEdit, game: Game,
         if region is None:
             return
         line.setText(",".join(str(v) for v in region))
+        line.setFocus()
+
+    button.clicked.connect(_pick)
+    box.addWidget(button)
+    return holder
+
+
+def _ocr_region_text(game, dialog: QWidget | None = None) -> str:
+    """框一块画面 → OCR 读出里面的字 → 返回文字（空串表示没读到/取消了）。
+
+    这是「我知道按钮在哪、但不想手打那串字」的路径。跟 :func:`_region_row`
+    的区别是那边填的是坐标，这边填的是**文字**。
+
+    裁框的时候四周留了余量（``CROP_MARGIN``），所以框得松一点也不会切字。
+    """
+    from .picker import _alive, pick_region
+
+    region = pick_region(int(game.width), int(game.height), hide_widget=None,
+                         window_title=game.name)
+    if region is None:
+        return ""
+    from .ocr_probe import crop_image_bytes, read_region_text
+    from .picker import find_game_window, grab_client_bytes
+
+    hwnd = find_game_window(game.name)
+    if not hwnd:
+        return ""
+    grabbed = grab_client_bytes(hwnd)
+    if grabbed is None:
+        return ""
+    data, width, height = grabbed
+    return read_region_text(data, width, height, region)
+
+
+def _text_with_ocr_row(dialog: QWidget, line: QLineEdit, game_of) -> QWidget:
+    """「输入框 + 框选识别」组合行：手填或框选都行。
+
+    ``game_of`` 是个取当前 Game 的小函数（页面上的当前游戏会变，
+    不能在建控件时就把 game 定死）。
+    """
+    holder = QWidget()
+    box = QHBoxLayout(holder)
+    box.setContentsMargins(0, 0, 0, 0)
+    box.setSpacing(6)
+    box.addWidget(line, 1)
+
+    button = QPushButton("框选识别")
+    button.setObjectName("Ghost")
+    button.setCursor(Qt.PointingHandCursor)
+    button.setToolTip(
+        "点一下：截一张游戏画面 → 把那个按钮/文字框出来 → 自动 OCR 读出上面的字填进来。\n"
+        "不用手打，也不会打错字。\n\n"
+        "也可以在左边直接手填。")
+    button.setFixedHeight(28)
+
+    def _pick() -> None:
+        game = game_of()
+        if game is None:
+            return
+        from PySide6.QtWidgets import QApplication, QMessageBox
+
+        from .picker import _alive
+
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            text = _ocr_region_text(game, dialog)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not _alive(line):
+            return
+        if not text:
+            QMessageBox.information(
+                dialog, "没读到文字",
+                "框里没认出字。可能是：\n"
+                "• 框太小或框歪了（把整行字都框进去，宽一点没关系）\n"
+                "• OCR 服务没开（设置页里配的地址）\n"
+                "• 那块本来就没什么字\n\n"
+                "也可以直接在左边手填。")
+            return
+        line.setText(text)
         line.setFocus()
 
     button.clicked.connect(_pick)

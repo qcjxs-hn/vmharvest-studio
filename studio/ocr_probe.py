@@ -46,8 +46,15 @@ def crop_image_bytes(data: bytes, width: int, height: int,
     else:
         right, bottom = width, height
 
-    image = Image.frombuffer("RGBA", (width, height), data, "raw", "BGRA", 0, 1)
-    crop = image.crop((left, top, right, bottom)).convert("RGB")
+    # 字节数和宽高对不上就别硬喂给 PIL：frombuffer 会抛 ValueError，
+    # 截屏偶尔拿回半帧（窗口刚变大/刚启动）时不能让上层崩溃。
+    if len(data) < width * height * 4:
+        return b"", 0, 0
+    try:
+        image = Image.frombuffer("RGBA", (width, height), data, "raw", "BGRA", 0, 1)
+        crop = image.crop((left, top, right, bottom)).convert("RGB")
+    except (ValueError, OSError):
+        return b"", 0, 0
     buffer = io.BytesIO()
     crop.save(buffer, "PNG")
     return buffer.getvalue(), left, top
@@ -119,6 +126,51 @@ def text_block_centre(data: bytes, width: int, height: int,
     if box is None:
         return None
     return ((box[0] + box[2]) // 2, (box[1] + box[3]) // 2)
+
+
+def read_region_text(data: bytes, width: int, height: int,
+                     region: Iterable[int] | None = None,
+                     ocr=None) -> str:
+    """把框里的字**读出来**，用于「框一下就把文字填进输入框」。
+
+    跟 :func:`locate_text` 的方向相反：那边是「我知道字、找它在哪」，
+    这里是「我只知道位置、字是什么让 OCR 说」。
+
+    多行会按阅读顺序拼起来（先上后下、同一行先左后右），
+    拼的时候不加分隔符——脚本里的 ``text`` 是**包含匹配**，
+    带换行/空格反而会让它在引擎里永远匹配不上。
+    """
+    png, _dx, _dy = crop_image_bytes(data, width, height, region)
+    if not png:
+        return ""
+    if ocr is None:
+        ocr = _service_ocr()
+    if ocr is None:
+        return ""
+    try:
+        blocks = ocr.recognize(png, width, height)
+    except Exception:  # noqa: BLE001 —— OCR 挂了就当没读到
+        return ""
+    rows = [b for b in blocks if str(getattr(b, "text", "")).strip()]
+    if not rows:
+        return ""
+    # 先按纵向分组（同一行），再在行内按左到右拼
+    rows.sort(key=lambda b: (int(b.top), int(b.left)))
+    heights = [max(1, int(b.bottom) - int(b.top)) for b in rows]
+    line_height = max(1, sum(heights) // len(heights))
+    lines: list[list] = []
+    for block in rows:
+        if lines:
+            last_top = min(int(b.top) for b in lines[-1])
+            if abs(int(block.top) - last_top) < line_height * 0.6:
+                lines[-1].append(block)
+                continue
+        lines.append([block])
+    pieces = []
+    for line in lines:
+        line.sort(key=lambda b: int(b.left))
+        pieces.append("".join(str(b.text).strip() for b in line))
+    return "".join(pieces)
 
 
 def bright_ratio_of(window_title: str, region: Iterable[int],
