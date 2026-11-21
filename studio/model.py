@@ -628,6 +628,12 @@ class Flow:
     description: str = ""
     enabled: bool = True
     items: list[dict[str, Any]] = field(default_factory=list)
+    #: 游离积木：画在图上的空白处、**还没接进流程**的积木块。
+    #:
+    #: 为什么不放进 ``items``：``items`` 的顺序就是执行顺序，放进去它就被执行了。
+    #: 拖到空白处新建的积木先落在这里，等用户把它拖到两个节点之间才接进流程。
+    #: 只存 studio.json，**永不导出到 flow.json**，引擎完全看不到。
+    floating: list[dict[str, Any]] = field(default_factory=list)
     #: extends：继承另一个流程（原样透传；本应用里编辑 items 就是最终结果）
     extends: str = ""
     #: 该流程产出的业务图文件名（按出现顺序推导，可在 GUI 里看）
@@ -637,10 +643,13 @@ class Flow:
         return [str(i.get("block")) for i in self.items if i.get("kind") == "block"]
 
     def as_dict(self) -> dict[str, Any]:
-        return {"key": self.key, "label": self.label or self.key,
+        data = {"key": self.key, "label": self.label or self.key,
                 "description": self.description, "enabled": self.enabled,
                 "extends": self.extends,
                 "color": self.color, "items": copy.deepcopy(self.items), "_id": self.id}
+        if self.floating:
+            data["_floating"] = copy.deepcopy(self.floating)
+        return data
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "Flow":
@@ -664,6 +673,8 @@ class Flow:
             description=str(raw.get("description") or ""),
             enabled=bool(raw.get("enabled", True)),
             items=items,
+            floating=[dict(i) for i in (raw.get("_floating") or [])
+                      if isinstance(i, dict)],
             extends=str(raw.get("extends") or ""),
             color=str(raw.get("color") or "#7B61FF"),
         )

@@ -114,7 +114,7 @@ class FlowGraphView(QWidget):
         self._selected_edge = None
         self._pan = QPoint(0, 0)
         if flow is not None:
-            for item in self._items():
+            for item in self._all_nodes():
                 item_id = str(item.get("id") or "")
                 x, y = item.get("_x"), item.get("_y")
                 if item_id and isinstance(x, (int, float)) and isinstance(y, (int, float)):
@@ -133,8 +133,12 @@ class FlowGraphView(QWidget):
             return []
         return [i for i in self.flow.items if i.get("kind") == "note"]
 
+    def _floating(self) -> list[dict]:
+        """还没接进流程的积木（只画、不执行、不连线上）。"""
+        return list(self.flow.floating) if self.flow is not None else []
+
     def _all_nodes(self) -> list[dict]:
-        return self._items() + self._notes()
+        return self._items() + self._notes() + self._floating()
 
     def _by_id(self, item_id: str) -> dict | None:
         return next((i for i in self._all_nodes() if str(i.get("id") or "") == item_id), None)
@@ -143,9 +147,16 @@ class FlowGraphView(QWidget):
         pos = self._positions.get(item_id)
         if pos is not None:
             return pos
-        index = next((n for n, i in enumerate(self._items())
-                      if str(i.get("id") or "") == item_id), 0)
-        return QPoint(MARGIN_X, MARGIN_Y + index * (NODE_H + NODE_GAP))
+        # 没有存过位置：流程节点按顺序往下排；游离积木和备注摆到右边，
+        # 一眼能看出"这帮人还没接进流程"
+        for index, i in enumerate(self._items()):
+            if str(i.get("id") or "") == item_id:
+                return QPoint(MARGIN_X, MARGIN_Y + index * (NODE_H + NODE_GAP))
+        for index, i in enumerate(self._floating()):
+            if str(i.get("id") or "") == item_id:
+                return QPoint(MARGIN_X + NODE_W + 80,
+                              MARGIN_Y + index * (NODE_H + NODE_GAP))
+        return QPoint(MARGIN_X + NODE_W + 80, MARGIN_Y)
 
     def _rect_of(self, item_id: str) -> QRectF:
         item = self._by_id(item_id)
@@ -158,10 +169,11 @@ class FlowGraphView(QWidget):
                 for item in self._items()]
 
     def _node_at(self, pos: QPoint) -> str:
-        for item, rect in reversed(self._node_rects() + [
-                (n, self._rect_of(str(n.get("id") or ""))) for n in self._notes()]):
-            if rect.contains(QPointF(pos)):
-                return str(item.get("id") or "")
+        """命中的节点 id（流程节点 / 备注 / 游离积木都算）。"""
+        for item in reversed(self._all_nodes()):
+            item_id = str(item.get("id") or "")
+            if self._rect_of(item_id).contains(QPointF(pos)):
+                return item_id
         return ""
 
     # --- 连线 = 列表相邻关系 -----------------------------------------
@@ -179,12 +191,57 @@ class FlowGraphView(QWidget):
         rect = self._rect_of(item_id)
         return QPointF(rect.center().x(), rect.top())
 
+    # --- 分支 ----------------------------------------------------------
+    def _branch_of(self, item_id: str) -> dict | None:
+        """这个节点里有条件分支吗？有就返回第一个分支步骤的信息。
+
+        分支是**积木里的一个步骤**（``action == "branch"``），不是流程项。
+        引擎语义（``runner._run_branch``）：命中跑 ``then``、没命中跑 ``else``，
+        **两段跑完都继续主流程的下一步**——不是跳到流程里别的节点。
+        所以图上两个出口要汇合到同一个下游节点，不能各连一个。
+
+        返回 ``{"then": n, "else": n, "jump_to": str, "label": str}``。
+        """
+        item = self._by_id(item_id)
+        if item is None or item.get("kind") == "note":
+            return None
+        try:
+            steps = self._expand_one(item)
+        except Exception:  # noqa: BLE001
+            return None
+        branch = next((s for s in steps if s.action == "branch"), None)
+        if branch is None:
+            return None
+        # Match 没有 label()，只有 Step 有；分支的说明就用步骤名
+        label = str(branch.name or "").strip()
+        if not label and branch.match is not None:
+            label = str(getattr(branch.match, "text", "") or "").strip()
+        return {
+            "then": len(branch.then_steps),
+            "else": len(branch.else_steps),
+            "jump_to": (branch.jump_to or "").strip(),
+            "label": label,
+            "max_loops": int(branch.max_loops or 3),
+        }
+
+    def _branch_ports(self, item_id: str) -> dict[str, QPointF]:
+        """分支节点的两个出口点：右侧偏上=命中，右侧偏下=未命中。"""
+        rect = self._rect_of(item_id)
+        return {
+            "then": QPointF(rect.right(), rect.center().y() - 12),
+            "else": QPointF(rect.right(), rect.center().y() + 12),
+        }
+
     # ------------------------------------------------------------------
     # 撤销
     # ------------------------------------------------------------------
-    def _snapshot(self) -> list[dict]:
+    def _snapshot(self) -> dict:
+        """撤销快照：items 和 floating 都要存，否则撤销后游离积木会状态错乱。"""
         import copy
-        return copy.deepcopy(self.flow.items) if self.flow is not None else []
+        if self.flow is None:
+            return {"items": [], "floating": []}
+        return {"items": copy.deepcopy(self.flow.items),
+                "floating": copy.deepcopy(self.flow.floating)}
 
     def _push_undo(self) -> None:
         if self.flow is None:
@@ -194,21 +251,22 @@ class FlowGraphView(QWidget):
             self._undo.pop(0)
         self._redo.clear()
 
+    def _restore(self, snap: dict) -> None:
+        self.flow.items = snap.get("items", [])
+        self.flow.floating = snap.get("floating", [])
+        self._reload_positions()
+
     def undo(self) -> None:
         if self.flow is None or not self._undo:
             return
         self._redo.append(self._snapshot())
-        self.flow.items = self._undo.pop()
-        self._reload_positions()
-        self.changed.emit()
+        self._restore(self._undo.pop())
 
     def redo(self) -> None:
         if self.flow is None or not self._redo:
             return
         self._undo.append(self._snapshot())
-        self.flow.items = self._redo.pop()
-        self._reload_positions()
-        self.changed.emit()
+        self._restore(self._redo.pop())
 
     def _reload_positions(self) -> None:
         self._positions.clear()
@@ -220,45 +278,78 @@ class FlowGraphView(QWidget):
                 self._positions[item_id] = QPoint(int(x), int(y))
         self.update()
         self.selectionChanged.emit([])
+        self.changed.emit()
 
     # ------------------------------------------------------------------
     # 编辑
     # ------------------------------------------------------------------
     def add_block(self, block_key: str, at: QPoint | None = None,
                   near: str = "") -> str:
-        """插入一块积木。
+        """在图上新建一块积木。
 
-        ``near`` 给了就把新积木插到那个节点**后面**（"在它这里插入"）；
-        不给且有落点坐标时，按落点的纵向位置插进对应的顺序里——
-        以前一律追加到末尾，用户在图中间右键插入，结果跑到最后去了。
+        默认建**游离节点**（还没接进流程）：放在点的地方，不进 ``flow.items``，
+        所以不会执行、也不会自动跟别人连上线。用户把它拖到两个节点之间，
+        才真正接进流程（见 ``_attach_floating``）。
+
+        以前是无条件 ``items.append``，于是"拖到空白处"也立刻被排进流程、
+        自己长出两根线——用户根本没说要它在那个位置执行。
+
+        ``near`` 给了 = 明确指定"插到那个节点后面"，那就直接接进流程。
         """
         if self.flow is None:
             return ""
         self._push_undo()
         item_id = uuid.uuid4().hex[:10]
         item = {"kind": "block", "block": block_key, "disabled": False, "id": item_id}
-        insert_at = len(self.flow.items)
-        anchor_id = near or (self._nearest_node_by_y(at) if at is not None else "")
-        anchor = self._by_id(anchor_id) if anchor_id else None
-        if anchor is not None and anchor in self.flow.items:
-            insert_at = self.flow.items.index(anchor)
-            if at is not None:
-                # 落点在节点下半部 → 插到它后面
-                rect = self._rect_of(str(anchor.get("id") or ""))
-                if at.y() > (rect.top() - self._pan.y()) + rect.height() / 2:
-                    insert_at += 1
-            else:
-                insert_at += 1
-        self.flow.items.insert(insert_at, item)
         pos = self._snap(at) if at is not None else QPoint(
-            MARGIN_X, MARGIN_Y + len(self._items()) * (NODE_H + NODE_GAP))
-        self._positions[item_id] = pos
+            MARGIN_X, MARGIN_Y + len(self._all_nodes()) * (NODE_H + NODE_GAP))
         item["_x"], item["_y"] = pos.x(), pos.y()
+        self._positions[item_id] = pos
+        self._by_id_cache = None
+
+        if near:
+            # 明确指定了位置 → 直接接进流程
+            anchor = self._by_id(near)
+            insert_at = len(self.flow.items)
+            if anchor is not None and anchor in self.flow.items:
+                insert_at = self.flow.items.index(anchor) + 1
+            self.flow.items.insert(insert_at, item)
+        else:
+            self.flow.floating.append(item)
         self.selection = [item_id]
         self.update()
         self.selectionChanged.emit(list(self.selection))
         self.changed.emit()
         return item_id
+
+    def is_floating(self, item_id: str) -> bool:
+        if self.flow is None:
+            return False
+        return any(str(i.get("id") or "") == item_id for i in self.flow.floating)
+
+    def _attach_floating(self, item_id: str, before_id: str = "") -> bool:
+        """把游离积木接进流程。
+
+        ``before_id`` 给了就插在它前面，没给就追加到末尾。
+        接进流程后它就属于 ``flow.items``，前后的线自动出现（这就是连线）。
+        """
+        if self.flow is None:
+            return False
+        item = next((i for i in self.flow.floating
+                     if str(i.get("id") or "") == item_id), None)
+        if item is None:
+            return False
+        self.flow.floating.remove(item)
+        if before_id:
+            target = self._by_id(before_id)
+            if target is not None and target in self.flow.items:
+                self.flow.items.insert(self.flow.items.index(target), item)
+            else:
+                self.flow.items.append(item)
+        else:
+            self.flow.items.append(item)
+        self._by_id_cache = None
+        return True
 
     def _nearest_node_by_y(self, at: QPoint) -> str:
         """找落点附近最近的那个节点（按纵向距离），用来决定插到哪。"""
@@ -293,9 +384,12 @@ class FlowGraphView(QWidget):
             return 0
         self._push_undo()
         gone = set(self.selection)
+        before = len(self.flow.items) + len(self.flow.floating)
         self.flow.items = [i for i in self.flow.items
                            if str(i.get("id") or "") not in gone]
-        count = len(gone)
+        self.flow.floating = [i for i in self.flow.floating
+                              if str(i.get("id") or "") not in gone]
+        count = before - len(self.flow.items) - len(self.flow.floating)
         for item_id in gone:
             self._positions.pop(item_id, None)
         self.selection = []
@@ -462,7 +556,8 @@ class FlowGraphView(QWidget):
 
     def _paint(self, painter: QPainter) -> None:
         rects = self._node_rects()
-        if not rects:
+        floating = self._floating()
+        if not rects and not floating and not self._notes():
             painter.setPen(QColor("#6B7A90"))
             font = QFont()
             font.setPixelSize(13)
@@ -499,6 +594,17 @@ class FlowGraphView(QWidget):
                 self._paint_note(painter, item, rect)
             else:
                 self._paint_node(painter, item, rect, index)
+
+        # 游离积木：虚线框 + 「未接入」角标，一眼看出它还没进流程
+        for item in floating:
+            self._paint_floating(painter, item,
+                                 self._rect_of(str(item.get("id") or "")))
+
+        # 备注便签：之前**根本没画**——_node_rects() 只返回 _items()，
+        # 便签不在里面，所以「添加备注便签」加了也看不见，用户以为功能坏了。
+        for item in self._notes():
+            self._paint_note(painter, item,
+                             self._rect_of(str(item.get("id") or "")))
 
         # 框选矩形（最后画，压在最上面）
         if self._brush_start is not None and self._brush_current is not None:
@@ -544,10 +650,37 @@ class FlowGraphView(QWidget):
         return path
 
     def _paint_edge(self, painter: QPainter, src: str, dst: str) -> None:
-        start = self._port_out(src)
-        end = self._port_in(dst)
+        """画 src→dst 这条线。
+
+        普通节点：一个出点（底部中间）→ 入点（顶部中间）。
+        分支节点：**两个出点**（右侧 命中/未命中），两根线都汇到同一个
+        下游入点——这是引擎的真实语义：then 和 else 各跑各的，跑完都
+        继续往下走，谁也不会跳过谁。
+        """
         selected = self._selected_edge == (src, dst)
         color = QColor("#7B61FF") if selected else QColor("#46557A")
+        branch = self._branch_of(src)
+
+        if branch is not None:
+            ports = self._branch_ports(src)
+            end = self._port_in(dst)
+            for name in ("then", "else"):
+                start = ports[name]
+                path = self._branch_link_path(start, end)
+                pen = QPen(color)
+                pen.setWidthF(3.2 if selected else 1.8)
+                pen.setCapStyle(Qt.RoundCap)
+                if name == "else":
+                    pen.setStyle(Qt.DashLine)
+                painter.setPen(pen)
+                painter.setBrush(Qt.NoBrush)
+                painter.drawPath(path)
+            self._draw_arrow(painter, end, color)
+            self._paint_branch_labels(painter, src, branch)
+            return
+
+        start = self._port_out(src)
+        end = self._port_in(dst)
         pen = QPen(color)
         pen.setWidthF(3.2 if selected else 1.8)
         pen.setCapStyle(Qt.RoundCap)
@@ -555,6 +688,38 @@ class FlowGraphView(QWidget):
         painter.setBrush(Qt.NoBrush)
         painter.drawPath(self._link_path(start, end))
         self._draw_arrow(painter, end, color)
+
+    def _branch_link_path(self, start: QPointF, end: QPointF) -> QPainterPath:
+        """从右侧出口平滑绕回下游节点顶部。
+
+        出口在节点右侧，下游节点一般在正下方；如果"先横着出去再折回来"
+        两者的纵向间距又小，线会在节点旁边打个圈。这里让线先往外探一小段、
+        随即向下收，最后竖着扎进入点——探出量随纵向距离增长，但设上限，
+        近距离时不至于绕成结。
+        """
+        path = QPainterPath(start)
+        dy = max(1.0, end.y() - start.y())
+        out = min(34.0, 10.0 + dy * 0.18)
+        c1 = QPointF(start.x() + out, start.y() + dy * 0.15)
+        c2 = QPointF(end.x() + out * 0.4, end.y() - dy * 0.45)
+        path.cubicTo(c1, c2, end)
+        return path
+
+    def _paint_branch_labels(self, painter: QPainter, item_id: str,
+                             branch: dict) -> None:
+        """在两个出口点旁边标「命中 N 步 / 未命中 M 步」。"""
+        rect = self._rect_of(item_id)
+        font = QFont()
+        font.setPixelSize(10)
+        painter.setFont(font)
+        painter.setPen(QColor("#22C55E"))
+        painter.drawText(QRectF(rect.right() + 8, rect.center().y() - 26, 90, 14),
+                         Qt.AlignLeft | Qt.AlignVCenter,
+                         f"命中 {branch['then']} 步")
+        painter.setPen(QColor("#F59E0B"))
+        painter.drawText(QRectF(rect.right() + 8, rect.center().y() + 12, 90, 14),
+                         Qt.AlignLeft | Qt.AlignVCenter,
+                         f"未命中 {branch['else']} 步")
 
     def _draw_arrow(self, painter: QPainter, tip: QPointF, color: QColor) -> None:
         """箭头扎进入点：三角形尖端落在 ``tip``，底边在它**上方**。
@@ -620,12 +785,22 @@ class FlowGraphView(QWidget):
         painter.drawText(QRectF(text_left, rect.top() + 34, text_w, 18),
                          Qt.AlignLeft | Qt.AlignVCenter, _elide(painter, subtitle, text_w))
 
-        # 出边接点
-        port = self._port_out(item_id)
+        # 出边接点：分支节点画两个（右侧 命中/未命中），普通节点画一个（底部）
+        branch = self._branch_of(item_id)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QBrush(QColor("#7B61FF") if hovered else QColor("#3C4A6B")))
-        painter.drawEllipse(port, PORT_R, PORT_R)
-        painter.setBrush(Qt.NoBrush)
+        if branch is not None:
+            for name, port in self._branch_ports(item_id).items():
+                color = QColor("#22C55E") if name == "then" else QColor("#F59E0B")
+                if not hovered:
+                    color = color.darker(140)
+                painter.setBrush(QBrush(color))
+                painter.drawEllipse(port, PORT_R, PORT_R)
+            painter.setBrush(Qt.NoBrush)
+        else:
+            port = self._port_out(item_id)
+            painter.setBrush(QBrush(QColor("#7B61FF") if hovered else QColor("#3C4A6B")))
+            painter.drawEllipse(port, PORT_R, PORT_R)
+            painter.setBrush(Qt.NoBrush)
 
         if disabled:
             painter.setOpacity(1.0)
@@ -638,6 +813,62 @@ class FlowGraphView(QWidget):
         # 悬停小按钮（编辑 / 删除）
         if hovered:
             self._paint_mini_buttons(painter, rect, disabled)
+
+    def _paint_floating(self, painter: QPainter, item: dict, rect: QRectF) -> None:
+        """游离积木：和普通节点一样的排版，但用虚线框 + 「未接入」角标。
+
+        虚线是给眼睛看的唯一区别——它不在流程里，不会被引擎执行。
+        """
+        item_id = str(item.get("id") or "")
+        selected = item_id in self.selection
+        hovered = item_id == self._hover_id
+
+        path = QPainterPath()
+        path.addRoundedRect(rect, 12, 12)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(QColor("#0F1522")))
+        painter.drawPath(path)
+
+        pen = QPen(QColor("#7B61FF") if selected else
+                   (QColor("#5A6A8E") if hovered else QColor("#48546E")))
+        pen.setWidthF(2.0 if selected else 1.6)
+        pen.setStyle(Qt.DashLine)
+        pen.setDashPattern([4, 3])
+        painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
+        painter.drawPath(path)
+
+        # 角标：一个小 "+"，表示"还没进来"
+        badge = QRectF(rect.left() + 10, rect.top() + 10, 22, 22)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(QColor("#3A4460")))
+        painter.drawEllipse(badge)
+        painter.setPen(QColor("#A9B6CE"))
+        font = QFont()
+        font.setPixelSize(12)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.drawText(badge, Qt.AlignCenter, "+")
+
+        title, subtitle = self._label_of(item)
+        text_left = rect.left() + 40
+        text_w = rect.right() - text_left - 12
+        font.setPixelSize(13)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QColor("#C8D3E6"))
+        painter.drawText(QRectF(text_left, rect.top() + 12, text_w, 20),
+                         Qt.AlignLeft | Qt.AlignVCenter, _elide(painter, title, text_w))
+        font.setBold(False)
+        font.setPixelSize(11)
+        painter.setFont(font)
+        painter.setPen(QColor("#6B7A94"))
+        painter.drawText(QRectF(text_left, rect.top() + 34, text_w, 18),
+                         Qt.AlignLeft | Qt.AlignVCenter,
+                         _elide(painter, "未接入流程 · 拖到两个节点之间才生效", text_w))
+
+        if hovered:
+            self._paint_mini_buttons(painter, rect, False)
 
     def _mini_rects(self, rect: QRectF) -> dict[str, QRectF]:
         top = rect.top() - MINI - 6
@@ -966,9 +1197,10 @@ class FlowGraphView(QWidget):
             return
         if self._drag_id:
             if self._drag_moved:
-                # 拖到别的节点上方 → 按落点调整列表顺序（连线跟着变）
-                self._reorder_by_drop(self._drag_id, pos)
-                self.changed.emit()
+                # 只有把节点**真的拖到另一个节点上**才调顺序（叠上去才算"我要排这里"）。
+                # 别用鼠标坐标判断：节点是跟着鼠标走的，鼠标扫过别的节点再松手
+                # 会莫名其妙改顺序，用户以为"拖到空白处却被连上了"。
+                self._reorder_by_overlap(self._drag_id)
             self._drag_id = ""
             self._drag_multi_start = {}
             self.setCursor(Qt.ArrowCursor)
@@ -1082,8 +1314,8 @@ class FlowGraphView(QWidget):
         menu.addSeparator()
         menu.addAction("在此插入积木…", lambda: self.requestAddBlock.emit(
             {"x": pos.x() - self._pan.x(), "y": pos.y() - self._pan.y()}))
-        menu.addAction("添加备注便签", lambda: self.add_note(
-            "在这里写备注", QPoint(pos.x() - self._pan.x(), pos.y() - self._pan.y())))
+        menu.addAction("添加备注便签…", lambda: self._add_note_here(
+            QPoint(pos.x() - self._pan.x(), pos.y() - self._pan.y())))
         menu.addSeparator()
         menu.addAction("全选", lambda: self._select_all())
         menu.addAction("自动整理布局", self.tidy_layout)
@@ -1097,6 +1329,71 @@ class FlowGraphView(QWidget):
     def _cut(self) -> None:
         self.copy_selection()
         self.delete_selection()
+
+    def _reorder_by_overlap(self, item_id: str) -> bool:
+        """被拖动的节点**压在**哪个节点上，就排到它前面/后面。
+
+        用节点自己的矩形判断，不用鼠标坐标：
+
+        * 鼠标位置和节点位置不一定一致（节点跟着鼠标走，但用户可能
+          拖到一半松手）；
+        * 鼠标扫过别的节点再往空白处松手，用鼠标判断会误触发排序。
+
+        两种情况分开处理：
+
+        * 拖的是**游离积木** → 压在流程节点上就算"接进流程"，插到它前面/后面；
+        * 拖的是**流程节点** → 只调整顺序，不改变它是否在流程里。
+
+        重叠面积要够大（超过被拖节点自己的一半）才算"我要放这里"，
+        稍微蹭到不算。返回是否真的改了什么。
+        """
+        me = self._by_id(item_id)
+        if me is None or me.get("kind") == "note" or self.flow is None:
+            return False
+        my_rect = self._rect_of(item_id)
+        my_area = max(1.0, my_rect.width() * my_rect.height())
+        best = ""
+        best_area = 0.0
+        for other in self._items():
+            other_id = str(other.get("id") or "")
+            if other_id == item_id:
+                continue
+            hit = my_rect.intersected(self._rect_of(other_id))
+            area = max(0.0, hit.width()) * max(0.0, hit.height())
+            if area > best_area:
+                best, best_area = other_id, area
+        if not best or best_area < my_area * 0.5:
+            return False
+
+        after = my_rect.center().y() > self._rect_of(best).center().y()
+
+        if self.is_floating(item_id):
+            # 游离积木压到流程节点上 → 接进流程
+            target = self._by_id(best)
+            if target is None or target not in self.flow.items:
+                return False
+            self._push_undo()
+            self.flow.floating.remove(me)
+            self.flow.items.remove(me) if me in self.flow.items else None
+            index = self.flow.items.index(target)
+            self.flow.items.insert(index + (1 if after else 0), me)
+            self.changed.emit()
+            return True
+
+        target_item = self._by_id(best)
+        if target_item is None or target_item not in self.flow.items:
+            return False
+        old = self.flow.items.index(me)
+        self.flow.items.remove(me)
+        index = self.flow.items.index(target_item)
+        new = index + (1 if after else 0)
+        if new == old:
+            self.flow.items.insert(old, me)
+            return False
+        self._push_undo()
+        self.flow.items.insert(new, me)
+        self.changed.emit()
+        return True
 
     def _reorder_by_drop(self, item_id: str, drop_pos: QPoint) -> None:
         """松手时按落点决定插入到列表哪个位置。
@@ -1149,6 +1446,26 @@ class FlowGraphView(QWidget):
                                                  str(item.get("text") or ""))
         if ok:
             self.set_note_text(str(item.get("id") or ""), text)
+
+    def _add_note_here(self, at: QPoint) -> None:
+        """空白处右键添加便签：先问内容，再放在点的位置。
+
+        以前是直接 ``add_note("在这里写备注")`` 不问内容，加上便签压根
+        没被绘制，用户以为这个功能是坏的。
+        """
+        from PySide6.QtWidgets import QInputDialog
+
+        text, ok = QInputDialog.getMultiLineText(
+            self, "添加备注便签", "写点什么（只是画在图上，不会被引擎执行）：", "")
+        if not ok:
+            return
+        if not text.strip():
+            text = "备注"
+        item_id = self.add_note(text, at)
+        self.refresh_size()
+        self.selection = [item_id]
+        self.selectionChanged.emit([item_id])
+        self.update()
 
     # --- 拖放 ---------------------------------------------------------
     def dragEnterEvent(self, event) -> None:  # noqa: N802

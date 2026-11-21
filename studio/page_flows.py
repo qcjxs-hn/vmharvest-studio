@@ -184,9 +184,10 @@ class FlowPage(QWidget):
 
         center_layout.addWidget(self.center_stack, 1)
         hint = QLabel(
-            "拖到卡片上半 → 插到它前面；拖到空白 → 追加到末尾　·　"
+            "拖到空白处 = 先放一块游离积木（虚线框，不进流程、不执行）；把它拖到某个节点上才接入　·　"
+            "拖到卡片上半 → 插到它前面，下半 → 插到它后面　·　"
             "Ctrl+点击 加选、Shift+点击 连选、Ctrl+A 全选　·　"
-            "Ctrl+C 复制 → 切到别的流程 Ctrl+V 粘贴（跨流程/跨游戏都行）　·　Delete 删除")
+            "点连线选中后 Delete 剪断　·　Delete 删除选中")
         hint.setWordWrap(True)
         hint.setObjectName("Dim")
         center_layout.addWidget(hint)
@@ -579,7 +580,9 @@ class FlowPage(QWidget):
         self.graph.add_block(keys[index], pos)
         self.graph.refresh_size()
         self.library.bind(self.game)
-        self.notify.emit(f"已插入「{self.game.blocks[index].label}」", "ok")
+        block = self.game.blocks[index]
+        self.notify.emit(
+            f"已放上「{block.label}」——它还没接入流程，拖到两个节点之间才生效", "ok")
 
     def insert_fragment(self) -> None:
         """把片段 ``@名字`` 插进当前流程（协议 fragments）。"""

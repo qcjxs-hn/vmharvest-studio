@@ -2350,6 +2350,9 @@ def test_graph_drop_from_library_uses_shared_mime() -> None:
 
     ``flowcanvas`` 发的 MIME 是 ``application/x-studio-block``、载荷是 JSON；
     图视图曾经按 ``application/x-vmharvest-block`` 找，永远收不到。
+
+    落下来的积木是**游离节点**（进 floating，不进 items）：拖到空白处
+    不等于"我要它在这一步执行"，得再拖到流程节点上才接进流程。
     """
     import json as _json
 
@@ -2363,16 +2366,69 @@ def test_graph_drop_from_library_uses_shared_mime() -> None:
                    if not any(i.get("block") == b.key for i in flow.items)), None)
     assert target, "演示数据里得有一块还没进流程的积木"
 
-    before = len(_order(flow))
+    before_items = len(_order(flow))
+    before_floating = len(flow.floating)
     mime = QMimeData()
     mime.setData(MIME_BLOCK, _json.dumps({"kind": "new", "block": target}).encode())
     view.dropEvent(QDropEvent(QPointF(300, 500), Qt.CopyAction, mime,
                               Qt.LeftButton, Qt.NoModifier))
-    assert len(_order(flow)) == before + 1, "拖放没插入"
+
+    assert len(flow.floating) == before_floating + 1, "拖放没落下"
+    assert len(_order(flow)) == before_items, "拖到空白处不该直接接进流程"
+    assert flow.floating[-1]["block"] == target
 
 
-def test_graph_insert_at_position_not_append() -> None:
-    """右键"在此插入积木"要插到点击的位置，不是永远追加到末尾。"""
+def test_graph_floating_does_not_reach_flow_json() -> None:
+    """游离积木只存 studio.json，**绝不能进 flow.json**——引擎会执行它。"""
+    from PySide6.QtCore import QPoint
+
+    from studio import publish as pub
+
+    game, flow, view = _graph_fixture()
+    target = next((b.key for b in game.blocks
+                   if not any(i.get("block") == b.key for i in flow.items)), None)
+    assert target
+    new_id = view.add_block(target, QPoint(300, 400))
+    assert view.is_floating(new_id), "新建的应该是游离积木"
+
+    text = json.dumps(pub.game_to_flow_json(game), ensure_ascii=False)
+    assert "_floating" not in text, "游离积木泄漏到 flow.json 了"
+
+    # 但 studio.json 里要存住，不然关掉就没了
+    ws_text = json.dumps(game.as_dict(), ensure_ascii=False)
+    assert "_floating" in ws_text, "游离积木没存进工作区"
+    assert new_id in ws_text
+
+
+def test_graph_floating_attaches_when_dragged_onto_a_node() -> None:
+    """游离积木拖到流程节点上 → 接进流程，位置按压在对方哪一半决定。"""
+    from PySide6.QtCore import QPoint
+
+    game, flow, view = _graph_fixture()
+    target = next((b.key for b in game.blocks
+                   if not any(i.get("block") == b.key for i in flow.items)), None)
+    assert target
+    ids = _order(flow)
+    new_id = view.add_block(target, QPoint(700, 700))
+    assert view.is_floating(new_id)
+    assert new_id not in _order(flow)
+
+    # 把它挪到 ids[1] 的上半部 → 应该排到 ids[1] 前面
+    rect = view._rect_of(ids[1])
+    view._positions[new_id] = QPoint(int(rect.center().x()) - 100,
+                                     int(rect.top()) - 4)
+    assert view._reorder_by_overlap(new_id), "压到节点上应该接进流程"
+    assert not view.is_floating(new_id), "接进流程后不该还是游离的"
+    order = _order(flow)
+    assert order.index(new_id) == order.index(ids[1]) - 1, order
+
+
+def test_graph_insert_at_position_creates_floating() -> None:
+    """右键「在此插入积木」把积木放在点的地方，但**先不接进流程**。
+
+    以前是插进去就自动排进流程、自己长出两根线；用户说得很清楚：
+    点空白处只是"我要在这儿放一块积木"，不是"我要它在这一步执行"。
+    """
     from PySide6.QtCore import QPoint
 
     game, flow, view = _graph_fixture()
@@ -2381,13 +2437,14 @@ def test_graph_insert_at_position_not_append() -> None:
                    if not any(i.get("block") == b.key for i in flow.items)), None)
     assert target
 
+    before = len(_order(flow))
     rect = view._rect_of(ids[1])
-    new_id = view.add_block(target, QPoint(int(rect.center().x()), int(rect.top()) + 5))
-    order = _order(flow)
-    assert order.index(new_id) < order.index(ids[1]), \
-        f"应插在 {ids[1]} 前面，实际 {order}"
-    # 落点坐标也要用上，不能跑到很远的默认位置
-    assert abs(view._pos_of(new_id).y() - rect.top()) < 100, view._pos_of(new_id)
+    new_id = view.add_block(target, QPoint(int(rect.center().x()) + 260,
+                                          int(rect.top())))
+    assert view.is_floating(new_id), "应该是游离积木"
+    assert len(_order(flow)) == before, "不该进流程"
+    # 落点坐标要用上，不能跑到默认位置
+    assert view._pos_of(new_id).x() > rect.right(), view._pos_of(new_id)
 
 
 def test_graph_drag_to_blank_keeps_order() -> None:
@@ -2437,6 +2494,93 @@ def test_graph_edit_keeps_selection_and_positions() -> None:
     assert view.selection == picked, "选中被清掉了"
     assert view._pan == QPoint(-40, -20), "平移被重置了"
     assert view._pos_of(ids[-1]) == QPoint(400, 300), "节点位置被重置了"
+
+
+def test_graph_branch_node_has_two_ports() -> None:
+    """分支节点画两个出口（命中/未命中），两根线汇到**同一下游**。
+
+    引擎语义（runner._run_branch）：then/else 各跑各的，跑完都继续主流程
+    下一步，谁也不会跳过谁。所以不能把两个出口连到流程里两个不同节点——
+    那跟引擎的真实执行路径不符。
+    """
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio.flowgraph import FlowGraphView
+    from studio.model import Block, Match, Step
+
+    ws = demo_workspace()
+    game = ws.games[0]
+    flow = game.flows[0]
+
+    branch = Step(name="看有没有横幅", action="branch",
+                  match=Match.from_dict({"by": "ocr", "text": "活动"}))
+    branch.then_steps = [Step(name="点活动", action="tap",
+                             match=Match.from_dict({"by": "ocr", "text": "活动"}))]
+    branch.else_steps = [Step(name="关掉", action="press"),
+                         Step(name="等一会", action="wait")]
+    game.blocks.append(Block(key="branch_demo", label="有活动就领",
+                             steps=[branch]))
+    flow.items.insert(1, {"kind": "block", "block": "branch_demo",
+                          "disabled": False, "id": "branchnode"})
+
+    view = FlowGraphView()
+    view.resize(900, 700)
+    view.bind(game, flow)
+    view.tidy_layout()
+
+    info = view._branch_of("branchnode")
+    assert info is not None, "应该认出这是分支节点"
+    assert info["then"] == 1 and info["else"] == 2, info
+
+    ports = view._branch_ports("branchnode")
+    assert set(ports) == {"then", "else"}
+    assert ports["then"].y() < ports["else"].y(), "命中在上、未命中在下"
+    assert ports["then"].x() == ports["else"].x(), "两个出口应在同一条竖线上"
+
+    # 普通节点不该被当成分支
+    plain = next(i for i in view._items() if i.get("id") != "branchnode")
+    assert view._branch_of(str(plain.get("id"))) is None
+
+
+def test_graph_notes_are_painted() -> None:
+    """备注便签必须真的画出来。
+
+    以前 ``_paint`` 只遍历 ``_node_rects()``（只含 ``_items()``），
+    便签不在里面，所以"添加备注便签"加了也看不见——用户直接说功能坏了。
+    """
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QPixmap
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio.flowgraph import FlowGraphView
+
+    ws = demo_workspace()
+    game = ws.games[0]
+    flow = game.flows[0]
+    view = FlowGraphView()
+    view.resize(700, 600)
+    view.bind(game, flow)
+    view.tidy_layout()
+
+    note_id = view.add_note("这是一条备注", QPoint(500, 40))
+    notes = view._notes()
+    assert len(notes) == 1 and str(notes[0].get("id")) == note_id
+
+    # 渲染出来，便签那块区域得有内容（不是纯背景色）
+    pm = QPixmap(view.size())
+    view.render(pm)
+    image = pm.toImage()
+    rect = view._rect_of(note_id)
+    colors = set()
+    for dy in range(6, int(rect.height()) - 6, 6):
+        for dx in range(6, int(rect.width()) - 6, 6):
+            colors.add(image.pixelColor(int(rect.left()) + dx,
+                                        int(rect.top()) + dy).rgb())
+    assert len(colors) > 1, f"便签区域是纯色，没画出来：{colors}"
 
 
 def test_flow_page_has_both_views() -> None:
