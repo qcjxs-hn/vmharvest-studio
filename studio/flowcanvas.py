@@ -1314,12 +1314,25 @@ class BlockLibrary(QWidget):
         needle = self.search.text().strip().lower()
         preset_keys = {p.key for p in PRESETS}
         counts = preset_counts(self.game)
-        # 两边口径要一致：只数「一键全装会装的那些」，否则装了条件分支之后
-        # have(20) > total(19)，按钮永远显示可点，用户以为一直没装完。
+        # 进度分两笔算清楚：
+        #   bulk  —— 一键全装能装的（分母只算这些，避免「装完还显示可点」）
+        #   extra —— needs_engine 的，不会被自动装，但要让人看见「有新东西」
         bulk_keys = {p.key for p in PRESETS if not p.needs_engine}
-        total_have = sum(1 for b in self.game.blocks if b.key in bulk_keys)
+        have_keys = {b.key for b in self.game.blocks}
+        total_have = sum(1 for k in bulk_keys if k in have_keys)
         total_all = len(bulk_keys)
-        self.lbl_presets.setText(f"{total_have}/{total_all}")
+        extra_keys = {p.key for p in PRESETS if p.needs_engine}
+        extra_new = [k for k in extra_keys if k not in have_keys]
+        if extra_new:
+            # 别只写 19/19——那看着像"什么都没有了"，新增的积木就藏在里面看不见
+            self.lbl_presets.setText(
+                f"{total_have}/{total_all} · 另有 {len(extra_new)} 块需新版采集端")
+        else:
+            self.lbl_presets.setText(f"{total_have}/{total_all}")
+        self.lbl_presets.setToolTip(
+            "左边是一键安装的进度。\n"
+            "「另有 N 块需新版采集端」是条件分支这类，引擎还没支持，\n"
+            "不会被自动装上——想要的话在分组下面点「补装」。")
         # 有装过但定义过时的（预设升级过）→ 按钮改成「更新」，否则用户永远不知道
         stale = outdated_presets(self.game)
         if stale:
@@ -1331,11 +1344,23 @@ class BlockLibrary(QWidget):
             self.btn_presets.setProperty("stale", True)
         else:
             self.btn_presets.setText("装通用积木")
-            self.btn_presets.setToolTip(
-                f"一键加入 {total_all} 块通用积木：等待 / OCR 识别点击 / 点图形 / "
-                "输文字 / 勾选复选框…\n"
-                "「条件分支」不在这儿——它需要新版采集端，请用分组下面的「补装」。")
-            self.btn_presets.setVisible(total_have < total_all)
+            missing_bulk = total_all - total_have
+            if missing_bulk:
+                tip = (f"一键加入 {missing_bulk} 块通用积木：等待 / OCR 识别点击 / "
+                       "点图形 / 输文字 / 勾选复选框…")
+            else:
+                tip = "普通通用积木已经装齐了。"
+            if extra_new:
+                tip += (f"\n\n另外还有 {len(extra_new)} 块（条件分支这类）需要新版采集端，"
+                        "不会被自动装上——想要就在对应分组下面点「补装」。")
+            self.btn_presets.setToolTip(tip)
+            # 按钮该出现时必须出现：
+            #   * 有普通积木没装  → 装了它就能补齐
+            #   * 只有 needs_engine 的没装 → 也露出来，让用户知道有新东西，
+            #     并引导去分组下面补装
+            # 以前只在 total_have < total_all 时显示，我把分母改成只数普通积木后
+            # 这个条件恒假，按钮就永久消失了——那正是用户说的"没检测到新积木"。
+            self.btn_presets.setVisible(bool(missing_bulk or extra_new))
             self.btn_presets.setProperty("stale", False)
 
         # 先把「通用积木」按分组归拢，剩下的（用户自己建的）放最后一组

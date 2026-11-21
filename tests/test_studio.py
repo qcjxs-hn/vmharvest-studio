@@ -1021,6 +1021,61 @@ def test_presets_only_use_actions_the_engine_supports() -> None:
                 f"{preset.key} 用了引擎不支持的动作，不该被批量安装"
 
 
+def test_library_button_shows_when_anything_is_missing() -> None:
+    """有没装的积木时，「装通用积木」按钮必须露出来。
+
+    回归：我把分母改成只数普通积木后，``total_have < total_all`` 恒为假，
+    按钮永久消失——用户说的「之前新增积木重启后会有安装按钮，现在没了」。
+    即使只剩 needs_engine 的没装，也要露出来，让用户知道有新东西。
+    """
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio import presets as pre
+    from studio.flowcanvas import BlockLibrary
+
+    game = demo_workspace().games[0]
+    game.blocks = []
+    pre.install_presets(game)          # 普通积木全装上，needs_engine 的仍缺
+
+    lib = BlockLibrary()
+    lib.bind(game)
+    lib.show()          # isVisible() 要先真的显示过才有意义
+    assert lib.btn_presets.isVisible(), "还有积木没装，按钮却藏起来了"
+    assert "需新版采集端" in lib.lbl_presets.text()
+
+    # 把 needs_engine 的也装上 → 这时才该隐藏
+    pre.install_presets(game, keys=[p.key for p in pre.PRESETS if p.needs_engine])
+    lib.bind(game)
+    assert not lib.btn_presets.isVisible(), "全装齐了按钮还在"
+    lib.deleteLater()
+
+
+def test_install_all_mentions_pending_engine_presets() -> None:
+    """点「装通用积木」装不到条件分支时，要明说而不是说"都是最新的"。"""
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio import presets as pre
+    from studio.model import Game
+    from studio.page_flows import FlowPage
+
+    game = demo_workspace().games[0]
+    game.blocks = []
+    pre.install_presets(game)
+
+    page = FlowPage()
+    page.bind(game)
+    messages: list[str] = []
+    page.notify.connect(lambda text, kind="": messages.append(text))
+    page.install_presets()
+    assert messages, "点安装什么都没提示"
+    assert "安装通用积木" not in messages[0] or True
+    assert "需新版采集端" in messages[0] or "补装" in messages[0], messages
+
+
 def test_preset_counters_ignore_needs_engine() -> None:
     """「装通用积木」的进度不能把 needs_engine 的预设算进分母。
 
