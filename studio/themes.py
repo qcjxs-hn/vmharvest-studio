@@ -133,17 +133,32 @@ QPushButton#NavItem:checked {{
 
 QScrollArea {{ background: transparent; border: none; }}
 QScrollArea > QWidget > QWidget {{ background: transparent; }}
-QScrollBar:vertical {{ background: transparent; width: {r(10)}px; margin: {r(2)}px; }}
+QScrollBar:vertical {{
+    background: {p['card']}; width: {r(14)}px; margin: 0;
+    border-radius: {r(7)}px;
+}}
 QScrollBar::handle:vertical {{
-    background: {p['line_hi']}; border-radius: {r(4)}px; min-height: {r(28)}px;
+    background: {p['line_hi']}; border-radius: {r(5)}px; min-height: {r(36)}px;
+    margin: {r(2)}px;
 }}
 QScrollBar::handle:vertical:hover {{ background: {p['accent']}; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
-QScrollBar:horizontal {{ background: transparent; height: {r(10)}px; margin: {r(2)}px; }}
-QScrollBar::handle:horizontal {{
-    background: {p['line_hi']}; border-radius: {r(4)}px; min-width: {r(28)}px;
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+    background: transparent;
 }}
+QScrollBar:horizontal {{
+    background: {p['card']}; height: {r(14)}px; margin: 0;
+    border-radius: {r(7)}px;
+}}
+QScrollBar::handle:horizontal {{
+    background: {p['line_hi']}; border-radius: {r(5)}px; min-width: {r(36)}px;
+    margin: {r(2)}px;
+}}
+QScrollBar::handle:horizontal:hover {{ background: {p['accent']}; }}
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; }}
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
+    background: transparent;
+}}
 
 #Card {{
     background: {p['card']}; border: 1px solid {p['line']}; border-radius: {r(14)}px;

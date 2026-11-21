@@ -9,8 +9,8 @@ from __future__ import annotations
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFormLayout,
                                QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
-                               QMessageBox, QPushButton, QScrollArea, QSplitter,
-                               QStackedWidget, QVBoxLayout, QWidget)
+                               QMessageBox, QPushButton, QScrollArea, QSizePolicy,
+                               QSplitter, QStackedWidget, QVBoxLayout, QWidget)
 
 from . import themes
 from .flowcanvas import BlockLibrary, FlowCanvas, FlowTabs
@@ -171,6 +171,12 @@ class FlowPage(QWidget):
         self.graph_scroll = QScrollArea()
         self.graph_scroll.setWidgetResizable(True)
         self.graph_scroll.setFrameShape(QFrame.NoFrame)
+        # 显式允许纵向滚动条按需出现：widgetResizable=True 时如果不给
+        # 尺寸策略，滚动区在某些布局里会被压成只剩视口，内容超出也滚不动。
+        self.graph_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.graph_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.graph_scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.graph_scroll.setMinimumHeight(260)
         self.graph = FlowGraphView()
         # 图里改的是同一份 Flow.items，列表已经"就是"最新数据，不用重建。
         # 之前接 _on_changed → 每次在图里拖一下/按一下方向键都会 bind()
@@ -249,6 +255,9 @@ class FlowPage(QWidget):
         if mode == "graph" and self.game is not None:
             # 切过来时按当前流程重新绑一下，免得停在别的流程的旧画面上
             self.graph.bind(self.game, self.current_flow())
+            # 重新绑完要按新内容算高度，否则滚动区还按旧高度算范围，
+            # 节点多了就滚不到底
+            self.graph.refresh_size()
 
     def _refresh_canvas(self) -> None:
         if self.game is None:
@@ -258,6 +267,9 @@ class FlowPage(QWidget):
             self._editing_flow = flow.key
         self.canvas.bind(self.game, flow)
         self.graph.bind(self.game, flow)
+        # 绑定后立刻按内容算高度：QScrollArea 靠控件的最小高度判断能滚多远，
+        # 不算的话内容超出视口也滚不动（滚轮/滚动条都没反应）
+        self.graph.refresh_size()
         if flow is None:
             self.flow_title.setText("还没有流程")
             self.flow_desc.setText("点右上角「新流程」创建")
