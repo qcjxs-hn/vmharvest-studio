@@ -1941,6 +1941,145 @@ def test_launch_click_mode_roundtrip_and_validation() -> None:
     assert set(LaunchSetting.CLICK_MODES) == {"auto", "send", "post"}
 
 
+def test_flow_graph_view_nodes_and_positions() -> None:
+    """图视图：一块积木一个节点，拖动位置要能存住，但不进 flow.json。"""
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio.flowgraph import FlowGraphView
+
+    ws = demo_workspace()
+    game = ws.games[0]
+    flow = game.flows[0]
+    view = FlowGraphView()
+    view.bind(game, flow)
+    items = view._items()
+    assert items, "流程里应该有积木"
+
+    # 默认竖排：从 MARGIN_Y 开始，逐个往下
+    first = view._node_rect(0, items[0])
+    assert first.x() == 40 and first.y() == 26
+
+    # 拖动后写回流程项
+    item_id = str(items[0].get("id"))
+    view._positions[item_id] = QPoint(320, 200)
+    view._commit_position(item_id)
+    assert items[0].get("_x") == 320 and items[0].get("_y") == 200
+
+    # 重新绑定能读回来（相当于关掉再打开）
+    again = FlowGraphView()
+    again.bind(game, flow)
+    assert again._node_rect(0, again._items()[0]).topLeft().toPoint() == QPoint(320, 200)
+
+    # 但 _x/_y 是 studio 本地排版，绝不能进 flow.json
+    from studio import publish as pub
+    text = json.dumps(pub.game_to_flow_json(game), ensure_ascii=False)
+    assert "_x" not in text and "_y" not in text, "节点坐标泄漏到 flow.json 了"
+
+    # 重置布局清掉手工位置
+    again.reset_layout()
+    assert "_x" not in again._items()[0]
+    assert again._node_rect(0, again._items()[0]).topLeft().toPoint() == QPoint(40, 26)
+
+
+def test_flow_page_has_two_views() -> None:
+    """列表和图两种视图共存，读的是同一份数据。"""
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio.page_flows import FlowPage
+
+    ws = demo_workspace()
+    page = FlowPage()
+    page.bind(ws.games[0])
+    labels = [page.view_tabs.itemText(i) for i in range(page.view_tabs.count())]
+    assert labels == ["列表视图", "图视图"], labels
+
+    logger = []
+    page.notify.connect(lambda text, kind="": logger.append(text))
+    count_before = len(page.current_flow().items)
+    page.view_tabs.setCurrentIndex(1)
+    page.view_tabs.setCurrentIndex(0)
+    # 来回切换不能改动流程数据
+    assert len(page.current_flow().items) == count_before
+
+
+def test_branch_step_roundtrip() -> None:
+    """条件分支：拿文字去画面上找，命中/没命中各走一段，两段可嵌套。
+
+    文字来源不写死——可以写 `{{server}}` 这类占位符，由采集端换成
+    调度器下发的值。
+    """
+    step = Step(
+        name="区服对不对", action="branch",
+        match=Match(by="ocr", text="{{server}}"),
+        then_steps=[Step(name="已经在目标区服", action="wait", seconds=1)],
+        else_steps=[Step(name="去换区服", action="tap",
+                         match=Match(by="ocr", text="换区服"))],
+        jump_to="登录", max_loops=2,
+    )
+    data = step.as_dict()
+    assert data["action"] == "branch"
+    assert data["match"]["text"] == "{{server}}"
+    assert len(data["then"]) == 1 and len(data["else"]) == 1
+    assert data["jump_to"] == "登录"
+    assert data["max_loops"] == 2
+
+    back = Step.from_dict(data)
+    assert back.as_dict() == data, "分支步骤读写不一致"
+
+
+def test_branch_step_nests() -> None:
+    """两段子步骤里还能再套分支（类似流程图）。"""
+    inner = Step(name="内层", action="branch", match=Match(by="ocr", text="二级"),
+                 then_steps=[Step(name="二级命中", action="wait", seconds=1)])
+    outer = Step(name="外层", action="branch", match=Match(by="ocr", text="一级"),
+                 else_steps=[inner])
+    back = Step.from_dict(outer.as_dict())
+    assert back.else_steps[0].action == "branch"
+    assert back.else_steps[0].then_steps[0].name == "二级命中"
+
+
+def test_branch_step_validation() -> None:
+    """校验要递归进子步骤，别只查第一层。"""
+    issues: list = []
+    # 两段都空
+    Step(name="空分支", action="branch",
+         match=Match(by="ocr", text="x")).validate("x", issues)
+    assert any("两段都是空的" in i.message for i in issues), issues
+
+    # 没填要认的文字
+    issues = []
+    Step(name="没文字", action="branch", match=Match(by="ocr", text=""),
+         then_steps=[Step(name="a", action="wait")]).validate("x", issues)
+    assert any("要认的文字" in i.message for i in issues), issues
+
+    # 嵌套层里的错误也要报出来
+    issues = []
+    bad_inner = Step(name="内层", action="branch", match=Match(by="ocr", text=""),
+                     then_steps=[Step(name="b", action="wait")])
+    Step(name="外层", action="branch", match=Match(by="ocr", text="ok"),
+         then_steps=[bad_inner]).validate("外层", issues)
+    assert any("命中第 1 步" in i.where for i in issues), \
+        [(i.where, i.message) for i in issues]
+
+    # 正常的不报错
+    issues = []
+    Step(name="好的", action="branch", match=Match(by="ocr", text="{{server}}"),
+         then_steps=[Step(name="a", action="wait")],
+         else_steps=[Step(name="b", action="wait")]).validate("x", issues)
+    assert not [i for i in issues if i.level == "error"], issues
+
+
+def test_branch_action_is_known() -> None:
+    from studio.model import ACTION_LABELS, ACTIONS
+    assert "branch" in ACTIONS
+    assert "branch" in ACTION_LABELS
+
+
 def test_publish_page_has_game_picker() -> None:
     """发布页要能指定推哪个游戏，而不是只能推顶部当前那个。"""
     pytest.importorskip("PySide6")

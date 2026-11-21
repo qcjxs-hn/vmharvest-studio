@@ -368,11 +368,15 @@ class BlockEditor(QDialog):
         self.btn_del_step = QPushButton("删除")
         self.btn_del_step.setObjectName("Danger")
         self.btn_del_step.clicked.connect(self._delete_step)
-        self.btn_up = QPushButton("↑")
-        self.btn_up.setFixedWidth(36)
+        # 用文字不用 ↑/↓：符号字形在某些字体下会渲染成空框，
+        # 36px 的固定宽度又容易把文字挤没，之前踩过这个坑
+        self.btn_up = QPushButton("上移")
+        self.btn_up.setFixedHeight(26)
+        self.btn_up.setMinimumWidth(52)
         self.btn_up.clicked.connect(lambda: self._move_step(-1))
-        self.btn_down = QPushButton("↓")
-        self.btn_down.setFixedWidth(36)
+        self.btn_down = QPushButton("下移")
+        self.btn_down.setFixedHeight(26)
+        self.btn_down.setMinimumWidth(52)
         self.btn_down.clicked.connect(lambda: self._move_step(1))
         for widget in (self.btn_add_step, self.btn_up, self.btn_down, self.btn_del_step):
             bar.addWidget(widget)
@@ -422,6 +426,133 @@ class BlockEditor(QDialog):
         del blocker
         self._select_step(self.step_list.currentRow())
 
+    def _build_branch(self, step: Step, row) -> None:
+        """条件分支的两段子步骤 + 跳回主流程。
+
+        左边一半是「命中」要做什么，右边一半是「没命中」要做什么。
+        两段里都能再加分支（递归），所以这是个类似流程图的树。
+        """
+        hint = QLabel(
+            "拿上面的文字去画面上找：找得到走「命中」，找不到走「没命中」。\n"
+            "文字可以是写死的，也可以写 {{server}} —— 采集端会换成调度器下发的值。")
+        hint.setObjectName("Dim")
+        hint.setWordWrap(True)
+        row("说明", hint)
+
+        pair = QWidget()
+        pair_line = QHBoxLayout(pair)
+        pair_line.setContentsMargins(0, 0, 0, 0)
+        pair_line.setSpacing(10)
+        for attr, caption in (("then_steps", "命中时做这些"),
+                              ("else_steps", "没命中做这些")):
+            pair_line.addWidget(self._branch_column(step, attr, caption), 1)
+        row("分支", pair)
+
+        # 跳回主流程：填了就从那个步骤重新开始（用于"换完区服重来一遍"）
+        jump = QHBoxLayout()
+        jump.setSpacing(8)
+        jump_edit = QLineEdit(step.jump_to)
+        jump_edit.setPlaceholderText("留空 = 跑完继续后面的步骤；填步骤名 = 跳回那一步")
+        jump_edit.editingFinished.connect(
+            lambda: self._apply(step, jump_to=jump_edit.text().strip()))
+        names = SafeComboBox()
+        names.addItem("（不跳，继续往下）", "")
+        for other in self.block.steps:
+            if other is not step and other.name.strip():
+                names.addItem(other.name, other.name)
+        names.setCurrentIndex(max(0, names.findData(step.jump_to)))
+        names.currentIndexChanged.connect(
+            lambda _i: (jump_edit.setText(names.currentData() or ""),
+                        self._apply(step, jump_to=names.currentData() or "")))
+        jump.addWidget(jump_edit, 1)
+        jump.addWidget(names)
+        holder = QWidget()
+        holder.setLayout(jump)
+        row("跑完跳回", holder,
+            "填了步骤名就从那一步重新开始。用 max_loops 限制次数，防止死循环")
+
+        loops = SafeSpinBox()
+        loops.setRange(1, 50)
+        loops.setValue(max(1, int(step.max_loops)))
+        loops.setSuffix(" 次")
+        loops.valueChanged.connect(lambda v: self._apply(step, max_loops=v))
+        row("最多循环", loops, "跳回去这件事最多做几次，防止「跳回去 → 又不匹配 → 再跳」死循环")
+
+    def _branch_column(self, step: Step, attr: str, caption: str) -> QWidget:
+        """分支的一边：标题 + 步骤摘要 + 添加/删除。
+
+        嵌套的子步骤这里只做**列表级**编辑（加一步、删一步）。
+        再深的嵌套请到「流程编排」页看——这里塞一个完整的积木编辑器
+        会变成对话框套对话框，容易出问题。
+        """
+        from .widgets import Card as _Card
+
+        column = QWidget()
+        box = QVBoxLayout(column)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(6)
+        head = QLabel(caption)
+        head.setStyleSheet("font-weight: 600;")
+        box.addWidget(head)
+
+        rows = getattr(step, attr)
+        if not rows:
+            empty = QLabel("（空）")
+            empty.setObjectName("Dim")
+            box.addWidget(empty)
+        for index, child in enumerate(rows):
+            line = QHBoxLayout()
+            line.setSpacing(6)
+            label = QLabel(f"{index + 1}. {child.name} · "
+                           f"{ACTION_LABELS.get(child.action, (child.action,))[0]}")
+            label.setWordWrap(True)
+            line.addWidget(label, 1)
+            btn = QPushButton("删")
+            btn.setObjectName("Ghost")
+            btn.setFixedHeight(24)
+            btn.setMinimumWidth(34)
+            btn.clicked.connect(lambda _c=False, i=index, a=attr: self._remove_branch_step(step, a, i))
+            line.addWidget(btn)
+            holder = QWidget()
+            holder.setLayout(line)
+            box.addWidget(holder)
+
+        add = QHBoxLayout()
+        add.setSpacing(6)
+        picker = SafeComboBox()
+        for key in ("tap", "wait", "key", "check", "branch"):
+            picker.addItem(ACTION_LABELS.get(key, (key,))[0], key)
+        add.addWidget(picker, 1)
+        plus = QPushButton("＋")
+        plus.setObjectName("Ghost")
+        plus.setFixedHeight(24)
+        plus.setMinimumWidth(34)
+        plus.clicked.connect(lambda _c=False, a=attr, p=picker: self._add_branch_step(step, a, p.currentData()))
+        add.addWidget(plus)
+        holder2 = QWidget()
+        holder2.setLayout(add)
+        box.addWidget(holder2)
+        return column
+
+    def _add_branch_step(self, step: Step, attr: str, action: str) -> None:
+        rows = getattr(step, attr)
+        index = len(rows) + 1
+        child = Step(name={"tap": "点击", "wait": "等待", "key": "按键",
+                           "check": "检查", "branch": "分支"}.get(action, "步骤"),
+                     action=action)
+        if action in ("tap", "check", "branch"):
+            child.match = Match(by="ocr", text="")
+        rows.append(child)
+        self._refresh_quiet()
+        self._select_step(self.current_index)
+
+    def _remove_branch_step(self, step: Step, attr: str, index: int) -> None:
+        rows = getattr(step, attr)
+        if 0 <= index < len(rows):
+            rows.pop(index)
+            self._refresh_quiet()
+            self._select_step(self.current_index)
+
     def _select_step(self, index: int) -> None:
         self.current_index = max(0, index)
         clear_layout(self.editor_layout)
@@ -466,7 +597,7 @@ class BlockEditor(QDialog):
         match_box = QWidget()
         match_layout = QVBoxLayout(match_box)
         match_layout.setContentsMargins(0, 0, 0, 0)
-        needs_match = step.action in ("tap", "long_press", "shot", "check")
+        needs_match = step.action in ("tap", "long_press", "shot", "check", "branch")
         if needs_match:
             if step.match is None:
                 step.match = Match(by="press", key=(self.game.key_options() or ["bag"])[0])
@@ -548,6 +679,8 @@ class BlockEditor(QDialog):
             spin = SafeSpinBox(); spin.setRange(1, 20); spin.setValue(step.max_steps)
             spin.valueChanged.connect(lambda v: self._apply(step, max_steps=v))
             row("最多按几次", spin)
+        elif step.action == "branch":
+            self._build_branch(step, row)
 
         # 通用：失败策略 / 等待 / 超时
         on_missing = SafeComboBox()

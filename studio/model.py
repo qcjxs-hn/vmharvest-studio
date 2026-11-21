@@ -46,7 +46,9 @@ SHOT_RE = re.compile(r"[A-Za-z0-9_.\-]+\.png")
 DELIVERY_SHOT_RE = re.compile(r"[0-9]{2}_[a-z0-9_]+\.png")
 
 ACTIONS = ("tap", "long_press", "shot", "swipe", "swipe_to", "scroll_shots",
-           "wait", "key", "input", "check", "navigate")
+           "wait", "key", "input", "check", "navigate",
+           # 拿文字去画面上找 → 命中跑 then / 没命中跑 else（两段都可嵌套）
+           "branch")
 MATCH_KINDS = ("ocr", "coords", "key", "press", "id", "color")
 ON_MISSING = ("retry", "skip", "stop")
 DIRECTIONS = ("up", "down", "left", "right")
@@ -66,6 +68,7 @@ ACTION_LABELS: dict[str, tuple[str, str]] = {
     "input": ("输入文字", "往输入框里打字"),
     "check": ("检查", "只看不点：命中则继续，否则按 on_missing"),
     "navigate": ("返回导航", "连按返回直到回到目标画面"),
+    "branch": ("条件分支", "拿文字去画面上找：命中走一段，没命中走另一段"),
 }
 
 MATCH_LABELS: dict[str, tuple[str, str]] = {
@@ -356,6 +359,16 @@ class Step:
     max_steps: int = 4
     scroll_max: int = 4
     scroll_same: int = 2
+    #: 分支（``action == "branch"``）：
+    #: 拿 ``match.text`` 去画面上找，命中跑 ``then_steps``，没命中跑 ``else_steps``。
+    #: 两段都是普通的步骤列表，**可以再嵌套分支**（类似流程图）。
+    then_steps: list["Step"] = field(default_factory=list)
+    else_steps: list["Step"] = field(default_factory=list)
+    #: 子步骤跑完后跳回主流程的哪一步（按步骤 ``name`` 找）。
+    #: 空 = 自然继续后面的主流程；填了就跳过去（用于"重来一遍"这类循环）。
+    jump_to: str = ""
+    #: 分支最多走几次，防止「跳回去 → 又不匹配 → 再跳回去」死循环。
+    max_loops: int = 3
     #: 原脚本里写的 ``"//"`` 注释，原样保留（导入别人的脚本时别丢信息）
     comment: str = ""
 
@@ -398,6 +411,14 @@ class Step:
                 data["crop"] = list(self.crop)
         if self.action == "stop":
             data["reason"] = self.reason
+        if self.action == "branch":
+            # 命不命中各跑一段；两段都是普通步骤列表，可再嵌套分支
+            data["then"] = [s.as_dict() for s in self.then_steps]
+            data["else"] = [s.as_dict() for s in self.else_steps]
+            if self.jump_to.strip():
+                data["jump_to"] = self.jump_to.strip()
+            if self.max_loops != 3:
+                data["max_loops"] = max(1, int(self.max_loops))
         # timeout 是 vmharvest 的必填字段（默认 10.0），这里一律写出来，
         # 这样别人读到的脚本字段完整、和我们读回去的结果完全一样。
         data["timeout"] = round(float(self.timeout), 3)
@@ -456,6 +477,14 @@ class Step:
         step.max_steps = int(raw.get("max_steps", 4))
         step.scroll_max = int(raw.get("max", 4))
         step.scroll_same = int(raw.get("same", 2))
+        # 分支的两段子步骤：递归读，允许更深层嵌套
+        for key, target in (("then", "then_steps"), ("else", "else_steps")):
+            rows = raw.get(key)
+            if isinstance(rows, list):
+                setattr(step, target, [cls.from_dict(r) for r in rows
+                                       if isinstance(r, dict)])
+        step.jump_to = str(raw.get("jump_to") or "")
+        step.max_loops = max(1, _int_or_zero(raw.get("max_loops")) or 3)
         step.comment = str(raw.get("//") or "")
         return step
 
@@ -493,6 +522,21 @@ class Step:
                 issues.append(Issue("error", where, f"方向 {self.direction!r} 不支持"))
             if not 0.05 <= self.distance <= 0.95:
                 issues.append(Issue("error", where, "滑动距离需在 0.05~0.95"))
+        if self.action == "branch":
+            # 分支要认的文字：可以是写死的，也可以是调度器下发的占位符
+            if self.match is None or self.match.by != "ocr" or not self.match.text.strip():
+                issues.append(Issue("error", where, "条件分支需要一段要认的文字",
+                                    "可以写死，也可以写 {{server}} 这类占位符，"
+                                    "由采集端替换成调度器下发的值"))
+            if not self.then_steps and not self.else_steps:
+                issues.append(Issue("error", where, "条件分支两段都是空的",
+                                    "至少给「命中」或「没命中」一边填点步骤"))
+            if not 1 <= int(self.max_loops) <= 50:
+                issues.append(Issue("error", where, "最多循环次数需在 1~50"))
+            # 子步骤递归校验，嵌套再深也要查
+            for key, label in (("then_steps", "命中"), ("else_steps", "没命中")):
+                for index, child in enumerate(getattr(self, key)):
+                    child.validate(f"{where} · {label}第 {index + 1} 步", issues)
         if not 0 <= self.jitter <= 40:
             issues.append(Issue("error", where, "随机抖动需在 0~40"))
         if self.offset is not None:

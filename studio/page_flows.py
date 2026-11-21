@@ -10,10 +10,11 @@ from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFormLayout,
                                QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
                                QMessageBox, QPushButton, QScrollArea, QSplitter,
-                               QVBoxLayout, QWidget)
+                               QStackedWidget, QVBoxLayout, QWidget)
 
 from . import themes
 from .flowcanvas import BlockLibrary, FlowCanvas, FlowTabs
+from .flowgraph import FlowGraphView
 from .model import Flow, Game, Match, new_id, slugify, unique_key
 from .themes import KIND_COLORS
 from .widgets import (Card, clear_layout, EmptyState, hbox, PageHeader, Pill,
@@ -140,16 +141,43 @@ class FlowPage(QWidget):
         center_layout.addLayout(top)
         center_layout.addWidget(Separator())
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setFrameShape(QFrame.NoFrame)
+        # 两种视图，同一份数据：
+        #   列表 —— 拖拽换序 / 复制粘贴 / 片段展开（原来那套，功能最全）
+        #   图   —— 一块积木一个节点，带箭头连线，节点可拖到任意位置
+        self.view_tabs = SafeComboBox()
+        self.view_tabs.addItem("列表视图", "list")
+        self.view_tabs.addItem("图视图", "graph")
+        self.view_tabs.setFixedWidth(120)
+        self.view_tabs.setToolTip(
+            "两种看法，读写的是同一份流程数据，切换不会丢东西。\n"
+            "列表：拖拽排序、复制粘贴、插入片段都在这里。\n"
+            "图：看顺序和走向更直观，节点可以拖到任意位置。")
+        self.view_tabs.currentIndexChanged.connect(self._on_view_changed)
+        top.addWidget(self.view_tabs)
+
+        self.center_stack = QStackedWidget()
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll.setFrameShape(QFrame.NoFrame)
         self.canvas = FlowCanvas()
         self.canvas.changed.connect(self._on_changed)
         self.canvas.hint.connect(lambda text: self.notify.emit(text, "ok"))
         self.canvas.blockDoubleClicked.connect(self.editBlock.emit)
-        scroll.setWidget(self.canvas)
-        center_layout.addWidget(scroll, 1)
+        self.scroll.setWidget(self.canvas)
+        self.center_stack.addWidget(self.scroll)
+
+        # 图视图单独一个可滚动区，节点拖开了也要能滚
+        self.graph_scroll = QScrollArea()
+        self.graph_scroll.setWidgetResizable(True)
+        self.graph_scroll.setFrameShape(QFrame.NoFrame)
+        self.graph = FlowGraphView()
+        self.graph.changed.connect(self._on_changed)
+        self.graph.nodeDoubleClicked.connect(self.editBlock.emit)
+        self.graph_scroll.setWidget(self.graph)
+        self.center_stack.addWidget(self.graph_scroll)
+
+        center_layout.addWidget(self.center_stack, 1)
         hint = QLabel(
             "拖到卡片上半 → 插到它前面；拖到空白 → 追加到末尾　·　"
             "Ctrl+点击 加选、Shift+点击 连选、Ctrl+A 全选　·　"
@@ -208,6 +236,14 @@ class FlowPage(QWidget):
         return (self.game.flow_by_key(self._editing_flow)
                 or self.game.active())
 
+    def _on_view_changed(self) -> None:
+        """列表 ⇄ 图 只切显示的页，数据是同一份，不用重建。"""
+        mode = self.view_tabs.currentData()
+        self.center_stack.setCurrentIndex(1 if mode == "graph" else 0)
+        if mode == "graph" and self.game is not None:
+            # 切过来时按当前流程重新绑一下，免得停在别的流程的旧画面上
+            self.graph.bind(self.game, self.current_flow())
+
     def _refresh_canvas(self) -> None:
         if self.game is None:
             return
@@ -215,6 +251,7 @@ class FlowPage(QWidget):
         if flow is not None and not self.game.active_flow:
             self._editing_flow = flow.key
         self.canvas.bind(self.game, flow)
+        self.graph.bind(self.game, flow)
         if flow is None:
             self.flow_title.setText("还没有流程")
             self.flow_desc.setText("点右上角「新流程」创建")
