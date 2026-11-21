@@ -213,11 +213,13 @@ class FlowGraphView(QWidget):
     def _edges(self) -> list[tuple[str, str]]:
         """画在图上的连线对 ``(from, to)``，去重保序。
 
-        两种来源：
+        三种来源：
 
-        * **顺序线**：列表里相邻两项（现在的行为）
-        * **跳转线**：分支配了 ``then_to`` / ``else_to`` 时，从分支节点
-          直接连到目标节点
+        * **手动连线**：用户从 A 的出点拖到 B 的入点画出来的线，存在
+          ``flow.links`` 里。这是显式的"这两块连起来"，**不改任何积木的
+          位置和顺序**。
+        * **跳转线**：分支配了 ``then_to`` / ``else_to`` 时的两条出口。
+        * **顺序线**：列表里相邻两项，自动画出来。
 
         分支配了 `*_to` 时，它**不再**画"连到下一项"的顺序线——那样会
         同时出现"顺序往下"和"跳到别处"两个矛盾的意思。只画跳转线。
@@ -226,13 +228,13 @@ class FlowGraphView(QWidget):
         seen: set[tuple[str, str]] = set()
         result: list[tuple[str, str]] = []
 
-        # 先画跳转线（它们表达的意图更强）
+        # 1) 跳转线（它们表达的意图更强）
         for src, dst in self._jump_edges():
             if (src, dst) not in seen:
                 seen.add((src, dst))
                 result.append((src, dst))
 
-        # 再补顺序线；分支自己有两根出线，不再画它的普通顺序线
+        # 3) 再补顺序线；分支自己有两根出线，不再画它的普通顺序线
         for a, b in zip(items, items[1:]):
             # 断点：两项之间不画线（这就是用户"删掉这条线"留下的痕迹）
             if b.get("_cut_before"):
@@ -245,6 +247,10 @@ class FlowGraphView(QWidget):
                 seen.add((src, dst))
                 result.append((src, dst))
         return result
+
+    def _manual_edges(self) -> list[tuple[str, str]]:
+        """（已停用）手动画线的入口。连线就是顺序，不再有独立的手动线。"""
+        return []
 
     def _jump_edges_of(self, item_id: str) -> list[tuple[str, str, str]]:
         """这个节点两条分支出线：``[(src, dst, 'then'|'else')]``。
@@ -692,6 +698,9 @@ class FlowGraphView(QWidget):
         self.flow.items.remove(item)
         index = self.flow.items.index(target)
         self.flow.items.insert(index, item)
+        # 顺序变了，位置必须跟着走。否则会出现"顺序是 A,B,C，但 C 画在
+        # 最上面"——线从下往上倒着连，用户看到的就是"连到上边去了"。
+        self._relayout_by_order()
         self.update()
         self.changed.emit()
 
@@ -721,6 +730,8 @@ class FlowGraphView(QWidget):
             return
         self._push_undo()
         self.flow.items.insert(index, item)
+        # 同理：顺序变了，位置跟着重排，保证"自上而下 = 执行顺序"
+        self._relayout_by_order()
         self.update()
         self.changed.emit()
 

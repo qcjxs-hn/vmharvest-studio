@@ -3518,6 +3518,40 @@ def test_graph_link_drag_connects_source_after_target() -> None:
         f"从 {src2} 拖到 {dst2} 入点，{src2} 该在 {dst2} 后面：{order2}"
 
 
+def test_graph_reorder_keeps_positions_in_sync() -> None:
+    """改顺序之后，节点位置必须跟着重排，不能让线倒着画。
+
+    用户报"出点连到入点，结果连到上边去了"。根因：move_after 只改了
+    items 的顺序，坐标还是旧的——顺序变成 [i1,i2,i0]，但 i0 还画在
+    最顶上，于是 i2→i0 那条线从下往上倒着连。
+    """
+    _game, flow, view = _graph_fixture()
+    spare = [b.key for b in _game.blocks
+             if not any(i.get("block") == b.key for i in flow.items)][:3]
+    for n, key in enumerate(spare):
+        flow.items.append({"kind": "block", "block": key, "disabled": False,
+                           "id": f"sy{n}"})
+    view.tidy_layout()
+    ids = _order(flow)
+    assert len(ids) >= 5
+
+    # 把第一项挪到最后一项后面
+    view.move_after(ids[0], ids[-1])
+    order = _order(flow)
+    assert order[-1] == ids[0], order
+
+    # 关键：每一项的 y 必须严格递增（自上而下 = 执行顺序）
+    ys = [view._rect_of(i).top() for i in order]
+    assert ys == sorted(ys), f"顺序改了位置没跟着走：{list(zip(order, ys))}"
+    assert len(set(ys)) == len(ys), f"有节点叠在同一高度：{ys}"
+
+    # 所有连线都朝下（目标的 y 大于源的 y）
+    for src, dst in view._edges():
+        assert view._rect_of(dst).top() > view._rect_of(src).top(), \
+            f"线倒着画了：{src}(y={view._rect_of(src).top()}) -> " \
+            f"{dst}(y={view._rect_of(dst).top()})"
+
+
 def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
