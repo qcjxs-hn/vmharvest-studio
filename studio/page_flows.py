@@ -174,6 +174,8 @@ class FlowPage(QWidget):
         self.graph = FlowGraphView()
         self.graph.changed.connect(self._on_changed)
         self.graph.nodeDoubleClicked.connect(self.editBlock.emit)
+        # 图视图里双击空白 / 右键「在此插入积木」→ 打开积木库挑一块
+        self.graph.requestAddBlock.connect(self._insert_block_at)
         self.graph_scroll.setWidget(self.graph)
         self.center_stack.addWidget(self.graph_scroll)
 
@@ -517,6 +519,25 @@ class FlowPage(QWidget):
         self._refresh_canvas()
         self.flowChanged.emit()
         self.notify.emit(f"已复制为「{clone.label}」", "ok")
+
+    def _insert_block_at(self, where: dict) -> None:
+        """图视图里双击空白 / 右键插入 → 挑一块积木放到那个位置。"""
+        from PySide6.QtCore import QPoint
+
+        if self.game is None or not self.game.blocks:
+            self.notify.emit("积木库是空的，先去左边「装通用积木」", "warn")
+            return
+        names = [f"{b.label}（{b.key}）" for b in self.game.blocks]
+        choice, ok = QInputDialog.getItem(self, "在图上插入积木", "选一块：",
+                                          names, 0, False)
+        if not ok or not choice:
+            return
+        index = names.index(choice)
+        pos = QPoint(int(where.get("x", 40)), int(where.get("y", 30)))
+        self.graph.add_block(self.game.blocks[index].key, pos)
+        self.library.bind(self.game)
+        self.flowChanged.emit()
+        self.notify.emit(f"已插入「{self.game.blocks[index].label}」", "ok")
 
     def insert_fragment(self) -> None:
         """把片段 ``@名字`` 插进当前流程（协议 fragments）。"""

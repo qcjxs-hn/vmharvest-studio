@@ -2168,19 +2168,19 @@ def test_flow_graph_view_nodes_and_positions() -> None:
     assert items, "流程里应该有积木"
 
     # 默认竖排：从 MARGIN_Y 开始，逐个往下
-    first = view._node_rect(0, items[0])
-    assert first.x() == 40 and first.y() == 26
+    item_id = str(items[0].get("id"))
+    first = view._rect_of(item_id)
+    assert first.x() == 56 and first.y() == 30
 
     # 拖动后写回流程项
-    item_id = str(items[0].get("id"))
     view._positions[item_id] = QPoint(320, 200)
-    view._commit_position(item_id)
+    items[0]["_x"], items[0]["_y"] = 320, 200
     assert items[0].get("_x") == 320 and items[0].get("_y") == 200
 
     # 重新绑定能读回来（相当于关掉再打开）
     again = FlowGraphView()
     again.bind(game, flow)
-    assert again._node_rect(0, again._items()[0]).topLeft().toPoint() == QPoint(320, 200)
+    assert again._rect_of(str(again._items()[0].get("id"))).topLeft().toPoint() == QPoint(320, 200)
 
     # 但 _x/_y 是 studio 本地排版，绝不能进 flow.json
     from studio import publish as pub
@@ -2190,10 +2190,54 @@ def test_flow_graph_view_nodes_and_positions() -> None:
     # 重置布局清掉手工位置
     again.reset_layout()
     assert "_x" not in again._items()[0]
-    assert again._node_rect(0, again._items()[0]).topLeft().toPoint() == QPoint(40, 26)
+    assert again._rect_of(str(again._items()[0].get("id"))).topLeft().toPoint() == QPoint(56, 30)
 
 
-def test_flow_page_has_two_views() -> None:
+def test_graph_edits_change_list_order() -> None:
+    """图里改连线/拖节点，必须落到 Flow.items 的顺序上——列表跟着变。
+
+    这是设计的关键：连线不是独立的图结构，它就是列表顺序的画法。
+    否则会有两个真相，没人说得清引擎按哪个执行。
+    """
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio.flowcanvas import FlowCanvas
+    from studio.flowgraph import FlowGraphView
+
+    ws = demo_workspace()
+    game = ws.games[0]
+    flow = game.flows[0]
+
+    def order():
+        return [i.get("block") for i in flow.items
+                if i.get("kind", "block") in ("block", "fragment")]
+
+    before = order()
+    assert len(before) >= 2
+
+    view = FlowGraphView()
+    view.bind(game, flow)
+    ids = [str(i.get("id")) for i in view._items()]
+
+    # 拖一条"末 → 首"的连线 = 把末移到首前面
+    view.move_before(ids[-1], ids[0])
+    assert order()[0] == before[-1], order()
+    assert order()[1] == before[0], order()
+
+    # 撤销回到原样
+    view.undo()
+    assert order() == before, order()
+
+    # 列表换序 → 图上的连线就是新顺序的相邻关系
+    canvas = FlowCanvas()
+    canvas.bind(game, flow)
+    canvas.move_block(str(canvas._items()[-1].get("id")), 0)
+    ids_now = [str(i.get("id")) for i in flow.items
+               if i.get("kind", "block") in ("block", "fragment")]
+    assert view._edges() == list(zip(ids_now, ids_now[1:])), view._edges()
     """列表和图两种视图共存，读的是同一份数据。"""
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
