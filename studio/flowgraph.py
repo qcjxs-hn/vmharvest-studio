@@ -310,6 +310,16 @@ class FlowGraphView(QWidget):
                 return side
         return ""
 
+    def _out_starts(self, item_id: str) -> list[QPointF]:
+        """这个节点出发的线该从哪个点开始：分支两个，普通一个。
+
+        "正在拖的预览线"和"松手后的成品线"必须都走这里，否则拖的时候
+        从正中间出、松手后从两个点出，看着像两个东西。
+        """
+        if self._branch_of(item_id) is not None:
+            return list(self._branch_ports(item_id).values())
+        return [self._port_out(item_id)]
+
     def _port_out(self, item_id: str) -> QPointF:
         rect = self._rect_of(item_id)
         return QPointF(rect.center().x(), rect.bottom())
@@ -772,8 +782,12 @@ class FlowGraphView(QWidget):
             pen.setStyle(Qt.DashLine)
             painter.setPen(pen)
             painter.setBrush(Qt.NoBrush)
-            start = self._port_out(self._link_from)
-            painter.drawPath(self._link_path(start, self._link_to))
+            # 起点的取法和"画成品线"一致：分支要分两根，从两个点出去。
+            # 以前这里只取 _port_out（底部中点），拖的时候看着就是从积木
+            # 正中间出来的，和松手后连上的样子对不上。
+            starts = self._out_starts(self._link_from)
+            for start in starts:
+                painter.drawPath(self._link_path(start, self._link_to))
 
         # 起点圆点（挂在列表第一个节点上）
         items = self._items()
@@ -814,23 +828,38 @@ class FlowGraphView(QWidget):
             painter.setBrush(Qt.NoBrush)
 
     def _link_path(self, start: QPointF, end: QPointF) -> QPainterPath:
-        """从出点竖直落下、从入点竖直接入的三次贝塞尔。
+        """从出点连到入点的三次贝塞尔。
 
-        控制点都取各自端点的 x，保证"出门竖直、进屋竖直"。
-        两端横向错得远、纵向又错得少时，纯竖直控制点会把线拉成又宽又扁的
-        S 形，贴着两个节点的**侧边**走、甚至压到边框上。这时把纵向控制
-        距离拉长（至少到两节点间距的一半），曲线就会绕到节点外面去，
-        不会刮到边框。
+        节点位置是用户摆的，目标可能在下方、也可能在上方，所以不能假设
+        "线总是往下走"：
 
-        纵向几乎齐平时（并排两个节点），中点本来就是横着走的，
-        得给控制点一个最小竖直偏移，否则退化成一条斜线穿过节点。
+        * 往下走：控制点各取端点 x，出门竖直、进屋竖直。
+        * 往上走（目标在上）：从出点先往下探一小段，再从侧面绕上去，
+          否则曲线会直接斜穿过节点。
+        * 横向错得远而纵向错得少：把纵向控制距离拉长，让曲线绕到节点
+          外侧，不贴着边框走。
+
+        注意这里必须用 ``abs(dy)``：以前写的是 ``dx > dy * 1.6``，目标在
+        上方时 dy 是负数，判断永远为假，线就斜穿过去了。
         """
         path = QPainterPath(start)
         dy = end.y() - start.y()
         dx = abs(end.x() - start.x())
+
+        if dy < -24:
+            # 目标在上方：从出点先**竖直往下探**一段，再从侧面绕上去。
+            # 控制点 1 必须是 (start.x, 更下方)——竖直的，0 斜率，
+            # 这样线出门那一段是垂直向下的，不会一上来就斜。
+            side = -1.0 if end.x() < start.x() else 1.0
+            swing = max(70.0, dx * 0.6)
+            c1 = QPointF(start.x(), start.y() + 80.0)
+            c2 = QPointF(end.x() + side * swing, end.y() - 80.0)
+            path.cubicTo(c1, c2, end)
+            return path
+
         if abs(dy) >= 24:
             mid = (start.y() + end.y()) / 2
-            if dx > dy * 1.6:
+            if dx > abs(dy) * 1.6:
                 # 横向远大于纵向：把控制点往外拉，让线绕开节点侧边
                 reach = max(abs(dy) / 2, NODE_GAP)
                 c1 = QPointF(start.x(), start.y() + reach)
@@ -885,14 +914,11 @@ class FlowGraphView(QWidget):
         pen.setCapStyle(Qt.RoundCap)
 
         if branch is not None:
-            # 分支的普通连线：两根线分别从**底部的两个点**出发，再汇到目标。
-            # 以前两根都从 rect.center() 出去，看着像"从积木正中间拖出来的"，
-            # 两个出点等于白画。
-            ports = self._branch_ports(src)
-            for name in ("then", "else"):
+            # 分支的普通连线：从**底部的两个点**分别出发，再汇到目标。
+            for start in self._out_starts(src):
                 painter.setPen(pen)
                 painter.setBrush(Qt.NoBrush)
-                painter.drawPath(self._link_path(ports[name], end))
+                painter.drawPath(self._link_path(start, end))
             self._draw_arrow(painter, end, color)
             self._paint_branch_labels(painter, src, branch)
             return

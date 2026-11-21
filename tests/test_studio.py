@@ -3697,6 +3697,76 @@ def test_branch_port_tooltips() -> None:
     assert "入点" in view._port_tooltip(free, "in")
 
 
+def test_link_path_handles_target_above() -> None:
+    """目标在**上方**时，曲线要从出点绕出去，不能斜穿。
+
+    `_link_path` 里原来是 `dx > dy * 1.6`——目标在上方时 dy 是负数，
+    这个判断永远为假，于是走"控制点取中点"那条路，线直接斜穿过节点，
+    看着就像"从积木正中间出来的"。
+
+    用户截图里分支积木出发的线就是这个现象。
+    """
+    from PySide6.QtCore import QPointF
+
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio.flowgraph import FlowGraphView
+
+    view = FlowGraphView()
+    start = QPointF(500.0, 400.0)     # 出点（下方）
+    end = QPointF(200.0, 100.0)       # 入点（左上方）
+
+    path = view._link_path(start, end)
+    assert path.pointAtPercent(0.0) == start
+    assert path.pointAtPercent(1.0) == end
+
+    # 起点附近必须**先往下走**（y 增大），而不是直接斜上去
+    near_start = path.pointAtPercent(0.15)
+    assert near_start.y() > start.y(), \
+        f"线从出点直接斜穿过去了：{start} -> {near_start}"
+
+    # 曲线整体不应该是一条直线（直线时中间点正好在两端连线中点上）
+    mid = path.pointAtPercent(0.5)
+    straight_x = (start.x() + end.x()) / 2
+    straight_y = (start.y() + end.y()) / 2
+    assert abs(mid.x() - straight_x) > 20 or abs(mid.y() - straight_y) > 20, \
+        "曲线退化成直线了"
+
+
+def test_drag_preview_starts_at_same_point_as_finished_edge() -> None:
+    """拖线时的**预览线**和松手后的**成品线**必须从同一个点出发。
+
+    以前预览线固定写 `_port_out()`（底部中点），而分支的成品线从底部
+    两个出点出去。于是拖的时候看着像"从积木正中间拉出来的"，
+    松手后又变成两根——同一件事两个样子。现在两边都走 `_out_starts()`。
+    """
+    from PySide6.QtCore import QPoint, QPointF
+
+    from studio.model import Block, Match, Step
+
+    game, flow, view = _graph_fixture()
+    br = Step(name="有亮亮吗", action="branch",
+              match=Match.from_dict({"by": "ocr", "text": "亮亮"}))
+    br.then_steps = []
+    br.else_steps = []
+    game.blocks.append(Block(key="bry2", label="有亮亮吗", steps=[br]))
+    node = view.add_block("bry2", QPoint(500, 120))
+
+    starts = view._out_starts(node)
+    ports = list(view._branch_ports(node).values())
+    assert len(starts) == 2, starts
+    assert [p.toPoint() for p in starts] == [p.toPoint() for p in ports]
+    # 不能退回到底部中点
+    assert view._port_out(node).toPoint() not in [p.toPoint() for p in starts]
+
+    # 普通积木仍然只有一个出点
+    plain = _order(flow)[0]
+    assert view._out_starts(plain) == [view._port_out(plain)]
+    assert isinstance(view._out_starts(plain)[0], QPointF)
+
+
 def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
