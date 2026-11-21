@@ -3969,6 +3969,47 @@ def test_tidy_layout_never_overlaps() -> None:
         assert rows <= count, f"{label}: 排了 {rows} 层，节点才 {count} 个"
 
 
+def test_block_editor_opens_with_branch_step() -> None:
+    """「编辑积木」打开带条件分支的积木不能崩。
+
+    分支那段调 `row(caption, picker, side_hint, "长说明")`，但 `row()` 只
+    收 `(caption, widget, tip="")`，多出来的那个参数直接 TypeError，
+    整个编辑对话框弹崩（用户点编辑积木就报错）。
+    """
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio.dialogs import BlockEditor
+    from studio.model import Block, Flow, Game, Match, Step
+
+    def tap(name, text):
+        return Step(name=name, action="tap",
+                    match=Match.from_dict({"by": "ocr", "text": text}))
+
+    br = Step(name="画面有某段字", action="branch",
+              match=Match.from_dict({"by": "ocr", "text": "某某"}))
+    br.then_steps = [tap("点苹果", "苹果")]
+    br.else_steps = [tap("点返回", "返回")]
+    blk = Block(key="ed-br", label="有某段字吗", steps=[tap("先点", "先"), br])
+    other = Block(key="ed-other", label="其它积木", steps=[tap("点别处", "别处")])
+    flow = Flow(key="f", label="t")
+    flow.items = [{"id": "a", "kind": "block", "block": "ed-br"},
+                  {"id": "b", "kind": "block", "block": "ed-other"}]
+    game = Game(name="t")
+    game.blocks = [blk, other]
+    game.flows = [flow]
+
+    editor = BlockEditor(game, blk, None, flow=flow)   # 构造时就渲染第一步
+    try:
+        editor._select_step(1)          # 切到分支那一步，正是崩溃的路径
+        br.then_to = "其它积木"
+        editor._select_step(0)
+        editor._select_step(1)          # 配了跳转目标后再渲染一次
+    finally:
+        editor.close()
+
+
 def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication

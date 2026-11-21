@@ -473,9 +473,11 @@ class BlockEditor(QDialog):
             picker.setCurrentIndex(max(0, found))
             picker.currentIndexChanged.connect(
                 lambda _i, a=attr, p=picker: self._apply(step, **{a: p.currentData() or ""}))
-            row(caption, picker, side_hint,
-                "目标是**这条流程里某一项的名字**。积木可以在多条流程里复用，"
-                "所以换个流程打开时这里可能列不出全部候选。")
+            # row() 只收一个提示，这里把两句合成一段（原来是当四个参数传进去，
+            # 直接 TypeError 把「编辑积木」整个弹崩了）
+            row(caption, picker,
+                f"{side_hint}。目标是**这条流程里某一项的名字**。"
+                "积木可以在多条流程里复用，所以换个流程打开时这里可能列不出全部候选。")
 
         # 跳回主流程：填了就从那个步骤重新开始（用于"换完区服重来一遍"）
         jump = QHBoxLayout()
