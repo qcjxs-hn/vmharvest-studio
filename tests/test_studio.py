@@ -3552,6 +3552,48 @@ def test_graph_reorder_keeps_positions_in_sync() -> None:
             f"{dst}(y={view._rect_of(dst).top()})"
 
 
+def test_graph_link_moves_only_the_connected_node() -> None:
+    """拖线连接 A→B：只把 A 摆到 B 下面，**其它节点一个都不许动**。
+
+    这轮踩过的两个坑都在这里：
+    * 位置全都不改 → 线从下往上倒着连，看着像"连不上"
+    * 位置全部重排 → 别的积木乱跑
+    正确做法是只挪被连的那一个。
+    """
+    _game, flow, view = _graph_fixture()
+    spare = [b.key for b in _game.blocks
+             if not any(i.get("block") == b.key for i in flow.items)][:3]
+    for n, key in enumerate(spare):
+        flow.items.append({"kind": "block", "block": key, "disabled": False,
+                           "id": f"mv{n}"})
+    view.tidy_layout()
+    ids = _order(flow)
+    assert len(ids) >= 5
+
+    src, dst = ids[0], ids[2]
+    others = [i for i in ids if i != src]
+    before = {i: view._rect_of(i).topLeft().toPoint() for i in others}
+
+    view.move_after(src, dst)
+
+    # 顺序：src 紧跟在 dst 后面
+    order = _order(flow)
+    assert order.index(src) == order.index(dst) + 1, order
+
+    # 其它节点位置**完全没动**
+    for i in others:
+        assert view._rect_of(i).topLeft().toPoint() == before[i], \
+            f"{i} 的位置被动了：{before[i]} -> {view._rect_of(i).topLeft().toPoint()}"
+
+    # src 被摆到了 dst 下面（这样线是往下画的，不会倒着连）
+    assert view._rect_of(src).top() > view._rect_of(dst).bottom(), \
+        f"src 没摆到 dst 下面：src.y={view._rect_of(src).top()} " \
+        f"dst.bottom={view._rect_of(dst).bottom()}"
+
+    # 那条线确实存在且朝下
+    assert (dst, src) in view._edges(), view._edges()
+
+
 def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication

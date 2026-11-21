@@ -698,22 +698,22 @@ class FlowGraphView(QWidget):
         self.flow.items.remove(item)
         index = self.flow.items.index(target)
         self.flow.items.insert(index, item)
-        # 顺序变了，位置必须跟着走。否则会出现"顺序是 A,B,C，但 C 画在
-        # 最上面"——线从下往上倒着连，用户看到的就是"连到上边去了"。
-        self._relayout_by_order()
+        # 位置**不动**：节点摆在哪是用户的事。线会从源节点的出点连到目标
+        # 节点的入点，不管两者在屏幕上谁上谁下——不靠位置表达顺序。
         self.update()
         self.changed.emit()
 
     def move_after(self, item_id: str, target_id: str) -> None:
-        """把 ``item_id`` 移到 ``target_id`` **后面**。
+        """把 ``item_id`` 移到 ``target_id`` **后面**，并把它摆到目标下面。
 
-        从出点拖一条线到别人的**入点**，意思是"我接在它后面"：
+        拖线连接 A→B 的完整效果：
 
-            source ──▶ target      →      target → source
+        * 顺序：A 变成 B 的下一个（这是"连线"的语义）
+        * 位置：**只把 A 挪**到 B 的正下方，其它节点一个都不动
 
-        ``move_before`` 做不到这个——它是"移到我前面"，方向正好反过来。
-        之前拖线连的是 move_before，于是从 3 号出点拖到 2 号入点，结果变成
-        2 → 3，线从下面那个连到了上面那个（用户报的"变反着连了"）。
+        只挪 A 是关键：以前两种做法都试过——全都不改位置（线会从下往上
+        倒着连，看着像"连不上"），或者全部重排（其它积木乱跑）。
+        只挪被连的那一个，两边毛病都没有。
         """
         if self.flow is None or item_id == target_id:
             return
@@ -725,15 +725,35 @@ class FlowGraphView(QWidget):
         self.flow.items.remove(item)
         index = self.flow.items.index(target) + 1
         if index == old:
-            # 位置没变，别压撤销栈
+            # 顺序没变；位置仍然摆到目标下面去（用户就是想连上）
             self.flow.items.insert(old, item)
+            self._place_below(item_id, target_id)
             return
         self._push_undo()
         self.flow.items.insert(index, item)
-        # 同理：顺序变了，位置跟着重排，保证"自上而下 = 执行顺序"
-        self._relayout_by_order()
+        self._place_below(item_id, target_id)
         self.update()
         self.changed.emit()
+
+    def _place_below(self, item_id: str, target_id: str) -> None:
+        """把 item 摆到 target 正下方（只动它自己）。"""
+        target_rect = self._rect_of(target_id)
+        x = int(target_rect.left())
+        y = int(target_rect.bottom()) + NODE_GAP
+        # 如果那个位置已经有别的节点，往下让
+        taken = {(int(self._rect_of(str(o.get("id") or "")).left()),
+                  int(self._rect_of(str(o.get("id") or "")).top()))
+                 for o in self._all_nodes()
+                 if str(o.get("id") or "") != item_id}
+        for _ in range(40):
+            if (x, y) not in taken:
+                break
+            y += NODE_H + NODE_GAP
+        pos = QPoint(x, y)
+        self._positions[item_id] = pos
+        item = self._by_id(item_id)
+        if item is not None:
+            item["_x"], item["_y"] = pos.x(), pos.y()
 
     def move_to_index(self, item_id: str, index: int) -> None:
         if self.flow is None:
@@ -866,24 +886,33 @@ class FlowGraphView(QWidget):
             painter.setBrush(Qt.NoBrush)
 
     def _link_path(self, start: QPointF, end: QPointF) -> QPainterPath:
-        """从出点竖直落下、从入点竖直接入的三次贝塞尔。
+        """从出点连到入点的三次贝塞尔。
 
-        控制点都取各自端点的 x，保证"出门竖直、进屋竖直"。
-        两端横向错得远、纵向又错得少时，纯竖直控制点会把线拉成又宽又扁的
-        S 形，贴着两个节点的**侧边**走、甚至压到边框上。这时把纵向控制
-        距离拉长（至少到两节点间距的一半），曲线就会绕到节点外面去，
-        不会刮到边框。
+        节点位置是用户摆的，**目标可能在下方、也可能在上方**（顺序相邻但
+        摆到了上面）。所以不能假设"线总是往下走"：
 
-        纵向几乎齐平时（并排两个节点），中点本来就是横着走的，
-        得给控制点一个最小竖直偏移，否则退化成一条斜线穿过节点。
+        * 往下走：控制点各取端点 x，出门竖直、进屋竖直。
+        * 往上走（目标在上）：从出点先往下探一小段，再从侧面绕上去，
+          免得线直接穿过中间那片节点。
+        * 横向错得远而纵向错得少：把纵向控制距离拉长，让曲线绕到节点
+          外侧，不贴着边框走。
         """
         path = QPainterPath(start)
         dy = end.y() - start.y()
         dx = abs(end.x() - start.x())
+
+        if dy < -24:
+            # 目标在上方：先下探，再从侧面绕上去
+            side = -1.0 if end.x() < start.x() else 1.0
+            swing = max(48.0, dx * 0.55)
+            c1 = QPointF(start.x() + side * swing, start.y() + 56.0)
+            c2 = QPointF(end.x() + side * swing, end.y() - 56.0)
+            path.cubicTo(c1, c2, end)
+            return path
+
         if abs(dy) >= 24:
             mid = (start.y() + end.y()) / 2
-            if dx > dy * 1.6:
-                # 横向远大于纵向：把控制点往外拉，让线绕开节点侧边
+            if dx > abs(dy) * 1.6:
                 reach = max(abs(dy) / 2, NODE_GAP)
                 c1 = QPointF(start.x(), start.y() + reach)
                 c2 = QPointF(end.x(), end.y() - reach)
