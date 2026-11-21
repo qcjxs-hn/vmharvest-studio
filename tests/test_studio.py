@@ -994,31 +994,27 @@ def test_block_level_file_alone_counts_as_output() -> None:
 def test_presets_only_use_actions_the_engine_supports() -> None:
     """每一块预设里出现的动作，都必须是 vmharvest Step.parse 认得的。
 
-    ``needs_engine=True`` 的预设是例外——它们故意用了引擎还没有的动作
-    （比如 ``branch``），但**批量安装时必须跳过**，否则装完之后
-    导出的 flow.json 会让采集端整份脚本加载失败。
+    条件分支（branch）早先引擎不支持，只能靠 needs_engine 挡着不装；
+    现在引擎已经支持了，所以**没有例外**——20 块全都要能用。
     """
     from studio import presets as pre
 
     engine_actions = {
         "tap", "swipe", "input", "key", "wait", "shot", "stop", "launch",
         "home", "check", "long_press", "swipe_to", "navigate", "scroll_shots",
+        "input_by_ocr", "branch",
     }
     game = demo_workspace().games[0]
     for preset in pre.PRESETS:
         for step in preset.build(game):
-            if preset.needs_engine:
-                continue
             assert step.action in engine_actions, (preset.key, step.action)
 
-    # 批量安装不能把"引擎跑不了"的预设装进去
+    # 不再有"不自动装"的特殊积木：一键全装必须一块不落
     before = {b.key for b in game.blocks}
-    pre.install_presets(game)
+    result = pre.install_presets(game)
     installed = {b.key for b in game.blocks} - before
-    for preset in pre.PRESETS:
-        if preset.needs_engine:
-            assert preset.key not in installed, \
-                f"{preset.key} 用了引擎不支持的动作，不该被批量安装"
+    assert installed == {p.key for p in pre.PRESETS}
+    assert not result["skipped"]
 
 
 def test_library_button_shows_when_anything_is_missing() -> None:
@@ -1026,7 +1022,6 @@ def test_library_button_shows_when_anything_is_missing() -> None:
 
     回归：我把分母改成只数普通积木后，``total_have < total_all`` 恒为假，
     按钮永久消失——用户说的「之前新增积木重启后会有安装按钮，现在没了」。
-    即使只剩 needs_engine 的没装，也要露出来，让用户知道有新东西。
     """
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
@@ -1037,75 +1032,66 @@ def test_library_button_shows_when_anything_is_missing() -> None:
 
     game = demo_workspace().games[0]
     game.blocks = []
-    pre.install_presets(game)          # 普通积木全装上，needs_engine 的仍缺
+    pre.install_presets(game)
+    # 手动删掉一块，制造"还有没装的"
+    dropped = pre.PRESETS[0].key
+    game.blocks = [b for b in game.blocks if b.key != dropped]
 
     lib = BlockLibrary()
     lib.bind(game)
     lib.show()          # isVisible() 要先真的显示过才有意义
     assert lib.btn_presets.isVisible(), "还有积木没装，按钮却藏起来了"
-    assert "需新版采集端" in lib.lbl_presets.text()
+    assert f"{len(pre.PRESETS) - 1}/{len(pre.PRESETS)}" in lib.lbl_presets.text()
 
-    # 把 needs_engine 的也装上 → 这时才该隐藏
-    pre.install_presets(game, keys=[p.key for p in pre.PRESETS if p.needs_engine])
+    # 补齐 → 这时才该隐藏
+    pre.install_presets(game)
     lib.bind(game)
     assert not lib.btn_presets.isVisible(), "全装齐了按钮还在"
     lib.deleteLater()
 
 
-def test_install_all_mentions_pending_engine_presets() -> None:
-    """点「装通用积木」装不到条件分支时，要明说而不是说"都是最新的"。"""
-    pytest.importorskip("PySide6")
-    from PySide6.QtWidgets import QApplication
-
-    QApplication.instance() or QApplication([])
+def test_branch_preset_counts_toward_total() -> None:
+    """条件分支现在能自动装，也要计入 20/20。"""
     from studio import presets as pre
-    from studio.model import Game
-    from studio.page_flows import FlowPage
 
     game = demo_workspace().games[0]
     game.blocks = []
     pre.install_presets(game)
-
-    page = FlowPage()
-    page.bind(game)
-    messages: list[str] = []
-    page.notify.connect(lambda text, kind="": messages.append(text))
-    page.install_presets()
-    assert messages, "点安装什么都没提示"
-    assert "安装通用积木" not in messages[0] or True
-    assert "需新版采集端" in messages[0] or "补装" in messages[0], messages
+    counts = pre.preset_counts(game)
+    total = sum(counts[f"{g.key}_total"] for g in pre.PRESET_GROUPS)
+    assert total == len(pre.PRESETS) == 20
+    assert counts["branch"] == 1 and counts["branch_total"] == 1
 
 
-def test_preset_counters_ignore_needs_engine() -> None:
-    """「装通用积木」的进度不能把 needs_engine 的预设算进分母。
+def test_preset_counters_cover_every_preset() -> None:
+    """进度分母 = 全部预设，装完就是 20/20。
 
-    回归：装完 19 块之后显示 19/20，按钮一直可点——用户以为还有一块没装上，
-    反复去点却没反应（因为它根本不会被一键全装）。
+    历史：条件分支曾经引擎跑不了、不进分母，于是装完显示 19/20，
+    按钮一直可点，用户以为还有一块没装上去反复点。
+    引擎支持 branch 之后就没有这种"例外积木"了。
     """
     from studio import presets as pre
 
     game = demo_workspace().games[0]
     game.blocks = []
-    pre.install_presets(game)          # 一键全装（会跳过 needs_engine）
+    pre.install_presets(game)          # 一键全装
 
-    bulk = {p.key for p in pre.PRESETS if not p.needs_engine}
-    have = sum(1 for b in game.blocks if b.key in bulk)
-    assert have == len(bulk), (have, len(bulk))
+    have = {b.key for b in game.blocks}
+    assert have == {p.key for p in pre.PRESETS}
 
     counts = pre.preset_counts(game)
     total = sum(counts[f"{g.key}_total"] for g in pre.PRESET_GROUPS)
-    assert total == len(bulk), "分母不能把 needs_engine 的算进去"
-    # 分支组自己的 total 是 0，但补装入口靠"组里有预设"判断，不能因此消失
-    assert counts["branch_total"] == 0
+    assert total == len(pre.PRESETS), "分母应该是全部预设"
+    assert counts["branch_total"] == 1
     assert any(p.group == "branch" for p in pre.PRESETS)
 
 
 def test_install_by_group_still_works() -> None:
-    """按分组补装（「＋ 补装」按钮）必须照装，包括 needs_engine 的组。
+    """按分组补装（「＋ 补装」按钮）必须照装。
 
     回归：曾把保护条件写成 ``want_keys is None``，而按分组补装传的是
     ``groups=[...]``（want_keys 仍是 None），于是**所有按分组补装都被跳过**，
-    「＋ 补装」按钮点了完全没反应。只有一键全装才该跳过 needs_engine。
+    「＋ 补装」按钮点了完全没反应。
     """
     from studio import presets as pre
 
@@ -1120,30 +1106,30 @@ def test_install_by_group_still_works() -> None:
     result = pre.install_presets(game, groups=["base"])
     assert "wait_seconds" in result["added"], result
 
-    # 一键全装（两个参数都不给）才跳过 needs_engine
+    # 一键全装同样一块不落
     game.blocks = []
     result = pre.install_presets(game)
-    assert "branch_if_text" in result["skipped"]
-    assert "wait_seconds" not in result["skipped"]
+    assert not result["skipped"]
+    assert {p.key for p in pre.PRESETS} <= {b.key for b in game.blocks}
 
 
-def test_branch_preset_is_in_library_but_guarded() -> None:
-    """分支积木要出现在积木库里，但标成"需要新引擎"，默认不装。"""
+def test_branch_preset_is_installed_normally() -> None:
+    """分支积木跟其他 19 块一样：在库里、一键能装、能被引擎加载。"""
     from studio import presets as pre
 
     branch = [p for p in pre.PRESETS if p.group == "branch"]
     assert branch, "积木库里没有「条件分支」分组"
     preset = next(p for p in branch if p.key == "branch_if_text")
-    assert preset.needs_engine is True
+    assert not hasattr(preset, "needs_engine"), \
+        "needs_engine 已经不需要了，引擎支持 branch"
     assert "条件分支" in [g.label for g in pre.PRESET_GROUPS]
 
     steps = preset.build(demo_workspace().games[0])
     assert steps[0].action == "branch"
     assert steps[0].then_steps and steps[0].else_steps
 
-    # 明确点名要它 → 可以装（用户自己承担引擎风险）
     game = demo_workspace().games[0]
-    result = pre.install_presets(game, keys=["branch_if_text"])
+    result = pre.install_presets(game)
     assert "branch_if_text" in result["added"]
 
 
@@ -1154,10 +1140,8 @@ def test_presets_pass_studio_validation() -> None:
     game = demo_workspace().games[0]
     before = len(game.errors())
     result = pre.install_presets(game)
-    # needs_engine 的预设批量安装时会被跳过，不算进 added
-    installable = [p for p in pre.PRESETS if not p.needs_engine]
-    assert len(result["added"]) == len(installable)
-    assert set(result["skipped"]) == {p.key for p in pre.PRESETS if p.needs_engine}
+    assert len(result["added"]) == len(pre.PRESETS)
+    assert not result["skipped"]
     assert len(game.errors()) == before, [i.message for i in game.errors()]
 
 
@@ -1198,8 +1182,6 @@ def test_presets_survive_flow_json_roundtrip() -> None:
 
     game = demo_workspace().games[0]
     pre.install_presets(game)
-    # needs_engine 的预设批量装不进来，单独点名装（这个测试要验的就是它能存回来）
-    pre.install_presets(game, keys=[p.key for p in pre.PRESETS if p.needs_engine])
     keys = [p.key for p in pre.PRESETS]
     game.flows[0].items = list(game.flows[0].items) + [
         {"kind": "block", "block": k, "disabled": False, "id": f"i{j}"}

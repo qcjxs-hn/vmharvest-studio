@@ -465,20 +465,7 @@ class FlowPage(QWidget):
         self.library.bind(self.game)      # 刷新分组计数 / 按钮文案
         self.flowChanged.emit()
         if not added and not refreshed:
-            # 普通积木都齐了，但可能还剩 needs_engine 的（条件分支这类）。
-            # 别只说"都是最新的"——用户会以为没有新东西。
-            from .presets import PRESETS
-            have = {b.key for b in self.game.blocks}
-            pending = [p for p in PRESETS
-                       if p.needs_engine and p.key not in have
-                       and (group is None or p.group == group)]
-            if pending:
-                names = "、".join(p.label for p in pending)
-                self.notify.emit(
-                    f"普通积木都是最新的。还有 {len(pending)} 块需要新版采集端："
-                    f"{names} —— 在对应分组下面点「补装」", "warn")
-            else:
-                self.notify.emit("通用积木都是最新的，没有需要装的", "info")
+            self.notify.emit("通用积木都是最新的，没有需要装的", "info")
             return
         label = next((g.label for g in PRESET_GROUPS if g.key == group), "通用积木")
         parts: list[str] = []

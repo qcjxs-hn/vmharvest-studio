@@ -1314,25 +1314,10 @@ class BlockLibrary(QWidget):
         needle = self.search.text().strip().lower()
         preset_keys = {p.key for p in PRESETS}
         counts = preset_counts(self.game)
-        # 进度分两笔算清楚：
-        #   bulk  —— 一键全装能装的（分母只算这些，避免「装完还显示可点」）
-        #   extra —— needs_engine 的，不会被自动装，但要让人看见「有新东西」
-        bulk_keys = {p.key for p in PRESETS if not p.needs_engine}
         have_keys = {b.key for b in self.game.blocks}
-        total_have = sum(1 for k in bulk_keys if k in have_keys)
-        total_all = len(bulk_keys)
-        extra_keys = {p.key for p in PRESETS if p.needs_engine}
-        extra_new = [k for k in extra_keys if k not in have_keys]
-        if extra_new:
-            # 别只写 19/19——那看着像"什么都没有了"，新增的积木就藏在里面看不见
-            self.lbl_presets.setText(
-                f"{total_have}/{total_all} · 另有 {len(extra_new)} 块需新版采集端")
-        else:
-            self.lbl_presets.setText(f"{total_have}/{total_all}")
-        self.lbl_presets.setToolTip(
-            "左边是一键安装的进度。\n"
-            "「另有 N 块需新版采集端」是条件分支这类，引擎还没支持，\n"
-            "不会被自动装上——想要的话在分组下面点「补装」。")
+        total_have = sum(1 for p in PRESETS if p.key in have_keys)
+        total_all = len(PRESETS)
+        self.lbl_presets.setText(f"{total_have}/{total_all}")
         # 有装过但定义过时的（预设升级过）→ 按钮改成「更新」，否则用户永远不知道
         stale = outdated_presets(self.game)
         if stale:
@@ -1344,23 +1329,12 @@ class BlockLibrary(QWidget):
             self.btn_presets.setProperty("stale", True)
         else:
             self.btn_presets.setText("装通用积木")
-            missing_bulk = total_all - total_have
-            if missing_bulk:
-                tip = (f"一键加入 {missing_bulk} 块通用积木：等待 / OCR 识别点击 / "
-                       "点图形 / 输文字 / 勾选复选框…")
-            else:
-                tip = "普通通用积木已经装齐了。"
-            if extra_new:
-                tip += (f"\n\n另外还有 {len(extra_new)} 块（条件分支这类）需要新版采集端，"
-                        "不会被自动装上——想要就在对应分组下面点「补装」。")
-            self.btn_presets.setToolTip(tip)
-            # 按钮该出现时必须出现：
-            #   * 有普通积木没装  → 装了它就能补齐
-            #   * 只有 needs_engine 的没装 → 也露出来，让用户知道有新东西，
-            #     并引导去分组下面补装
-            # 以前只在 total_have < total_all 时显示，我把分母改成只数普通积木后
-            # 这个条件恒假，按钮就永久消失了——那正是用户说的"没检测到新积木"。
-            self.btn_presets.setVisible(bool(missing_bulk or extra_new))
+            missing = total_all - total_have
+            self.btn_presets.setToolTip(
+                f"一键加入 {missing} 块通用积木：等待 / OCR 识别点击 / 点图形 / "
+                "输文字 / 勾选复选框 / 条件分支…" if missing
+                else "通用积木都装齐了。")
+            self.btn_presets.setVisible(missing > 0)
             self.btn_presets.setProperty("stale", False)
 
         # 先把「通用积木」按分组归拢，剩下的（用户自己建的）放最后一组
@@ -1378,26 +1352,13 @@ class BlockLibrary(QWidget):
         for group in PRESET_GROUPS:
             items = buckets.get(group.key, [])
             have, total = counts.get(group.key, 0), counts.get(f"{group.key}_total", 0)
-            # 一块都没装、也没搜到 → 不占地方。但「条件分支」这种
-            # 引擎还不支持的组要露出来，否则用户根本不知道有这个能力。
-            # 注意这里不能用 total 判断：total 只数一键全装会装的，
-            # 纯 needs_engine 的组 total 是 0。
-            all_presets = [p for p in PRESETS if p.group == group.key]
-            needs_engine_only = bool(all_presets) and all(p.needs_engine for p in all_presets)
-            if not items and not (needs_engine_only and not needle):
+            if not items:
                 continue
-            caption = f"{have}/手动装" if needs_engine_only and not total else f"{have}/{total}"
-            label = _GroupLabel(group.label, caption, group.color, self.host)
+            label = _GroupLabel(group.label, f"{have}/{total}", group.color, self.host)
             label.setToolTip(group.hint)
             self.host_layout.addWidget(label)
-            if needs_engine_only:
-                note = QLabel("需要新版采集端才跑得动，不会被「装通用积木」自动装上")
-                note.setObjectName("Dim")
-                note.setWordWrap(True)
-                self.host_layout.addWidget(note)
-            if have < len(all_presets) and not needle:
-                more = QPushButton(
-                    f"＋ 补装「{group.label}」剩余 {len(all_presets) - have} 块")
+            if have < total and not needle:
+                more = QPushButton(f"＋ 补装「{group.label}」剩余 {total - have} 块")
                 more.setObjectName("Chip")
                 more.setCursor(Qt.PointingHandCursor)
                 more.clicked.connect(lambda _c=False, g=group.key: self.presetsRequested.emit(g))
