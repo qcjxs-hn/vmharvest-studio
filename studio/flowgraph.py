@@ -241,6 +241,9 @@ class FlowGraphView(QWidget):
 
         # 3) 再补顺序线；分支自己有两根出线，不再画它的普通顺序线
         for a, b in zip(items, items[1:]):
+            # 被用户删过线的地方不画（两块积木都还在流程里，只是中间不连线）
+            if b.get("_no_link_before"):
+                continue
             src = str(a.get("id") or "")
             dst = str(b.get("id") or "")
             if self._jump_edges_of(src):
@@ -1452,17 +1455,23 @@ class FlowGraphView(QWidget):
             self._selected_edge = None
             self.update()
             return False
-        # 顺序线删不掉：两项相邻就一定有这条线。与其打"断点"标记（那会让
-        # 线凭空消失、让人以为功能坏了），不如说清楚该怎么办。
+        # 2) 顺序线：把这一段的连线删掉。**两块积木都留在流程里**，
+        #    只是它们之间不再画线；执行顺序也不变。
+        #
+        #    历史教训：先后试过三种都错的——把下游摘成游离积木（节点跑了）、
+        #    挪到末尾（打乱邻居）、打"断点"（线凭空消失还没法恢复）。
+        #    用户要的很简单：删掉这条线，别动我的积木。
+        self._push_undo()
+        dst_item["_no_link_before"] = True
         self._selected_edge = None
         self.update()
+        self.changed.emit()
         src_item = self._by_id(src) or {}
-        dst_item2 = self._by_id(dst) or {}
         self.message.emit(
-            f"「{self._label_of(src_item)[0]}」和「{self._label_of(dst_item2)[0]}」"
-            "是相邻的两步，这条线删不掉——把其中一个拖开，或者用右键菜单"
-            "「移出流程」", "info")
-        return False
+            f"已删除「{self._label_of(src_item)[0]}」→"
+            f"「{self._label_of(dst_item)[0]}」之间的连线（两块积木都还在流程里）",
+            "ok")
+        return True
 
     def detach_after(self, item_id: str) -> None:
         """断开这个节点**之后**的连线：把它挪到列表末尾，后面就没邻居了。
@@ -1948,6 +1957,8 @@ class FlowGraphView(QWidget):
         menu.addAction("全选", lambda: self._select_all())
         menu.addAction("自动整理布局", self.tidy_layout)
         menu.addAction("恢复默认布局", self.reset_layout)
+        if any(i.get("_no_link_before") for i in self.flow.items) if self.flow else False:
+            menu.addAction("恢复已删除的连线", self.restore_all_links)
         if self._undo:
             menu.addAction("撤销", self.undo)
         if self._redo:
@@ -1974,8 +1985,11 @@ class FlowGraphView(QWidget):
         header.setEnabled(False)
         header.setObjectName("edge_header")
         menu.addSeparator()
-        menu.addAction("断开这条连线",
+        menu.addAction("删除这条连线",
                        lambda: self._cut_edge(edge)).setObjectName("edge_cut")
+        if dst_item.get("_no_link_before"):
+            menu.addAction("恢复这条连线",
+                           lambda: self._restore_edge(dst)).setObjectName("edge_restore")
         menu.addSeparator()
         menu.addAction(f"只把「{dst_name}」挪到下一个之后",
                        lambda: self._move_after_next(dst)).setObjectName("edge_move_next")
@@ -1984,6 +1998,30 @@ class FlowGraphView(QWidget):
         menu.addSeparator()
         menu.addAction("撤销", self.undo).setObjectName("edge_undo")
         return menu
+
+    def _restore_edge(self, dst: str) -> None:
+        """恢复某个节点和它上一项之间的连线。"""
+        item = self._by_id(dst)
+        if item is None or not item.get("_no_link_before"):
+            return
+        self._push_undo()
+        item.pop("_no_link_before", None)
+        self.update()
+        self.changed.emit()
+
+    def restore_all_links(self) -> int:
+        """把所有被删除的连线接回来。"""
+        if self.flow is None:
+            return 0
+        restored = 0
+        self._push_undo()
+        for item in self.flow.items:
+            if item.pop("_no_link_before", None):
+                restored += 1
+        if restored:
+            self.update()
+            self.changed.emit()
+        return restored
 
     def _cut_edge(self, edge: tuple[str, str]) -> bool:
         """断开**指定的**那条线。

@@ -2321,8 +2321,8 @@ def test_graph_edge_hit_and_delete() -> None:
     view._selected_edge = (src, dst)
     view.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Delete, Qt.NoModifier))
     assert view._selected_edge is None, "选中状态该清掉"
-    assert (src, dst) in view._edges(), "相邻两步的线删不掉"
-    assert msgs and "删不掉" in msgs[0], f"没给提示：{msgs}"
+    assert (src, dst) not in view._edges(), "Delete 没删掉这条线"
+    assert _order(flow) == ids, "删线不该动顺序"
 
 
 def test_graph_hover_mini_buttons_clickable() -> None:
@@ -2695,14 +2695,10 @@ def test_graph_selected_edge_shows_delete_button() -> None:
     button = view._edge_mini_rect(src, dst)
     assert view._edge_mini_at(button.center().toPoint()) == (src, dst)
 
-    # 顺序线删不掉：两项相邻就一定有线。但要**说清楚**为什么、
-    # 该怎么改——以前打"断点"标记让线凭空消失，用户以为功能坏了。
-    msgs = []
-    view.message.connect(lambda t, lv: msgs.append(t))
-    assert view.delete_selected_edge() is False
-    assert _order(flow) == ids, "不该动顺序"
-    assert (src, dst) in view._edges(), "线不该消失"
-    assert msgs and "删不掉" in msgs[0], f"没给出提示：{msgs}"
+    # 点 ✕ → 真的删掉这条线（两块积木都还在流程里）
+    assert view.delete_selected_edge() is True
+    assert _order(flow) == ids, "删线不该动顺序"
+    assert (src, dst) not in view._edges(), "线没删掉"
     assert view._selected_edge is None
 
 
@@ -2798,13 +2794,11 @@ def test_graph_edge_menu_has_cut_action() -> None:
     assert "edge_move_next" in names
     assert "edge_move_end" in names
 
-    # 点"断开"：顺序线删不掉，但会给提示（不是静默失败）
-    msgs = []
-    view.message.connect(lambda t, lv: msgs.append(t))
+    # 点"删除"：这条线真的没了
     cut = next(a for a in menu.actions() if a.objectName() == "edge_cut")
     cut.trigger()
-    assert (src, dst) in view._edges(), "相邻两步的线删不掉"
-    assert msgs and "删不掉" in msgs[0], f"没给提示：{msgs}"
+    assert (src, dst) not in view._edges(), f"删除项没生效：{view._edges()}"
+    assert len(_order(flow)) == len(ids), "积木不该被删掉"
 
 
 def test_graph_move_after_next_only_breaks_one_link() -> None:
@@ -2992,12 +2986,14 @@ def test_flow_item_names_match_engine_rule() -> None:
     assert names == ["积木一", "我改的", "k3"], names
 
 
-def test_graph_sequence_edge_cannot_be_deleted() -> None:
-    """顺序线删不掉：两项相邻就一定有线，这是模型决定的。
+def test_graph_sequence_edge_can_be_deleted() -> None:
+    """顺序线**能删**：删掉之后两块积木都还在流程里，只是中间不连线。
 
-    历史：先后试过三种"删线"的做法——把下游摘成游离积木（节点跑了）、
-    挪到末尾（打乱邻居）、打"断点"标记（线凭空消失，用户以为功能坏了）。
-    全都不对。现在的做法是**不删**，并明确告诉用户该怎么改。
+    历史（全都不对）：
+    * 把下游摘成游离积木 → 节点跑了
+    * 挪到末尾 → 打乱邻居
+    * 打"断点"标记 → 线凭空消失、还不能恢复
+    * 干脆不让删 → 用户："顺序线必须删掉"
     """
     _game, flow, view = _graph_fixture()
     ids = _order(flow)
@@ -3007,14 +3003,35 @@ def test_graph_sequence_edge_cannot_be_deleted() -> None:
     msgs = []
     view.message.connect(lambda t, lv: msgs.append(t))
     view._selected_edge = (src, dst)
-    assert view.delete_selected_edge() is False
+    assert view.delete_selected_edge() is True
 
-    # 顺序不变、节点不游离、线还在
+    # 两块积木都还在流程里，顺序也没变
     assert _order(flow) == ids, f"删线把节点动了：{_order(flow)} != {ids}"
-    assert view.is_floating(dst) is False
-    assert (src, dst) in view._edges(), "线不该消失"
-    # 必须给出提示，不能静默失败
-    assert msgs and "删不掉" in msgs[0], f"没给提示：{msgs}"
+    assert view.is_floating(dst) is False, "不能变成游离积木"
+    # 那条线没了，别的线还在
+    assert (src, dst) not in view._edges(), "线没删掉"
+    assert (ids[0], ids[1]) in view._edges(), "不该影响别的线"
+    assert msgs and "已删除" in msgs[0], f"没给提示：{msgs}"
+
+    # 能恢复
+    view._restore_edge(dst)
+    assert (src, dst) in view._edges(), "恢复不了"
+
+
+def test_graph_restore_all_links() -> None:
+    """删掉多条线后能一次全部恢复。"""
+    _game, flow, view = _graph_fixture()
+    ids = _order(flow)
+    assert len(ids) >= 3
+    before = list(view._edges())
+
+    for a, b in zip(ids, ids[1:]):
+        view._selected_edge = (a, b)
+        view.delete_selected_edge()
+    assert view._edges() == [], view._edges()
+
+    assert view.restore_all_links() >= 2
+    assert view._edges() == before, view._edges()
 
 
 def test_graph_cut_jump_edge_clears_field_only() -> None:
