@@ -247,21 +247,16 @@ class FlowGraphView(QWidget):
         return result
 
     def _jump_edges_of(self, item_id: str) -> list[tuple[str, str, str]]:
-        """这个节点两条分支出线：``[(src, dst, 'then'|'else')]``。
+        """分支的跳转线：``[(src, dst, 'then'|'else')]``。
 
-        目标解析顺序：
+        **只认显式配的** ``then_to`` / ``else_to``。
 
-        1. 分支上**显式配了** ``then_to`` / ``else_to`` → 用配的；
-        2. **没配**的时候不能两根线塞到同一个下游节点（用户明确说过
-           "分支应该是连两个积木"）。这时按列表顺序**自动取不同的两个**：
-           命中 = 下一个、未命中 = 再下一个。这样图上永远画出两条分开的
-           线，用户一眼能看出"命中走这条、未命中走那条"，然后去积木编辑器
-           里改成自己想要的目标。
+        以前没配的时候会"按列表顺序自动取下一个、再下一个"补两条线。
+        那些线不在 ``flow.edges`` 里，所以**删不掉**——用户点删除没反应，
+        而且每次重绘又把它们画回来。现在没配就是没配，不画。
 
-        引擎那边未配置时仍然是"跑完继续往下"（老行为不变）——图上这两根
-        自动线只是**视觉提示**，不写进 flow.json。图标出的连线是有依据的：
-        它和"未配置时的实际走向"一致（都继续往下），只是把"再下一个"
-        也显示出来，让用户知道另一条出口该指哪儿。
+        分支的普通连线（用户在 ``flow.edges`` 里画的）走另一条路，
+        由 `_paint_edge` 从底部两个点分别画出去。
         """
         branch = self._branch_of(item_id)
         if not branch:
@@ -269,18 +264,11 @@ class FlowGraphView(QWidget):
         names = self._flow_item_names()
         items = self._items()
         out: list[tuple[str, str, str]] = []
-        my_index = next((n for n, i in enumerate(items)
-                         if str(i.get("id") or "") == item_id), -1)
-
-        for offset, (key, side) in enumerate(
-                (("then_to", "then"), ("else_to", "else"))):
+        for key, side in (("then_to", "then"), ("else_to", "else")):
             target = str(branch.get(key) or "").strip()
-            if target:
-                index = resolve_jump_target(target, names)
-            else:
-                # 没配：命中下一项、未命中再下一项（都按列表顺序往后找）
-                index = (my_index + 1 + offset
-                         if 0 <= my_index + 1 + offset < len(items) else -1)
+            if not target:
+                continue
+            index = resolve_jump_target(target, names)
             if index is None or not (0 <= index < len(items)):
                 continue
             other = str(items[index].get("id") or "")
@@ -1609,26 +1597,63 @@ class FlowGraphView(QWidget):
                     f"未命中段有 {branch['else']} 步")
         return "出点：从这里拖线连到别的积木"
 
-    def _join_floating(self, floating_id: str, anchor_id: str) -> str:
-        """把游离积木接进流程，插在 anchor 后面。返回提示文案。"""
+    def _floating_ready_to_join(self, floating_id: str) -> tuple[str, str]:
+        """游离积木是否**两个口都连上了**。返回 ``(上游id, 下游id)``。
+
+        为什么要求两个口都连：只有一个口连上，它在流程里的位置是没法确定的
+        （不知道接在哪一步后面、也不知道下一步是谁）。两头都连上，位置
+        就唯一确定了——插到"上游"后面正好。
+
+        命中的"上游"指：流程里连到它的那一块（它的入边来源）；
+        "下游"指：它连到的流程节点（出边目标）。
+        """
+        if self.flow is None:
+            return "", ""
+        up = ""
+        down = ""
+        items = {str(i.get("id") or "") for i in self.flow.items}
+        for src, dst in self.flow.link_edges():
+            if dst == floating_id and src in items:
+                up = src
+            elif src == floating_id and dst in items:
+                down = dst
+        return up, down
+
+    def _join_floating(self, floating_id: str, prefer_after: str = "") -> str:
+        """把游离积木接进流程。**要求入点和出点都连上**。
+
+        ``prefer_after`` 是刚连上的那个锚点，两头都连上时优先插在它后面；
+        没给就用入边的来源。
+        """
         if self.flow is None:
             return ""
         item = self._by_id(floating_id)
+        if item is None:
+            return ""
+        up, down = self._floating_ready_to_join(floating_id)
+        if not up or not down:
+            missing = []
+            if not up:
+                missing.append("入点")
+            if not down:
+                missing.append("出点")
+            return ""      # 没连全就不接，外面会给提示
+        anchor_id = prefer_after if prefer_after in (up, down) else up
         anchor = self._by_id(anchor_id)
-        if item is None or anchor is None or anchor not in self.flow.items:
+        if anchor is None or anchor not in self.flow.items:
+            anchor = self._by_id(up)
+        if anchor is None or anchor not in self.flow.items:
             return ""
         self._drop_floating(floating_id)
         index = self.flow.items.index(anchor)
-        # 如果游离积木本来就挡在 anchor 后面，插进去不会有坏影响
         self.flow.items.insert(index + 1, item)
         name = self._label_of(item)[0]
         anchor_name = self._label_of(anchor)[0]
-        # 位置也贴着 anchor 摆，别让它还漂在右上角
         rect = self._rect_of(anchor_id)
         pos = QPoint(int(rect.left()), int(rect.bottom()) + NODE_GAP)
         self._positions[floating_id] = pos
         item["_x"], item["_y"] = pos.x(), pos.y()
-        return f"「{name}」已接入流程，排在「{anchor_name}」后面"
+        return f"「{name}」两个口都连上了，已接入流程，排在「{anchor_name}」后面"
 
     def _node_near(self, pos: QPoint, margin: int = 18) -> str:
         """点到节点**外面一点点**也算命中。
@@ -1737,17 +1762,33 @@ class FlowGraphView(QWidget):
                     self._undo.pop()
                     self.message.emit("这两块积木已经连着", "info")
                 else:
-                    # **游离积木一旦连上流程里的积木，就自动接进流程**——
-                    # 连线这个动作本身就表达了"我要用它"。
+                    # 游离积木：**两个口（入点、出点）都连上才接进流程**。
+                    # 只连一个口时位置没法确定——不知道接在哪一步后面。
                     joined = ""
-                    if self.is_floating(source) and not self.is_floating(target):
-                        joined = self._join_floating(source, target)
-                    elif self.is_floating(target) and not self.is_floating(source):
-                        joined = self._join_floating(target, source)
+                    pending = ""
+                    for free_id, anchor in ((source, target), (target, source)):
+                        if not self.is_floating(free_id):
+                            continue
+                        if self.is_floating(anchor):
+                            continue
+                        joined = self._join_floating(free_id, anchor)
+                        if not joined:
+                            up, down = self._floating_ready_to_join(free_id)
+                            missing = []
+                            if not up:
+                                missing.append("入点")
+                            if not down:
+                                missing.append("出点")
+                            fname = self._label_of(self._by_id(free_id) or {})[0]
+                            pending = (f"「{fname}」还差{' 和 '.join(missing)}没连上，"
+                                       "两个口都连上才会接进流程")
+                        break
                     self.update()
                     self.changed.emit()
                     if joined:
                         self.message.emit(joined, "ok")
+                    elif pending:
+                        self.message.emit(pending, "info")
                     elif added:
                         self.message.emit(f"已连接「{src_name}」→「{dst_name}」", "ok")
             self.update()

@@ -3502,16 +3502,17 @@ def test_floating_blocks_can_be_connected() -> None:
             getattr(view, {"press": "mousePressEvent", "move": "mouseMoveEvent",
                            "release": "mouseReleaseEvent"}[kind])(ev)
 
-    # 游离 → 流程：连上就自动接入流程
+    # 游离积木：**两个口都连上才接进流程**
+    # 只连出点（free1 → ids[0]）：线加上了，但还留在游离区
     drag(free1, ids[0])
     assert (free1, ids[0]) in view._edges(), f"游离→流程没连上：{view._edges()}"
-    assert not view.is_floating(free1), "连通之后应自动接入流程"
-    assert free1 in _order(flow), "接入后应出现在流程项里"
+    assert view.is_floating(free1), "只连了一个口，不该接入流程"
 
-    # 流程 → 游离：同样自动接入
-    drag(ids[-1], free2)
-    assert (ids[-1], free2) in view._edges(), f"流程→游离没连上：{view._edges()}"
-    assert not view.is_floating(free2), "连通之后应自动接入流程"
+    # 再连入点（ids[-1] → free1）：两个口齐了 → 自动接入
+    drag(ids[-1], free1)
+    assert (ids[-1], free1) in view._edges(), f"流程→游离没连上：{view._edges()}"
+    assert not view.is_floating(free1), "两个口都连上了，应接入流程"
+    assert free1 in _order(flow), "接入后应出现在流程项里"
 
 
 def test_floating_links_survive_attach() -> None:
