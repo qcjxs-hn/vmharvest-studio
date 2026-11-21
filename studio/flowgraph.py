@@ -27,7 +27,7 @@ import uuid
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QPainter,
                            QPainterPath, QPen, QPolygonF)
-from PySide6.QtWidgets import QMenu, QSizePolicy, QWidget
+from PySide6.QtWidgets import QMenu, QScrollArea, QSizePolicy, QWidget
 
 from .flowcanvas import MIME_BLOCK
 from .model import Flow, Game, flow_item_names, resolve_jump_target
@@ -2169,13 +2169,45 @@ class FlowGraphView(QWidget):
         event.acceptProposedAction()
 
     def wheelEvent(self, event) -> None:  # noqa: N802
-        """交给外面的 QScrollArea 滚。
+        """滚轮：滚的是外层 QScrollArea。
 
-        原来自己维护 ``_pan`` 累加，滚几下坐标就跑到很远，
-        节点跑出可视区再也滚不回来（没有任何边界）。这里交还事件，
-        让滚动区按内容高度正常滚；画布高度由内容算出来（见 _content_height）。
+        只写 ``event.ignore()`` 不管用——那只是把事件**标成未处理**，
+        Qt 不会替你转给滚动区（本控件的父级是 viewport，不是 QScrollArea），
+        所以滚轮完全没反应。这里显式找到所在的滚动区并转发。
+
+        也不用自己维护平移：以前累加 ``_pan`` 没有边界，滚几下坐标就跑到
+        很远，节点再也滚不回来。滚动区按控件高度算范围，有天然边界。
         """
-        event.ignore()
+        area = self.parentWidget()
+        while area is not None and not isinstance(area, QScrollArea):
+            area = area.parentWidget()
+        if area is None:
+            event.ignore()
+            return
+        dy = event.angleDelta().y()
+        dx = event.angleDelta().x()
+        if not dy and not dx:
+            event.ignore()
+            return
+        # 触控板会给出细分刻度，别把不足一格的全部丢掉
+        moved = False
+        if dy:
+            bar = area.verticalScrollBar()
+            step = int(bar.singleStep() or 20) * 3
+            pixels = (dy / 120.0) * step
+            new = bar.value() - int(round(pixels))
+            if new != bar.value():
+                bar.setValue(new)
+                moved = True
+        if dx and not moved and not dy:
+            hbar = area.horizontalScrollBar()
+            step = int(hbar.singleStep() or 20) * 3
+            hbar.setValue(hbar.value() - int(round((dx / 120.0) * step)))
+            moved = hbar.maximum() > hbar.minimum()
+        if moved:
+            event.accept()
+        else:
+            event.ignore()
 
     def _content_height(self) -> int:
         """所有节点下边界 + 余量，给外层滚动区定高度。"""
@@ -2185,9 +2217,24 @@ class FlowGraphView(QWidget):
         return max(320, bottom + MARGIN_Y + 40)
 
     def refresh_size(self) -> None:
-        """内容变化后调整自身高度，让滚动区知道要滚多远。"""
-        self.setMinimumHeight(self._content_height())
+        """内容变化后调整自身高度，让滚动区知道要滚多远。
+
+        除了改自己的最小高度，还要通知外层滚动区重新算范围——只改
+        minimumHeight 不会立刻触发重算，得等下一次布局，表现就是
+        "内容明明超出去了，滚动条却不动"。
+        """
+        height = self._content_height()
+        if self.minimumHeight() != height:
+            self.setMinimumHeight(height)
+            self.updateGeometry()
         self.update()
+        parent = self.parentWidget()
+        while parent is not None and not isinstance(parent, QScrollArea):
+            parent = parent.parentWidget()
+        if parent is not None:
+            # 让滚动区按新的 widget 尺寸重算滚动范围
+            parent.widget().updateGeometry()
+            parent.viewport().update()
 
 
 def _iter_all_branches(steps):

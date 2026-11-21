@@ -3245,6 +3245,86 @@ def test_floating_nodes_have_no_flow_number() -> None:
     assert sorted(str(i.get("id")) for i in view._floating()) == ["i1", "i2"]
 
 
+def test_graph_wheel_scrolls_outer_area() -> None:
+    """滚轮要真的滚动，而且有边界（滚到底不会无限滚）。
+
+    用户报"图视图怎么滚不动了"。根因：``wheelEvent`` 只写了
+    ``event.ignore()``——那只是把事件标成未处理，Qt 不会替你转给
+    滚动区（本控件的父级是 viewport，不是 QScrollArea）。
+    """
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QApplication, QScrollArea
+
+    QApplication.instance() or QApplication([])
+    from studio.flowgraph import FlowGraphView
+    from studio.model import Block, Flow, Game, Step
+
+    # 20 个节点，一定超出视口
+    blocks = [Block(key=f"k{i}", label=f"步骤{i}",
+                    steps=[Step(name="s", action="press")]) for i in range(20)]
+    flow = Flow(key="m", items=[{"kind": "block", "block": f"k{i}", "id": f"i{i}"}
+                                for i in range(20)])
+    game = Game(key="gg", name="gg", blocks=blocks, flows=[flow])
+
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    view = FlowGraphView()
+    area.setWidget(view)
+    area.resize(900, 500)
+    view.bind(game, flow)
+    view.tidy_layout()
+    view.refresh_size()
+    # 必须 show：QScrollArea 只有在真正布局时才会按 widget 高度算滚动范围
+    area.show()
+    QApplication.processEvents()
+
+    bar = area.verticalScrollBar()
+    assert bar.maximum() > 0, "内容超出视口却没产生滚动范围"
+
+    def wheel(dy: int) -> int:
+        ev = QWheelEvent(QPointF(100, 100), QPointF(100, 100), QPoint(0, 0),
+                         QPoint(0, dy), Qt.NoButton, Qt.NoModifier,
+                         Qt.NoScrollPhase, False)
+        view.wheelEvent(ev)
+        assert ev.isAccepted(), "滚轮事件没被接受"
+        return bar.value()
+
+    assert wheel(-120) > 0, "向下滚没动"
+    for _ in range(40):
+        wheel(-120)
+    assert bar.value() == bar.maximum(), "到底后应停在最大值"
+
+    for _ in range(60):
+        wheel(120)
+    assert bar.value() == bar.minimum(), "到顶后应停在最小值"
+
+
+def test_graph_content_height_grows_with_nodes() -> None:
+    """节点越多，画布越高——滚动区靠这个值算滚动范围。"""
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio.flowgraph import FlowGraphView
+    from studio.model import Block, Flow, Game, Step
+
+    blocks = [Block(key=f"k{i}", label=f"步骤{i}",
+                    steps=[Step(name="s", action="press")]) for i in range(10)]
+    flow = Flow(key="m", items=[])
+    game = Game(key="gg", name="gg", blocks=blocks, flows=[flow])
+    view = FlowGraphView()
+    view.bind(game, flow)
+
+    empty = view._content_height()
+    for n in range(10):
+        flow.items.append({"kind": "block", "block": f"k{n}", "id": f"i{n}"})
+    view.tidy_layout()
+    full = view._content_height()
+    assert full > empty, f"加了 10 个节点高度没变：{empty} -> {full}"
+
+
 def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
