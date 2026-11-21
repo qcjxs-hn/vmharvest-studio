@@ -125,10 +125,10 @@ class FlowGraphView(QWidget):
                 x, y = item.get("_x"), item.get("_y")
                 if item_id and isinstance(x, (int, float)) and isinstance(y, (int, float)):
                     self._positions[item_id] = QPoint(int(x), int(y))
-            # 打开时把游离积木挪到流程右侧，别让它们夹在流程节点中间
-            # （旧数据可能就是错的，这里顺手纠正）
+            # 只把游离积木挪到流程右侧（别让它们夹在流程里），
+            # **不动流程节点**——那是用户自己拖出来的位置。
             if flow.floating:
-                self._relayout_by_order()
+                self._layout_floating_column()
         self.update()
 
     def _items(self) -> list[dict]:
@@ -1691,11 +1691,12 @@ class FlowGraphView(QWidget):
             self.update()
             return
         if self._drag_id:
-            if self._drag_moved:
-                # 只有把节点**真的拖到另一个节点上**才调顺序（叠上去才算"我要排这里"）。
-                # 别用鼠标坐标判断：节点是跟着鼠标走的，鼠标扫过别的节点再松手
-                # 会莫名其妙改顺序，用户以为"拖到空白处却被连上了"。
-                self._reorder_by_overlap(self._drag_id)
+            # 拖动只挪位置：不改顺序、不改流程成员、不产生连线。
+            #
+            # 用户反复报过"拖一个积木放下就自动连线/改了顺序"。根子在于我
+            # 给拖动加了太多"聪明"的副作用（按位置重排、拖到谁身上就插到
+            # 谁旁边）。拖动就是拖动——要调顺序请在列表里拖，或者用右键
+            # 菜单里的"移到前面/后面"。
             self._drag_id = ""
             self._drag_multi_start = {}
             self.setCursor(Qt.ArrowCursor)
@@ -1972,104 +1973,12 @@ class FlowGraphView(QWidget):
         self.copy_selection()
         self.delete_selection()
 
-    def _reorder_by_overlap(self, item_id: str) -> bool:
-        """松手时按**屏幕上的位置**重排流程顺序。
-
-        为什么不能用"和谁重叠"来判断
-
-        --------------------------------
-
-        自由拖动位置 + 按列表顺序编号/连线，两者一旦不一致，图上就会出现
-        "3 → 4 → 5 → 1 → 2" 这种编号乱跳、连线从下往上回折的画面——用户
-        眼睛看到的顺序和执行顺序完全对不上。
-
-        现在改成：**位置就是顺序**。松手后把所有流程节点按纵坐标从上到下
-        重新排序（同一高度的按横坐标），让"自上而下 = 执行顺序"永远成立。
-        这样编号、连线、列表视图三者永远一致。
-
-        拖游离积木也一样：只要它被拖到了流程节点的高度范围内，就按它的
-        位置插进那一处，接进流程。
-        """
-        me = self._by_id(item_id)
-        if me is None or me.get("kind") == "note" or self.flow is None:
-            return False
-
-        floating = self.is_floating(item_id)
-        my_rect = self._rect_of(item_id)
-        my_y = my_rect.center().y()
-
-        # 流程节点（不含自己）按当前屏幕位置排好
-        order: list[dict] = []
-        for other in self._items():
-            if str(other.get("id") or "") == item_id:
-                continue
-            order.append(other)
-        # 稳定排序：主要看 y，同一高度看 x
-        order.sort(key=lambda i: (self._rect_of(str(i.get("id") or "")).center().y(),
-                                  self._rect_of(str(i.get("id") or "")).center().x()))
-
-        if floating:
-            # 游离积木：只有落在流程节点们的纵向范围内（或附近）才接进去
-            if not order:
-                return False
-            top = self._rect_of(str(order[0].get("id") or "")).top() - 60
-            bottom = self._rect_of(str(order[-1].get("id") or "")).bottom() + 60
-            if not (top <= my_y <= bottom):
-                return False
-            index = len(order)
-            for n, other in enumerate(order):
-                if my_y < self._rect_of(str(other.get("id") or "")).center().y():
-                    index = n
-                    break
-            self._push_undo()
-            self._drop_floating(item_id)
-            self.flow.items.insert(index, me)
-            self.changed.emit()
-            return True
-
-        # 流程节点：按新位置整体重排
-        effective = list(order)
-        insert_at = len(effective)
-        for n, other in enumerate(effective):
-            if my_y < self._rect_of(str(other.get("id") or "")).center().y():
-                insert_at = n
-                break
-        effective.insert(insert_at, me)
-
-        if effective == self._items():
-            return False
-        self._push_undo()
-        # 只重排参与排序的流程项；备注等其它项保持原位置不变
-        rest = [i for i in self.flow.items if i not in effective]
-        merged: list[dict] = []
-        k = 0
-        for item in self.flow.items:
-            if item in rest:
-                merged.append(item)
-            elif k < len(effective):
-                merged.append(effective[k])
-                k += 1
-        while k < len(effective):
-            merged.append(effective[k])
-            k += 1
-        self.flow.items = merged
-        self._relayout_by_order()
-        self.changed.emit()
-        return True
-
     def _relayout_by_order(self) -> None:
-        """按当前列表顺序重新竖排位置，并把游离积木挪到右边隔开。
+        """按当前列表顺序重新竖排**流程节点**，并把游离积木排到右边。
 
-        两个目的：
-
-        1. 顺序改了之后坐标还是旧值，节点会叠在一起/穿插，这里重新分配
-           纵向槽位（只改 y，x 保留用户拖到的横向位置）。
-        2. **游离积木不能夹在流程节点中间**。它不参与执行，却占着流程的
-           纵向位置时，看起来就像流程的一环（"1、虚线、虚线、2"），
-           连线还会从它身上穿过去。所以统一把它们排到流程右侧的一列，
-           和流程彻底分开。
+        只在**顺序真的变了**的地方调用（粘贴、接进流程）。拖动节点不调
+        这个——用户拖出来的位置就是他要的位置，不能被自动对齐冲掉。
         """
-        # 1) 流程节点：纵向对齐，x 不动
         for n, item in enumerate(self._items()):
             item_id = str(item.get("id") or "")
             pos = self._pos_of(item_id)
@@ -2079,8 +1988,15 @@ class FlowGraphView(QWidget):
             new_pos = QPoint(pos.x(), new_y)
             self._positions[item_id] = new_pos
             item["_x"], item["_y"] = new_pos.x(), new_pos.y()
+        self._layout_floating_column()
 
-        # 2) 游离积木：排到流程右侧一列，从顶部开始往下
+    def _layout_floating_column(self) -> None:
+        """把游离积木排到流程右侧一列。
+
+        游离积木不执行，夹在流程节点中间时看起来像流程的一环
+        （"1、虚线、虚线、2"），连线还会从它身上穿过去。排到右边就一目
+        了然：那边是"还没接进来的"。
+        """
         free = self._floating()
         if not free:
             return
@@ -2090,35 +2006,6 @@ class FlowGraphView(QWidget):
             new_pos = QPoint(column_x, MARGIN_Y + n * (NODE_H + NODE_GAP))
             self._positions[item_id] = new_pos
             item["_x"], item["_y"] = new_pos.x(), new_pos.y()
-
-    def _reorder_by_drop(self, item_id: str, drop_pos: QPoint) -> None:
-        """松手时按落点决定插入到列表哪个位置。
-
-        落到某节点**上半部** → 插到它前面；**下半部** → 插到它后面。
-        落点在空白处就保持原地不动（纯视觉摆放，不改顺序）。
-        """
-        target = self._node_at(drop_pos)
-        if not target or target == item_id:
-            return
-        item = self._by_id(item_id)
-        target_item = self._by_id(target)
-        if item is None or target_item is None:
-            return
-        if item.get("kind") == "note" or target_item.get("kind") == "note":
-            return
-        rect = self._rect_of(target)
-        after = drop_pos.y() > rect.center().y()
-        old = self.flow.items.index(item)
-        self.flow.items.remove(item)
-        index = self.flow.items.index(target_item)
-        new = index + (1 if after else 0)
-        if new == old:
-            # 顺序没变，别压撤销栈（否则一次次拖拽把栈塞满，撤销要按很多下）
-            self.flow.items.insert(old, item)
-            return
-        self._push_undo()
-        self.flow.items.insert(new, item)
-        self.changed.emit()
 
     def _select_all(self) -> None:
         self.selection = [str(i.get("id") or "") for i in self._all_nodes()]
