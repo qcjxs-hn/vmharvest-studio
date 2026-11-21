@@ -367,6 +367,16 @@ class Step:
     #: 子步骤跑完后跳回主流程的哪一步（按步骤 ``name`` 找）。
     #: 空 = 自然继续后面的主流程；填了就跳过去（用于"重来一遍"这类循环）。
     jump_to: str = ""
+    #: 真 if/else 的两条出口：命中后跳到流程里哪一项、未命中跳哪一项。
+    #:
+    #: 值是**流程项的名字**（studio 列表里显示的那个名字），不是 id——
+    #: flow.json 里只出现名字，id 是 studio 本地字段、导出时不存在，
+    #: 引擎不可能按 id 匹配（见 docs/branch-steps.md §2）。
+    #: 引擎按三级匹配：精确名 / ``名字 · `` 前缀 / 来源积木（``_origin_label``），
+    #: 所以指向一个多步积木也能落到它的第一步。
+    #: 未填 = 维持老行为（跑完内联子步骤后继续往下）。
+    then_to: str = ""
+    else_to: str = ""
     #: 分支最多走几次，防止「跳回去 → 又不匹配 → 再跳回去」死循环。
     max_loops: int = 3
     #: 原脚本里写的 ``"//"`` 注释，原样保留（导入别人的脚本时别丢信息）
@@ -415,6 +425,12 @@ class Step:
             # 命不命中各跑一段；两段都是普通步骤列表，可再嵌套分支
             data["then"] = [s.as_dict() for s in self.then_steps]
             data["else"] = [s.as_dict() for s in self.else_steps]
+            # 真 if/else 的两条出口（按流程项名字跳）。只有填了才写，
+            # 老脚本的导出结果一个字节都不变。
+            if self.then_to.strip():
+                data["then_to"] = self.then_to.strip()
+            if self.else_to.strip():
+                data["else_to"] = self.else_to.strip()
             if self.jump_to.strip():
                 data["jump_to"] = self.jump_to.strip()
             if self.max_loops != 3:
@@ -484,6 +500,8 @@ class Step:
                 setattr(step, target, [cls.from_dict(r) for r in rows
                                        if isinstance(r, dict)])
         step.jump_to = str(raw.get("jump_to") or "")
+        step.then_to = str(raw.get("then_to") or "")
+        step.else_to = str(raw.get("else_to") or "")
         step.max_loops = max(1, _int_or_zero(raw.get("max_loops")) or 3)
         step.comment = str(raw.get("//") or "")
         return step
@@ -691,6 +709,54 @@ class Flow:
             if item.get("block") not in block_keys:
                 issues.append(Issue("error", f"{where} · 第 {index + 1} 项",
                                     f"引用了不存在的积木：{item.get('block')}"))
+
+
+def flow_item_names(items: list[dict[str, Any]], block_label) -> list[str]:
+    """流程里每一项"叫什么"。必须和引擎 ``_origin_label`` 的取值规则一致。
+
+    引擎（``blocks.py:416``）：``call.label or block.label or block.name``，
+    studio 这边（图视图 ``_label_of``）是 ``item["label"] or block.label or key``。
+    两边不一致的话，studio 让用户选的跳转目标名字会引擎认不出来。
+    """
+    names: list[str] = []
+    for item in items:
+        if item.get("kind") not in (None, "block", "fragment"):
+            continue
+        own = str(item.get("label") or "").strip()
+        block = str(item.get("block") or "").lstrip("@")
+        if not block:
+            continue
+        names.append(own or block_label(block) or block)
+    return names
+
+
+def _iter_branch_steps(steps: list["Step"]):
+    """递归找出所有分支步骤（含 then/else 里嵌套的分支）。"""
+    for step in steps:
+        if step.action == "branch":
+            yield step
+            yield from _iter_branch_steps(step.then_steps)
+            yield from _iter_branch_steps(step.else_steps)
+        else:
+            yield from _iter_branch_steps(step.then_steps)
+            yield from _iter_branch_steps(step.else_steps)
+
+
+def resolve_jump_target(target: str, names: list[str]) -> int | None:
+    """模拟引擎的三级匹配，返回落点下标；找不到返回 None。
+
+    必须和 ``vmharvest.runner._build_jump_index`` 一致，否则 studio 说
+    "能找到"而引擎说"找不到"，用户会被两头的话弄糊涂。
+    """
+    if not target:
+        return None
+    for index, name in enumerate(names):
+        if name == target:
+            return index
+    for index, name in enumerate(names):
+        if name.startswith(target + " · "):
+            return index
+    return None
 
 
 @dataclass
@@ -1750,6 +1816,31 @@ class Game:
                 issues.append(Issue("error", f"流程 {flow.key}", "流程 key 重复"))
             flow_keys.add(flow.key)
             flow.validate(f"流程 {flow.label or flow.key}", issues, block_keys)
+            # 分支跳转目标必须能在本流程里找到（三级匹配，与引擎一致）。
+            # 引擎找不到只会 warn 后继续，但那是"静默失效"——用户配了半天
+            # 没生效还不知道。在保存时就提醒出来。
+            names = flow_item_names(
+                flow.items,
+                lambda key: (self.block_by_key(key).label
+                             if self.block_by_key(key) else ""))
+            for item in flow.items:
+                if item.get("kind") not in (None, "block"):
+                    continue
+                block = self.block_by_key(str(item.get("block") or ""))
+                if block is None:
+                    continue
+                shown = str(item.get("label") or block.label or block.key)
+                for step in _iter_branch_steps(block.steps):
+                    for field, label in (("then_to", "命中"), ("else_to", "未命中")):
+                        target = str(getattr(step, field) or "").strip()
+                        if not target:
+                            continue
+                        if resolve_jump_target(target, names) is None:
+                            issues.append(Issue(
+                                "warn", f"流程 {flow.label or flow.key} · {shown}",
+                                f"分支「{step.name}」{label}跳转目标找不到：{target!r}",
+                                "目标要写流程里某一项的名字；引擎找不到时只会"
+                                "记一条警告然后继续往下跑"))
             # 片段引用必须存在
             for item in flow.items:
                 name = str(item.get("block") or "")

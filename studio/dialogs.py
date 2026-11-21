@@ -251,10 +251,14 @@ class MatchEditor(QWidget):
 class BlockEditor(QDialog):
     """编辑一块积木的全部内容。"""
 
-    def __init__(self, game: Game, block: Block, parent: QWidget | None = None) -> None:
+    def __init__(self, game: Game, block: Block, parent: QWidget | None = None,
+                 flow=None) -> None:
         super().__init__(parent)
         self.game = game
         self.block = block
+        #: 从哪条流程打开的。只用它列出"跳转目标"的候选名字；
+        #: 积木本身不属于流程，没有 flow 时下拉框退化成手输。
+        self.flow = flow
         self.current_index = 0
         self.setWindowTitle(f"编辑积木 · {block.label}")
         self.setMinimumSize(980, 680)
@@ -448,6 +452,31 @@ class BlockEditor(QDialog):
             pair_line.addWidget(self._branch_column(step, attr, caption), 1)
         row("分支", pair)
 
+        # --- 真 if/else 的两条出口 ---------------------------------------
+        # 目标是**流程项的名字**（flow.json 里也只出现名字，id 是 studio 本地
+        # 字段）。引擎按三级匹配：精确名 / "名字 · " 前缀 / 来源积木，
+        # 所以指向一个多步积木也能落到它的第一步。
+        for attr, caption, side_hint in (
+                ("then_to", "命中后跳到", "命中时先跑上面的步骤，再跳到这里"),
+                ("else_to", "没命中跳到", "没命中时先跑上面的步骤，再跳到这里")):
+            picker = SafeComboBox()
+            picker.addItem("（不跳，继续往下）", "")
+            candidates = self._jump_candidates()
+            for name in candidates:
+                picker.addItem(name, name)
+            current = str(getattr(step, attr) or "").strip()
+            found = picker.findData(current)
+            if current and found < 0:
+                # 现场没这条流程（或目标已被删）→ 也要显示出来，不能悄悄丢掉
+                picker.addItem(f"{current}（当前流程里找不到）", current)
+                found = picker.count() - 1
+            picker.setCurrentIndex(max(0, found))
+            picker.currentIndexChanged.connect(
+                lambda _i, a=attr, p=picker: self._apply(step, **{a: p.currentData() or ""}))
+            row(caption, picker, side_hint,
+                "目标是**这条流程里某一项的名字**。积木可以在多条流程里复用，"
+                "所以换个流程打开时这里可能列不出全部候选。")
+
         # 跳回主流程：填了就从那个步骤重新开始（用于"换完区服重来一遍"）
         jump = QHBoxLayout()
         jump.setSpacing(8)
@@ -477,6 +506,21 @@ class BlockEditor(QDialog):
         loops.setSuffix(" 次")
         loops.valueChanged.connect(lambda v: self._apply(step, max_loops=v))
         row("最多循环", loops, "跳回去这件事最多做几次，防止「跳回去 → 又不匹配 → 再跳」死循环")
+
+    def _jump_candidates(self) -> list[str]:
+        """跳转目标候选：这条流程里每一项的名字，顺序与执行顺序一致。
+
+        名字算法必须和引擎 ``_origin_label`` 完全一致（见 model.flow_item_names），
+        否则界面上选的名字引擎认不出来。
+        """
+        from .model import flow_item_names
+
+        if self.flow is None:
+            return []
+        return flow_item_names(
+            list(self.flow.items),
+            lambda key: (self.game.block_by_key(key).label
+                         if self.game.block_by_key(key) else ""))
 
     def _branch_column(self, step: Step, attr: str, caption: str) -> QWidget:
         """分支的一边：标题 + 步骤摘要 + 添加/删除。
@@ -937,10 +981,14 @@ class FlowItemDialog(QDialog):
     界面上把「积木本身是什么」显式写出来，避免误以为在改积木。
     """
 
-    def __init__(self, game: Game, item: dict, parent: QWidget | None = None) -> None:
+    def __init__(self, game: Game, item: dict, parent: QWidget | None = None,
+                 flow=None) -> None:
         super().__init__(parent)
         self.game = game
         self.item = item
+        #: 这项属于哪个流程。给了才能列出"跳转目标"的候选（流程项名字）。
+        #: 不给就退化成只有积木内步骤可选（老行为）。
+        self.flow = flow
         self.block = game.block_by_key(str(item.get("block") or ""))
         origin = self.block.label if self.block else str(item.get("block"))
         self.setWindowTitle(f"流程项参数 · {origin}")

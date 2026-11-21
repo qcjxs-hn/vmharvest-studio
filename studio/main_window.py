@@ -462,7 +462,10 @@ class MainWindow(QMainWindow):
                                     f"流程里引用了不存在的积木：{block_key}\n"
                                     "可以在「流程编排」里右键这张卡片删掉它。")
             return
-        dialog = BlockEditor(game, block, self)
+        # 把"从哪条流程进来"传下去：分支的跳转目标要列这条流程的项名
+        current_flow = (self.flows_page.current_flow()
+                        if hasattr(self, "flows_page") else None)
+        dialog = BlockEditor(game, block, self, flow=current_flow)
         accepted = self._run_modal(dialog)
         if accepted:
             self.flows_page.bind(game)

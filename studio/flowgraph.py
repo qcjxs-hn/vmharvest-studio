@@ -30,12 +30,14 @@ from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QPainter,
 from PySide6.QtWidgets import QMenu, QSizePolicy, QWidget
 
 from .flowcanvas import MIME_BLOCK
-from .model import Flow, Game
+from .model import Flow, Game, flow_item_names, resolve_jump_target
 
 NODE_W = 200
 NODE_H = 68
 NODE_GAP = 46
-MARGIN_X = 56
+#: 节点左边距。要比 MARGIN_X 大得多：跳转线要从节点左侧绕一条走廊过去
+#: （未命中直接跳过好几步时，直线会压在中间节点上）。留 110px 让走廊有地方走。
+MARGIN_X = 110
 MARGIN_Y = 30
 #: 拖拽吸附网格
 GRID = 8
@@ -180,12 +182,86 @@ class FlowGraphView(QWidget):
                 return item_id
         return ""
 
-    # --- 连线 = 列表相邻关系 -----------------------------------------
+    # --- 连线 ---------------------------------------------------------
     def _edges(self) -> list[tuple[str, str]]:
-        """相邻两项之间的连线。**就是列表顺序**，没有别的来源。"""
+        """画在图上的连线对 ``(from, to)``，去重保序。
+
+        两种来源：
+
+        * **顺序线**：列表里相邻两项（现在的行为）
+        * **跳转线**：分支配了 ``then_to`` / ``else_to`` 时，从分支节点
+          直接连到目标节点
+
+        分支配了 `*_to` 时，它**不再**画"连到下一项"的顺序线——那样会
+        同时出现"顺序往下"和"跳到别处"两个矛盾的意思。只画跳转线。
+        """
         items = self._items()
-        return [(str(a.get("id") or ""), str(b.get("id") or ""))
-                for a, b in zip(items, items[1:])]
+        seen: set[tuple[str, str]] = set()
+        result: list[tuple[str, str]] = []
+
+        # 先画跳转线（它们表达的意图更强）
+        for src, dst in self._jump_edges():
+            if (src, dst) not in seen:
+                seen.add((src, dst))
+                result.append((src, dst))
+
+        # 再补顺序线；配了跳转的分支跳过它的顺序线
+        for a, b in zip(items, items[1:]):
+            src = str(a.get("id") or "")
+            dst = str(b.get("id") or "")
+            if self._jump_edges_of(src):
+                continue
+            if (src, dst) not in seen:
+                seen.add((src, dst))
+                result.append((src, dst))
+        return result
+
+    def _jump_edges_of(self, item_id: str) -> list[tuple[str, str, str]]:
+        """这个节点的跳转出线：``[(src, dst, 'then'|'else')]``。"""
+        branch = self._branch_of(item_id)
+        if not branch:
+            return []
+        names = self._flow_item_names()
+        out: list[tuple[str, str, str]] = []
+        for key, side in (("then_to", "then"), ("else_to", "else")):
+            target = str(branch.get(key) or "").strip()
+            if not target:
+                continue
+            index = resolve_jump_target(target, names)
+            if index is None:
+                continue
+            items = self._items()
+            if index < len(items):
+                other = str(items[index].get("id") or "")
+                if other and other != item_id:
+                    out.append((item_id, other, side))
+        return out
+
+    def _jump_edges(self) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        for item in self._items():
+            for src, dst, _side in self._jump_edges_of(str(item.get("id") or "")):
+                out.append((src, dst))
+        return out
+
+    def _flow_item_names(self) -> list[str]:
+        """本流程每项的名字，顺序与 ``_items()`` 一致。
+
+        必须和引擎 ``_origin_label`` 的取值规则一模一样，否则用户在图上选的
+        目标引擎认不出来（见 model.flow_item_names）。
+        """
+        def block_label(key: str) -> str:
+            block = self.game.block_by_key(key) if self.game is not None else None
+            return (block.label or "") if block is not None else ""
+
+        return flow_item_names(self._items(), block_label)
+
+    def _side_of_edge(self, src: str, dst: str) -> str:
+        """这条线是分支的哪条出口；不是跳转线就返回空串。"""
+        for s, d, side in self._jump_edges_of(src):
+            if d == dst:
+                return side
+        return ""
 
     def _port_out(self, item_id: str) -> QPointF:
         rect = self._rect_of(item_id)
@@ -224,6 +300,8 @@ class FlowGraphView(QWidget):
             "then": len(branch.then_steps),
             "else": len(branch.else_steps),
             "jump_to": (branch.jump_to or "").strip(),
+            "then_to": (branch.then_to or "").strip(),
+            "else_to": (branch.else_to or "").strip(),
             "label": label,
             "max_loops": int(branch.max_loops or 3),
         }
@@ -663,21 +741,43 @@ class FlowGraphView(QWidget):
     def _paint_edge(self, painter: QPainter, src: str, dst: str) -> None:
         """画 src→dst 这条线。
 
-        普通节点：一个出点（底部中间）→ 入点（顶部中间）。
-        分支节点：**两个出点**（右侧 命中/未命中），两根线都汇到同一个
-        下游入点——这是引擎的真实语义：then 和 else 各跑各的，跑完都
-        继续往下走，谁也不会跳过谁。
+        三种情况：
+
+        * **跳转线**（分支配了 ``then_to`` / ``else_to``）：从底部两个出口
+          之一出发，弯到目标节点顶部。命中绿、未命中橙。
+        * **分支的顺序线**：分支没配跳转时，两根出点都汇到下一个节点
+          （引擎语义：两段跑完都继续往下）。
+        * **普通顺序线**：一个出点到底部中间，直线下去。
         """
         selected = self._selected_edge == (src, dst)
-        color = QColor("#7B61FF") if selected else QColor("#46557A")
-        branch = self._branch_of(src)
+        side = self._side_of_edge(src, dst)
 
-        if branch is not None:
+        if side:
+            # 跳转线：两端可能隔得远，走"绕开中间节点"的曲线
+            start = self._branch_ports(src)[side]
+            end = self._port_in(dst)
+            color = (QColor("#22C55E") if side == "then" else QColor("#F59E0B"))
+            if selected:
+                color = QColor("#7B61FF")
+            pen = QPen(color)
+            pen.setWidthF(3.2 if selected else 2.2)
+            pen.setCapStyle(Qt.RoundCap)
+            if side == "else":
+                pen.setStyle(Qt.DashLine)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawPath(self._jump_path(start, end))
+            self._draw_arrow(painter, end, color)
+            return
+
+        branch = self._branch_of(src)
+        color = QColor("#7B61FF") if selected else QColor("#46557A")
+
+        if branch is not None and not self._jump_edges_of(src):
+            # 分支没配跳转：两个出口都汇到下一个节点
             ports = self._branch_ports(src)
             end = self._port_in(dst)
             for name in ("then", "else"):
-                start = ports[name]
-                path = self._branch_link_path(start, end)
                 pen = QPen(color)
                 pen.setWidthF(3.2 if selected else 1.8)
                 pen.setCapStyle(Qt.RoundCap)
@@ -685,7 +785,7 @@ class FlowGraphView(QWidget):
                     pen.setStyle(Qt.DashLine)
                 painter.setPen(pen)
                 painter.setBrush(Qt.NoBrush)
-                painter.drawPath(path)
+                painter.drawPath(self._branch_link_path(ports[name], end))
             self._draw_arrow(painter, end, color)
             self._paint_branch_labels(painter, src, branch)
             return
@@ -699,6 +799,27 @@ class FlowGraphView(QWidget):
         painter.setBrush(Qt.NoBrush)
         painter.drawPath(self._link_path(start, end))
         self._draw_arrow(painter, end, color)
+
+    def _jump_path(self, start: QPointF, end: QPointF) -> QPainterPath:
+        """跳转线：从分支出口到目标节点顶部。
+
+        跳转常常**跨过中间的节点**（未命中直接跳过好几步），直线穿过去会
+        压在中间那些节点的身上，看着像它们也参与了。所以统一从**左侧**
+        绕出去，再从目标节点左上方收回来。
+        """
+        path = QPainterPath(start)
+        # 往左绕：出口在底部左右两侧，左侧统一让出 60px 走廊
+        corridor = max(16.0, min(start.x(), end.x()) - 78.0)
+        dy = end.y() - start.y()
+        if dy >= 0:
+            c1 = QPointF(corridor, start.y() + dy * 0.35)
+            c2 = QPointF(corridor, end.y() - dy * 0.25)
+        else:
+            # 往上跳（循环回前面）：先下探再绕上去
+            c1 = QPointF(corridor, start.y() + 48.0)
+            c2 = QPointF(corridor, end.y() - 48.0)
+        path.cubicTo(c1, c2, end)
+        return path
 
     def _edge_mid_point(self, src: str, dst: str) -> QPointF:
         """这条线上放"剪断"按钮的位置。

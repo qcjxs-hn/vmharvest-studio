@@ -2167,10 +2167,12 @@ def test_flow_graph_view_nodes_and_positions() -> None:
     items = view._items()
     assert items, "流程里应该有积木"
 
-    # 默认竖排：从 MARGIN_Y 开始，逐个往下
+    # 默认竖排：从 MARGIN_X / MARGIN_Y 开始，逐个往下
+    from studio import flowgraph as fg
+
     item_id = str(items[0].get("id"))
     first = view._rect_of(item_id)
-    assert first.x() == 56 and first.y() == 30
+    assert first.x() == fg.MARGIN_X and first.y() == fg.MARGIN_Y, first
 
     # 拖动后写回流程项
     view._positions[item_id] = QPoint(320, 200)
@@ -2190,7 +2192,8 @@ def test_flow_graph_view_nodes_and_positions() -> None:
     # 重置布局清掉手工位置
     again.reset_layout()
     assert "_x" not in again._items()[0]
-    assert again._rect_of(str(again._items()[0].get("id"))).topLeft().toPoint() == QPoint(56, 30)
+    assert again._rect_of(str(again._items()[0].get("id"))).topLeft().toPoint() == QPoint(
+        fg.MARGIN_X, fg.MARGIN_Y)
 
 
 def test_graph_edits_change_list_order() -> None:
@@ -2761,6 +2764,151 @@ def test_graph_move_to_end_breaks_link() -> None:
     view._move_to_end(dst)
     assert _order(flow)[-1] == dst, _order(flow)
     assert _order(flow)[:2] != [src, dst], _order(flow)
+
+
+def _branch_flow_fixture():
+    """一个带 then_to / else_to 的流程：A → BRANCH → B → C → D。
+
+    分支配了 then_to="到B"、else_to="到D"（跳过 B、C）。
+    """
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio.flowgraph import FlowGraphView
+    from studio.model import Block, Flow, Game, Match, Step
+
+    br = Step(name="有活动吗", action="branch",
+              match=Match.from_dict({"by": "ocr", "text": "活动"}))
+    br.then_steps = [Step(name="点活动", action="tap")]
+    br.then_to = "到B"
+    br.else_to = "到D"
+
+    blocks = [
+        Block(key="a_block", label="到A", steps=[Step(name="到A", action="press")]),
+        Block(key="branch_block", label="有活动吗", steps=[br]),
+        Block(key="b_block", label="到B", steps=[Step(name="到B", action="press")]),
+        Block(key="c_block", label="到C", steps=[Step(name="到C", action="press")]),
+        Block(key="d_block", label="到D", steps=[Step(name="到D", action="press")]),
+    ]
+    flow = Flow(key="main", label="主流程", items=[
+        {"kind": "block", "block": "a_block", "disabled": False, "id": "iA"},
+        {"kind": "block", "block": "branch_block", "disabled": False, "id": "iBR"},
+        {"kind": "block", "block": "b_block", "disabled": False, "id": "iB"},
+        {"kind": "block", "block": "c_block", "disabled": False, "id": "iC"},
+        {"kind": "block", "block": "d_block", "disabled": False, "id": "iD"},
+    ])
+    game = Game(key="g", name="g", blocks=blocks, flows=[flow])
+    view = FlowGraphView()
+    view.resize(820, 720)
+    view.bind(game, flow)
+    view.tidy_layout()
+    return game, flow, view
+
+
+def test_branch_jump_edges_go_to_different_nodes() -> None:
+    """配了 then_to / else_to，图上的两根线要各连各的，不能汇到一处。"""
+    _game, _flow, view = _branch_flow_fixture()
+
+    jumps = view._jump_edges_of("iBR")
+    assert jumps == [("iBR", "iB", "then"), ("iBR", "iD", "else")], jumps
+    assert view._side_of_edge("iBR", "iB") == "then"
+    assert view._side_of_edge("iBR", "iD") == "else"
+    # 普通顺序线不该被当成跳转线
+    assert view._side_of_edge("iB", "iC") == ""
+
+
+def test_branch_with_jump_does_not_draw_fallback_edge() -> None:
+    """分支配了跳转后，不该再画"连到下一项"的顺序线。
+
+    否则同一个出口同时有"顺序往下"和"跳到别处"两种意思，自相矛盾。
+    """
+    _game, _flow, view = _branch_flow_fixture()
+    edges = view._edges()
+    # 分支只在跳转线里出现，不该出现 iBR -> iB 的"顺序"语义重复项
+    from_branch = [e for e in edges if e[0] == "iBR"]
+    assert len(from_branch) == 2, f"分支只该有两条跳转线：{from_branch}"
+    # 前缀后的正常顺序线还在
+    assert ("iA", "iBR") in edges
+    assert ("iB", "iC") in edges
+    assert ("iC", "iD") in edges
+
+
+def test_branch_jump_roundtrips_through_flow_json() -> None:
+    """then_to / else_to 要原样写进 flow.json，读回来也得在。"""
+    import json as _json
+
+    from studio import publish as pub
+    from studio.model import Step
+
+    game, _flow, _view = _branch_flow_fixture()
+    text = _json.dumps(pub.game_to_flow_json(game), ensure_ascii=False)
+    data = _json.loads(text)
+
+    found = None
+    for block in data.get("blocks", {}).values():
+        for step in block.get("steps", []):
+            if step.get("action") == "branch":
+                found = step
+                break
+    assert found is not None, "flow.json 里找不到分支步骤"
+    assert found.get("then_to") == "到B", found
+    assert found.get("else_to") == "到D", found
+
+    # 读回来
+    back = Step.from_dict(found)
+    assert back.then_to == "到B"
+    assert back.else_to == "到D"
+
+
+def test_branch_without_jump_keeps_old_shape() -> None:
+    """没配跳转的老分支，flow.json 里一个字节都不该多。"""
+    from studio.model import Match, Step
+
+    step = Step(name="b", action="branch",
+                match=Match.from_dict({"by": "ocr", "text": "x"}))
+    step.then_steps = [Step(name="点", action="tap")]
+    data = step.as_dict()
+    assert "then_to" not in data
+    assert "else_to" not in data
+
+
+def test_jump_target_resolution_matches_engine() -> None:
+    """studio 解析跳转目标，必须和引擎一样支持"名字 · "前缀。
+
+    引擎见 vmharvest/docs/branch-steps.md §2。studio 说找不到而引擎找得到，
+    用户会被两头的提示弄糊涂。
+    """
+    from studio.model import resolve_jump_target
+
+    names = ["到A", "选服面板 · 点「S1」", "选服面板 · 点「确定」", "到D"]
+    # 精确匹配
+    assert resolve_jump_target("到A", names) == 0
+    # 前缀匹配：指向多步积木，落到第一步
+    assert resolve_jump_target("选服面板", names) == 1
+    # 找不到
+    assert resolve_jump_target("不存在", names) is None
+    # 裸前缀不该误中（必须带 " · "）
+    assert resolve_jump_target("选服", names) is None
+    assert resolve_jump_target("", names) is None
+
+
+def test_flow_item_names_match_engine_rule() -> None:
+    """studio 算出来的"流程项名字"要和引擎 ``_origin_label`` 一致。
+
+    引擎（blocks.py:416）：call.label or block.label or block.name
+    """
+    from studio.model import flow_item_names
+
+    items = [
+        {"kind": "block", "block": "k1"},                    # 没配 label → 用积木 label
+        {"kind": "block", "block": "k2", "label": "我改的"},  # 配了 → 用配的
+        {"kind": "block", "block": "k3"},                    # 积木没 label → 用 key
+        {"kind": "note", "text": "备注"},                     # 备注不算
+    ]
+    labels = {"k1": "积木一", "k3": ""}
+    names = flow_item_names(items, lambda k: labels.get(k, ""))
+    assert names == ["积木一", "我改的", "k3"], names
 
 
 def test_flow_page_has_both_views() -> None:

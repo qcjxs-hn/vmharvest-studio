@@ -762,7 +762,7 @@ class FlowCanvas(QWidget):
             return
         from .dialogs import FlowItemDialog
 
-        dialog = FlowItemDialog(self.game, item, self)
+        dialog = FlowItemDialog(self.game, item, self, flow=self.flow)
         if dialog.exec() != dialog.DialogCode.Accepted:
             return
         patch = dialog.result_patch()
