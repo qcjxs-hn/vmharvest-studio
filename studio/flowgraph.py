@@ -35,6 +35,9 @@ from .model import Flow, Game, flow_item_names, resolve_jump_target
 NODE_W = 200
 NODE_H = 68
 NODE_GAP = 46
+#: 同一层里左右并排两个节点之间的横向间隙。分支两条出路各连一块积木时
+#: 它们落在同一层，宽一点才看得清是"分叉"而不是挤在一起。
+NODE_COL_GAP = 70
 #: 节点左边距。要比 MARGIN_X 大得多：跳转线要从节点左侧绕一条走廊过去
 #: （未命中直接跳过好几步时，直线会压在中间节点上）。留 110px 让走廊有地方走。
 MARGIN_X = 110
@@ -717,23 +720,146 @@ class FlowGraphView(QWidget):
         self.changed.emit()
 
     def tidy_layout(self) -> None:
-        """一键排整齐：按列表顺序竖排成一条链。"""
+        """一键排整齐：**按连线**分层排，不是按列表顺序排成一列。
+
+        以前这里只按 ``flow.items`` 的顺序往下排一串。连线变成独立数据
+        之后就不够了：一个分支积木可以同时连到下面两块积木，一条线还得
+        绕回上面去，节点也会互相压住。
+
+        现在照 dagre / G6 布局的思路：
+        1. **分层**：沿连线往下走，每条边让下游至少比上游深一层（最长路径）。
+           一条链自然是 1、2、3 竖着排；分支两个出口连到两个不同节点时，
+           它们会落在同一层，左右并排。
+        2. **分列**：每一层里的节点按"从哪个父节点来"分列。命中口（``then``）
+           那条链排在左边一列，未命中口（``else``）排在右边一列；两条支链
+           的后续节点各自回到自己那一列，不会挤成一条。
+        3. 没有连线的孤立节点接在最后一层后面，备注便签放右侧。
+        """
         if self.flow is None or not self._items():
             return
         self._push_undo()
-        for n, item_id in enumerate(str(i.get("id") or "") for i in self._items()):
-            pos = QPoint(MARGIN_X, MARGIN_Y + n * (NODE_H + NODE_GAP))
+
+        ids = [str(i.get("id") or "") for i in self._items()]
+        alive = set(ids)
+        edges = [(e[0], e[1], e[2] if len(e) > 2 else "")
+                 for e in self.flow.link_edges()
+                 if e[0] in alive and e[1] in alive]
+
+        depth = self._layer_depths(ids, edges)
+        col_pitch = NODE_W + NODE_COL_GAP
+        row_pitch = NODE_H + NODE_GAP
+        columns = self._layer_columns(ids, edges, depth)
+        for item_id in ids:
+            pos = QPoint(MARGIN_X + columns[item_id] * col_pitch,
+                         MARGIN_Y + depth[item_id] * row_pitch)
             self._positions[item_id] = pos
             item = self._by_id(item_id)
             if item is not None:
                 item["_x"], item["_y"] = pos.x(), pos.y()
-        note_x = MARGIN_X + NODE_W + 60
+
+        note_x = self._right_edge() + 60
         for n, item in enumerate(self._notes()):
             pos = QPoint(note_x, MARGIN_Y + n * (NOTE_H + 20))
             self._positions[str(item.get("id") or "")] = pos
             item["_x"], item["_y"] = pos.x(), pos.y()
+        self._layout_floating_column()
         self.update()
         self.changed.emit()
+
+    def _layer_depths(self, ids: list[str],
+                      edges: list[tuple[str, str, str]]) -> dict[str, int]:
+        """每条连线让下游至少深一层（最长路径分层）。
+
+        起点是"没有入边"的节点。整个流程成环（谁都有入边）时，从列表
+        第一个节点当起点，否则谁都不会被排进去。
+
+        碰到环要**停下来**：沿一条路径往回走时，如果下一个节点已经在
+        当前路径上，这条边就不再加深层级（否则 1→2→3→1 会一圈一圈把
+        层深撑到几百，整个图摊成一条看不到头的竖条）。
+        """
+        outgoing: dict[str, list[str]] = {}
+        incoming: set[str] = set()
+        for src, dst, _side in edges:
+            outgoing.setdefault(src, []).append(dst)
+            incoming.add(dst)
+        roots = [i for i in ids if i not in incoming]
+        start = roots[0] if roots else (ids[0] if ids else "")
+        if not start:
+            return {i: 0 for i in ids}
+
+        depth: dict[str, int] = {start: 0}
+
+        def relax(node: str, d: int, path: frozenset[str]) -> None:
+            for nxt in outgoing.get(node, []):
+                if nxt in path:
+                    # 回到当前路径上的节点 = 环，不再往下加深
+                    continue
+                want = d + 1
+                if depth.get(nxt, -1) < want:
+                    depth[nxt] = want
+                    relax(nxt, want, path | {nxt})
+
+        relax(start, 0, frozenset({start}))
+
+        # 没从起点走到的（断链、环里的孤立段）接在最后一层后面，逐个往下排
+        fallback = (max(depth.values()) + 1) if depth else 0
+        for item_id in ids:
+            if item_id not in depth:
+                depth[item_id] = fallback
+                fallback += 1
+        return depth
+
+    def _layer_columns(self, ids: list[str],
+                       edges: list[tuple[str, str, str]],
+                       depth: dict[str, int]) -> dict[str, int]:
+        """每个节点排第几列（0 是主列）。
+
+        规则很简单，但确实能复现"分支左右分开"的样子：
+
+        * 同一层的节点按入边分列。一个节点有多个父节点时，认**列表里最靠前**
+          的那个父节点。
+        * 父节点有几条出边，就把它下面的层从左到右分给它们：
+          命中口（``then``）永远占最左，未命中口（``else``）往右排。
+        * 一条支链的后续节点继承它上一列的列位置，所以 5 下面接的 6 会
+          一直待在 5 那一列，不会跳回中轴压住别的链。
+        """
+        incoming: dict[str, list[tuple[str, str]]] = {}
+        children: dict[str, list[tuple[str, str]]] = {}
+        index = {item_id: n for n, item_id in enumerate(ids)}
+        for src, dst, side in edges:
+            incoming.setdefault(dst, []).append((src, side))
+            children.setdefault(src, []).append((dst, side))
+
+        columns: dict[str, int] = {}
+        # 按层从浅到深处理，父节点一定先于子节点确定列位
+        for item_id in sorted(ids, key=lambda i: (depth.get(i, 0), index[i])):
+            parents = incoming.get(item_id) or []
+            if not parents:
+                columns[item_id] = 0
+                continue
+            parent, side = min(parents, key=lambda p: index.get(p[0], 1 << 30))
+            if parent not in columns:
+                columns[item_id] = 0
+                continue
+            siblings = self._sorted_siblings(children.get(parent) or [], index)
+            slot = next((n for n, (dst, _s) in enumerate(siblings)
+                         if dst == item_id), 0)
+            columns[item_id] = columns[parent] + slot
+        return columns
+
+    @staticmethod
+    def _sorted_siblings(children: list[tuple[str, str]],
+                         index: dict[str, int]) -> list[tuple[str, str]]:
+        """同一个父节点的出边怎么左右排：命中口最左，其余按列表顺序。"""
+        return sorted(children,
+                      key=lambda c: (0 if c[1] == "then" else 1,
+                                     index.get(c[0], 1 << 30)))
+
+    def _right_edge(self) -> int:
+        """当前所有节点里最右边的 x，用来给备注/游离积木找列。"""
+        rights = [self._rect_of(str(i.get("id") or "")).right()
+                  for i in self._all_nodes() if i.get("id")]
+        return int(max(rights)) if rights else MARGIN_X
 
     def reset_layout(self) -> None:
         if self.flow is None:

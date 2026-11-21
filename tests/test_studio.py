@@ -3881,6 +3881,94 @@ def test_connected_edge_keeps_only_the_port_it_was_dragged_from() -> None:
     assert drawn[0] == start.toPoint(), f"线不是从 {start} 出发的，而是 {drawn[0]}"
 
 
+def test_tidy_layout_follows_edges_not_list_order() -> None:
+    """自动整理要**按连线分层**：一条链竖直排，分支两个下游左右并排。
+
+    以前只按 `flow.items` 顺序往下排一串。连线独立之后，分支同时连两个
+    下游时一列排不开，节点会互相压住、线绕回上面去。
+    """
+    from PySide6.QtCore import QPoint
+
+    from studio.model import Block, Match, Step
+
+    game, flow, view = _graph_fixture()
+    br = Step(name="有亮亮吗", action="branch",
+              match=Match.from_dict({"by": "ocr", "text": "亮亮"}))
+    br.then_steps = []
+    br.else_steps = []
+    game.blocks.append(Block(key="tl-br", label="有亮亮吗", steps=[br]))
+
+    ids = _order(flow)[:3]
+    # 分支积木接在主链末尾，它的两个出口各连一块积木
+    br_id = "tl-branch"
+    left = "tl-left"
+    right = "tl-right"
+    for item_id in (br_id, left, right):
+        flow.items.append({"id": item_id, "kind": "block", "block": "tl-br"})
+    flow.edges = [[ids[0], ids[1]], [ids[1], ids[2]], [ids[2], br_id],
+                  [br_id, left, "then"], [br_id, right, "else"]]
+    view.tidy_layout()
+
+    places = {i: view._rect_of(i) for i in [*ids, br_id, left, right]}
+    # 主链竖直对齐
+    assert len({places[i].left() for i in ids}) == 1, \
+        {i: places[i].left() for i in ids}
+    # 主链从上往下
+    tops = [places[i].top() for i in ids]
+    assert tops == sorted(tops)
+
+    # 分支的两个下游同层、左右分开，且命中口在左边
+    assert places[left].top() == places[right].top(), "分支下游应在同一层"
+    assert places[left].left() < places[right].left(), "命中口的下游应在左边"
+
+    # 不能有节点掉到负坐标
+    assert all(places[i].left() >= 0 for i in places)
+
+
+def test_tidy_layout_never_overlaps() -> None:
+    """断链、成环、无连线，整理后都不能有节点叠在一起、也不能跑到负坐标。"""
+    from studio.flowgraph import FlowGraphView
+    from studio.model import Block, Flow, Game, Match, Step
+
+    def tap(name, text):
+        return Step(name=name, action="tap",
+                    match=Match.from_dict({"by": "ocr", "text": text}))
+
+    def build(edge_list, count):
+        blocks = [Block(key=f"ov{i}", label=f"块{i}", steps=[tap(f"点{i}", f"字{i}")])
+                  for i in range(count)]
+        flow = Flow(key="f", label="t")
+        flow.items = [{"id": chr(ord("a") + n), "kind": "block", "block": f"ov{n}"}
+                      for n in range(count)]
+        flow.edges = edge_list
+        game = Game(name="t")
+        game.blocks = blocks
+        game.flows = [flow]
+        view = FlowGraphView()
+        view.resize(900, 800)
+        view.bind(game, flow)
+        view.tidy_layout()
+        return view, [str(i["id"]) for i in flow.items]
+
+    cases = {
+        "断链": ([["a", "b"], ["b", "c"], ["d", "e"]], 5),
+        "成环": ([["a", "b"], ["b", "c"], ["c", "a"]], 3),
+        "无连线": ([], 3),
+        "菱形": ([["a", "b", "then"], ["a", "c", "else"], ["b", "d"], ["c", "d"]], 4),
+    }
+    for label, (edge_list, count) in cases.items():
+        view, ids = build(edge_list, count)
+        boxes = {i: view._rect_of(i) for i in ids}
+        for i in range(len(ids)):
+            for j in range(i + 1, len(ids)):
+                a, b = boxes[ids[i]], boxes[ids[j]]
+                assert not a.intersects(b), f"{label}: {ids[i]} 和 {ids[j]} 重叠"
+        assert all(box.left() >= 0 for box in boxes.values()), f"{label}: 跑到负坐标"
+        # 环不能一圈圈撑下去：3 个节点的环最多排 3 层
+        rows = len({int(box.top()) for box in boxes.values()})
+        assert rows <= count, f"{label}: 排了 {rows} 层，节点才 {count} 个"
+
+
 def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
