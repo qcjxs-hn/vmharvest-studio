@@ -3025,6 +3025,191 @@ def test_graph_floating_ports_are_painted() -> None:
         assert len(colors) > 1, f"{label}没画出来：{colors}"
 
 
+def test_graph_paste_at_click_position() -> None:
+    """右键粘贴要贴在鼠标点的地方，不是流程末尾。
+
+    用户报"粘在流程末尾，而不是粘贴在点击右键的地方"。
+    """
+    from PySide6.QtCore import QPoint
+
+    _game, flow, view = _graph_fixture()
+    # 补几项，保证有"中间"可插
+    spare = [b.key for b in _game.blocks
+             if not any(i.get("block") == b.key for i in flow.items)][:3]
+    assert len(spare) >= 2
+    for n, key in enumerate(spare):
+        flow.items.append({"kind": "block", "block": key, "disabled": False,
+                           "id": f"zz{n}"})
+    view.tidy_layout()
+    ids = _order(flow)
+    assert len(ids) >= 4
+
+    view.selection = [ids[0]]
+    assert view.copy_selection() == 1
+
+    # 点在第三个节点上半部 → 应该插在它前面
+    target = view._rect_of(ids[2])
+    at = QPoint(int(target.center().x()), int(target.top()) + 8)
+    assert view.paste(at) == 1
+
+    order = _order(flow)
+    new_id = view.selection[0]
+    assert order.index(new_id) == order.index(ids[2]) - 1, \
+        f"没插在点击位置：{order}"
+    assert order.index(new_id) != len(order) - 1, "不该追加到末尾"
+
+    # 落点坐标也要用上
+    assert abs(view._rect_of(new_id).top() - target.top()) < 10
+
+
+def test_graph_paste_without_position_appends() -> None:
+    """Ctrl+V（不带落点）仍然追加到末尾，行为不变。"""
+    _game, flow, view = _graph_fixture()
+    ids = _order(flow)
+    view.selection = [ids[0]]
+    assert view.copy_selection() == 1
+    assert view.paste() == 1
+    assert _order(flow)[-1] == view.selection[0], _order(flow)
+
+
+def test_graph_node_never_both_flow_and_floating() -> None:
+    """同一个节点不能既算流程项、又画成虚线"未接入"。
+
+    用户看到流程中间几个积木变成了虚线框还带着序号——那是同一个节点
+    同时躺在 items 和 floating 里，一边拿执行序号、一边按浮动画。
+    """
+    from PySide6.QtCore import QPoint
+
+    _game, flow, view = _graph_fixture()
+    ids = _order(flow)
+    assert ids
+
+    # 人为制造脏数据：把流程项也塞进 floating
+    dup = dict(flow.items[1])
+    flow.floating.append(dup)
+    assert len(flow.floating) == 1
+
+    # _items() 照旧，_floating() 不能再把它当成游离的
+    assert str(dup.get("id")) in _order(flow)
+    floating_ids = [str(i.get("id")) for i in view._floating()]
+    assert str(dup.get("id")) not in floating_ids, \
+        f"流程项被当成了游离积木：{floating_ids}"
+
+
+def test_graph_attach_removes_all_duplicate_floating_copies() -> None:
+    """接进流程时要把 floating 里同 id 的**所有**副本清干净。
+
+    list.remove 是按值删的，同 id 有多份就删不干净，剩下的那份会让
+    节点继续保持"虚线框"的样子。
+    """
+    from PySide6.QtCore import QPoint
+
+    _game, flow, view = _graph_fixture()
+    free = view.add_block("ocr_click", QPoint(500, 60))
+    template = next(i for i in flow.floating if str(i.get("id")) == free)
+    # 塞两份同 id 的副本
+    flow.floating.append(dict(template))
+    flow.floating.append(dict(template))
+    assert len(flow.floating) == 3
+
+    assert view._attach_floating(free) is True
+    remaining = [str(i.get("id")) for i in flow.floating]
+    assert free not in remaining, f"还有残留副本：{remaining}"
+    assert view.is_floating(free) is False
+
+
+def test_flow_load_drops_duplicate_floating_entries() -> None:
+    """读盘时要清掉"既在 items 又在 floating"的脏数据。
+
+    这类数据会画出"带执行序号的虚线框"，看起来像流程上的积木莫名
+    变成了未接入状态。
+    """
+    from studio.model import Flow
+
+    raw = {
+        "key": "f", "label": "f",
+        "items": [
+            {"kind": "block", "block": "a", "id": "same"},
+            {"kind": "block", "block": "b", "id": "other"},
+        ],
+        # 前一条与 items 里的 "same" 重复；后两条彼此重复
+        "_floating": [
+            {"kind": "block", "block": "a", "id": "same"},
+            {"kind": "block", "block": "c", "id": "free1"},
+            {"kind": "block", "block": "c", "id": "free1"},
+        ],
+    }
+    flow = Flow.from_dict(raw)
+    ids = [str(i.get("id")) for i in flow.floating]
+    assert "same" not in ids, f"与流程项重复的游离项没被清掉：{ids}"
+    assert ids == ["free1"], f"重复的游离项没去重：{ids}"
+
+
+def test_floating_nodes_are_kept_out_of_the_flow_column() -> None:
+    """游离积木不能夹在流程节点中间。
+
+    用户截图里流程中间夹着两块虚线"未接入流程"的积木，序号 1、虚线、
+    虚线、2——看着像流程的一环，连线还从它们身上穿过去。
+    游离积木不执行，就该排在流程右侧的独立一列。
+    """
+    from studio.model import Block, Flow, Game, Step
+
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio.flowgraph import FlowGraphView
+
+    names = ["甲", "乙", "丙", "丁"]
+    blocks = [Block(key=f"k{i}", label=n, steps=[Step(name=n, action="press")])
+              for i, n in enumerate(names)]
+    # 甲、丁在流程里；乙、丙是游离的，而且坐标被摆在流程中间
+    flow = Flow(key="m", items=[
+        {"kind": "block", "block": "k0", "id": "i0", "_x": 110, "_y": 30},
+        {"kind": "block", "block": "k3", "id": "i3", "_x": 110, "_y": 380},
+    ], floating=[
+        {"kind": "block", "block": "k1", "id": "i1", "_x": 110, "_y": 144},
+        {"kind": "block", "block": "k2", "id": "i2", "_x": 110, "_y": 258},
+    ])
+    game = Game(key="gg", name="gg", blocks=blocks, flows=[flow])
+    view = FlowGraphView()
+    view.bind(game, flow)
+
+    flow_rects = [view._rect_of(str(i.get("id"))) for i in view._items()]
+    right_edge = max(r.right() for r in flow_rects)
+    for item in view._floating():
+        rect = view._rect_of(str(item.get("id")))
+        # 关键：横向完全在流程那一列的右边，不重叠
+        assert rect.left() > right_edge, \
+            f"游离积木还在流程那一列：{rect.left()} <= {right_edge}"
+
+
+def test_floating_nodes_have_no_flow_number() -> None:
+    """游离积木不该拿到执行序号（序号只属于流程项）。"""
+    from studio.model import Block, Flow, Game, Step
+
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio.flowgraph import FlowGraphView
+
+    blocks = [Block(key=f"k{i}", label=f"积木{i}", steps=[Step(name="s", action="press")])
+              for i in range(3)]
+    flow = Flow(key="m", items=[
+        {"kind": "block", "block": "k0", "id": "i0"},
+    ], floating=[
+        {"kind": "block", "block": "k1", "id": "i1"},
+        {"kind": "block", "block": "k2", "id": "i2"},
+    ])
+    game = Game(key="gg", name="gg", blocks=blocks, flows=[flow])
+    view = FlowGraphView()
+    view.bind(game, flow)
+
+    assert [str(i.get("id")) for i in view._items()] == ["i0"]
+    assert sorted(str(i.get("id")) for i in view._floating()) == ["i1", "i2"]
+
+
 def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication

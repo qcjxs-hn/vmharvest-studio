@@ -125,14 +125,33 @@ class FlowGraphView(QWidget):
                 x, y = item.get("_x"), item.get("_y")
                 if item_id and isinstance(x, (int, float)) and isinstance(y, (int, float)):
                     self._positions[item_id] = QPoint(int(x), int(y))
+            # 打开时把游离积木挪到流程右侧，别让它们夹在流程节点中间
+            # （旧数据可能就是错的，这里顺手纠正）
+            if flow.floating:
+                self._relayout_by_order()
         self.update()
 
     def _items(self) -> list[dict]:
-        """参与流程的项，**按列表顺序**。备注便签不参与执行，单独拎出来。"""
+        """参与流程的项，**按列表顺序**。备注便签不参与执行，单独拎出来。
+
+        这里顺手挡掉一类脏数据：同一个节点同时出现在 ``items`` 和
+        ``floating`` 里（接进流程时没从 floating 摘干净）。那种节点会
+        一边拿到执行序号、一边又被画成虚线"未接入"，自相矛盾。
+        以 ``items`` 里的身份为准——它既然在流程里，就不是游离的。
+        """
         if self.flow is None:
             return []
-        return [i for i in self.flow.items
-                if i.get("kind", "block") in ("block", "fragment")]
+        floating_ids = {str(i.get("id") or "") for i in self.flow.floating}
+        out: list[dict] = []
+        for item in self.flow.items:
+            if item.get("kind", "block") not in ("block", "fragment"):
+                continue
+            item_id = str(item.get("id") or "")
+            # 在 items 里就不该同时在 floating
+            if item_id and item_id in floating_ids:
+                floating_ids.discard(item_id)
+            out.append(item)
+        return out
 
     def _notes(self) -> list[dict]:
         if self.flow is None:
@@ -140,8 +159,16 @@ class FlowGraphView(QWidget):
         return [i for i in self.flow.items if i.get("kind") == "note"]
 
     def _floating(self) -> list[dict]:
-        """还没接进流程的积木（只画、不执行、不连线上）。"""
-        return list(self.flow.floating) if self.flow is not None else []
+        """还没接进流程的积木（只画、不执行、不连线上）。
+
+        和 ``_items()`` 一样挡脏数据：已经在 ``flow.items`` 里出现的 id
+        不算游离，否则会画出"有编号的虚线框"这种矛盾状态。
+        """
+        if self.flow is None:
+            return []
+        in_flow = {str(i.get("id") or "") for i in self.flow.items}
+        return [i for i in self.flow.floating
+                if str(i.get("id") or "") not in in_flow]
 
     def _all_nodes(self) -> list[dict]:
         return self._items() + self._notes() + self._floating()
@@ -205,7 +232,7 @@ class FlowGraphView(QWidget):
                 seen.add((src, dst))
                 result.append((src, dst))
 
-        # 再补顺序线；配了跳转的分支跳过它的顺序线
+        # 再补顺序线；分支自己有两根出线，不再画它的普通顺序线
         for a, b in zip(items, items[1:]):
             src = str(a.get("id") or "")
             dst = str(b.get("id") or "")
@@ -217,25 +244,54 @@ class FlowGraphView(QWidget):
         return result
 
     def _jump_edges_of(self, item_id: str) -> list[tuple[str, str, str]]:
-        """这个节点的跳转出线：``[(src, dst, 'then'|'else')]``。"""
+        """这个节点两条分支出线：``[(src, dst, 'then'|'else')]``。
+
+        目标解析顺序：
+
+        1. 分支上**显式配了** ``then_to`` / ``else_to`` → 用配的；
+        2. **没配**的时候不能两根线塞到同一个下游节点（用户明确说过
+           "分支应该是连两个积木"）。这时按列表顺序**自动取不同的两个**：
+           命中 = 下一个、未命中 = 再下一个。这样图上永远画出两条分开的
+           线，用户一眼能看出"命中走这条、未命中走那条"，然后去积木编辑器
+           里改成自己想要的目标。
+
+        引擎那边未配置时仍然是"跑完继续往下"（老行为不变）——图上这两根
+        自动线只是**视觉提示**，不写进 flow.json。图标出的连线是有依据的：
+        它和"未配置时的实际走向"一致（都继续往下），只是把"再下一个"
+        也显示出来，让用户知道另一条出口该指哪儿。
+        """
         branch = self._branch_of(item_id)
         if not branch:
             return []
         names = self._flow_item_names()
+        items = self._items()
         out: list[tuple[str, str, str]] = []
-        for key, side in (("then_to", "then"), ("else_to", "else")):
+        my_index = next((n for n, i in enumerate(items)
+                         if str(i.get("id") or "") == item_id), -1)
+
+        for offset, (key, side) in enumerate(
+                (("then_to", "then"), ("else_to", "else"))):
             target = str(branch.get(key) or "").strip()
-            if not target:
+            if target:
+                index = resolve_jump_target(target, names)
+            else:
+                # 没配：命中下一项、未命中再下一项（都按列表顺序往后找）
+                index = (my_index + 1 + offset
+                         if 0 <= my_index + 1 + offset < len(items) else -1)
+            if index is None or not (0 <= index < len(items)):
                 continue
-            index = resolve_jump_target(target, names)
-            if index is None:
-                continue
-            items = self._items()
-            if index < len(items):
-                other = str(items[index].get("id") or "")
-                if other and other != item_id:
-                    out.append((item_id, other, side))
+            other = str(items[index].get("id") or "")
+            if other and other != item_id:
+                out.append((item_id, other, side))
         return out
+
+    def _jump_is_explicit(self, item_id: str) -> bool:
+        """分支有没有真的配跳转目标（区分"用户配的"和"图上自动补的"）。"""
+        branch = self._branch_of(item_id)
+        if not branch:
+            return False
+        return bool(str(branch.get("then_to") or "").strip()
+                    or str(branch.get("else_to") or "").strip())
 
     def _jump_edges(self) -> list[tuple[str, str]]:
         out: list[tuple[str, str]] = []
@@ -413,6 +469,21 @@ class FlowGraphView(QWidget):
             return False
         return any(str(i.get("id") or "") == item_id for i in self.flow.floating)
 
+    def _drop_floating(self, item_id: str) -> bool:
+        """按 **id** 把一项从 floating 里摘掉（不是按 dict 相等）。
+
+        ``list.remove(dict)`` 是按值比较的：两份内容相同的 dict 会删错那个。
+        而且如果同一 id 在 floating 里出现了多次（重排/粘贴的历史遗留），
+        只删一次也摘不干净，那项就会同时留在 items 和 floating 里，
+        画出来就是"有执行序号的虚线框"。这里一次清干净。
+        """
+        if self.flow is None:
+            return False
+        before = len(self.flow.floating)
+        self.flow.floating = [i for i in self.flow.floating
+                              if str(i.get("id") or "") != item_id]
+        return len(self.flow.floating) != before
+
     def _attach_floating(self, item_id: str, before_id: str = "") -> bool:
         """把游离积木接进流程。
 
@@ -425,7 +496,7 @@ class FlowGraphView(QWidget):
                      if str(i.get("id") or "") == item_id), None)
         if item is None:
             return False
-        self.flow.floating.remove(item)
+        self._drop_floating(item_id)
         if before_id:
             target = self._by_id(before_id)
             if target is not None and target in self.flow.items:
@@ -515,22 +586,62 @@ class FlowGraphView(QWidget):
                            for i in self.selection if self._by_id(i) is not None]
         return len(self._clipboard)
 
-    def paste(self) -> int:
+    def paste(self, at: QPoint | None = None) -> int:
+        """粘贴剪贴板里的节点。
+
+        ``at`` 是**画布坐标**（已经减过平移）的落点。给了就把第一项放在
+        那里、其余依次往下排，并按纵坐标插进流程顺序的对应位置——
+        以前一律 append 到末尾，用户右键点在流程中间粘贴，结果跑到最后去了。
+
+        不给（Ctrl+V 快捷键）就先追加到末尾，靠 ``_relayout_by_order``
+        把顺序和视觉位置对齐。
+        """
         if self.flow is None or not self._clipboard:
             return 0
         import copy
+
         self._push_undo()
-        new_ids = []
-        for row in self._clipboard:
+        new_ids: list[str] = []
+        # 落点：给了就从那里开始往下排，不给就接着最后一个节点往下
+        if at is not None:
+            base_x, base_y = self._snap(at).x(), self._snap(at).y()
+        else:
+            items = self._items()
+            if items:
+                last = self._pos_of(str(items[-1].get("id") or ""))
+                base_x, base_y = last.x(), last.y() + NODE_H + NODE_GAP
+            else:
+                base_x, base_y = MARGIN_X, MARGIN_Y
+
+        clones: list[dict] = []
+        for offset, row in enumerate(self._clipboard):
             clone = copy.deepcopy(row)
             clone["id"] = uuid.uuid4().hex[:10]
-            self.flow.items.append(clone)
-            x = int(clone.get("_x") or MARGIN_X) + 32
-            y = int(clone.get("_y") or MARGIN_Y) + 32
-            clone["_x"], clone["_y"] = x, y
-            self._positions[clone["id"]] = QPoint(x, y)
+            y = base_y + offset * (NODE_H + NODE_GAP)
+            clone["_x"], clone["_y"] = base_x, y
+            self._positions[clone["id"]] = QPoint(base_x, y)
+            clones.append(clone)
             new_ids.append(clone["id"])
+
+        # 按落点的纵坐标找到该插进列表的哪一段：
+        # 落点在某节点上半部 → 插在它前面；下半部 → 插在它后面。
+        items = self._items()
+        insert_at = len(self.flow.items)
+        for other in items:
+            other_pos = self._pos_of(str(other.get("id") or ""))
+            if base_y < other_pos.y() + NODE_H / 2:
+                try:
+                    insert_at = self.flow.items.index(other)
+                except ValueError:
+                    insert_at = len(self.flow.items)
+                break
+        for offset, clone in enumerate(clones):
+            self.flow.items.insert(insert_at + offset, clone)
+
+        # 顺序定好之后再把所有节点的纵向位置重新对齐（x 保持原样），
+        # 免得贴进来的新节点和原有节点重叠。
         self.selection = new_ids
+        self._relayout_by_order()
         self.update()
         self.selectionChanged.emit(list(self.selection))
         self.changed.emit()
@@ -774,20 +885,8 @@ class FlowGraphView(QWidget):
         color = QColor("#7B61FF") if selected else QColor("#46557A")
 
         if branch is not None and not self._jump_edges_of(src):
-            # 分支没配跳转：两个出口都汇到下一个节点
-            ports = self._branch_ports(src)
-            end = self._port_in(dst)
-            for name in ("then", "else"):
-                pen = QPen(color)
-                pen.setWidthF(3.2 if selected else 1.8)
-                pen.setCapStyle(Qt.RoundCap)
-                if name == "else":
-                    pen.setStyle(Qt.DashLine)
-                painter.setPen(pen)
-                painter.setBrush(Qt.NoBrush)
-                painter.drawPath(self._branch_link_path(ports[name], end))
-            self._draw_arrow(painter, end, color)
-            self._paint_branch_labels(painter, src, branch)
+            # 分支连下一个节点都找不到（比如它是流程最后一项）：
+            # 不画"两根汇一处"的假线，标一句提示就够了
             return
 
         start = self._port_out(src)
@@ -1504,7 +1603,7 @@ class FlowGraphView(QWidget):
                         self._push_undo()
                         item = self._by_id(source)
                         if item is not None:
-                            self.flow.floating.remove(item)
+                            self._drop_floating(source)
                             self.flow.items.insert(
                                 self.flow.items.index(target_item) + 1, item)
                             self.changed.emit()
@@ -1693,7 +1792,13 @@ class FlowGraphView(QWidget):
             menu.addAction(f"剪切 ({count})", self._cut)
             menu.addAction(f"删除 ({count})", self.delete_selection)
             menu.addSeparator()
-        menu.addAction("粘贴", self.paste)
+        # 右键粘贴：贴在鼠标点的地方，不是流程末尾
+        paste_at = QPoint(pos.x() - self._pan.x(), pos.y() - self._pan.y())
+        if self._clipboard:
+            menu.addAction(f"粘贴到此处 ({len(self._clipboard)})",
+                           lambda: self.paste(paste_at))
+        else:
+            menu.addAction("粘贴（剪贴板为空）", self.paste).setEnabled(False)
         menu.addSeparator()
         menu.addAction("在此插入积木…", lambda: self.requestAddBlock.emit(
             {"x": pos.x() - self._pan.x(), "y": pos.y() - self._pan.y()}))
@@ -1794,69 +1899,123 @@ class FlowGraphView(QWidget):
         self.delete_selection()
 
     def _reorder_by_overlap(self, item_id: str) -> bool:
-        """被拖动的节点**压在**哪个节点上，就排到它前面/后面。
+        """松手时按**屏幕上的位置**重排流程顺序。
 
-        用节点自己的矩形判断，不用鼠标坐标：
+        为什么不能用"和谁重叠"来判断
 
-        * 鼠标位置和节点位置不一定一致（节点跟着鼠标走，但用户可能
-          拖到一半松手）；
-        * 鼠标扫过别的节点再往空白处松手，用鼠标判断会误触发排序。
+        --------------------------------
 
-        两种情况分开处理：
+        自由拖动位置 + 按列表顺序编号/连线，两者一旦不一致，图上就会出现
+        "3 → 4 → 5 → 1 → 2" 这种编号乱跳、连线从下往上回折的画面——用户
+        眼睛看到的顺序和执行顺序完全对不上。
 
-        * 拖的是**游离积木** → 压在流程节点上就算"接进流程"，插到它前面/后面；
-        * 拖的是**流程节点** → 只调整顺序，不改变它是否在流程里。
+        现在改成：**位置就是顺序**。松手后把所有流程节点按纵坐标从上到下
+        重新排序（同一高度的按横坐标），让"自上而下 = 执行顺序"永远成立。
+        这样编号、连线、列表视图三者永远一致。
 
-        重叠面积要够大（超过被拖节点自己的一半）才算"我要放这里"，
-        稍微蹭到不算。返回是否真的改了什么。
+        拖游离积木也一样：只要它被拖到了流程节点的高度范围内，就按它的
+        位置插进那一处，接进流程。
         """
         me = self._by_id(item_id)
         if me is None or me.get("kind") == "note" or self.flow is None:
             return False
+
+        floating = self.is_floating(item_id)
         my_rect = self._rect_of(item_id)
-        my_area = max(1.0, my_rect.width() * my_rect.height())
-        best = ""
-        best_area = 0.0
+        my_y = my_rect.center().y()
+
+        # 流程节点（不含自己）按当前屏幕位置排好
+        order: list[dict] = []
         for other in self._items():
-            other_id = str(other.get("id") or "")
-            if other_id == item_id:
+            if str(other.get("id") or "") == item_id:
                 continue
-            hit = my_rect.intersected(self._rect_of(other_id))
-            area = max(0.0, hit.width()) * max(0.0, hit.height())
-            if area > best_area:
-                best, best_area = other_id, area
-        if not best or best_area < my_area * 0.5:
-            return False
+            order.append(other)
+        # 稳定排序：主要看 y，同一高度看 x
+        order.sort(key=lambda i: (self._rect_of(str(i.get("id") or "")).center().y(),
+                                  self._rect_of(str(i.get("id") or "")).center().x()))
 
-        after = my_rect.center().y() > self._rect_of(best).center().y()
-
-        if self.is_floating(item_id):
-            # 游离积木压到流程节点上 → 接进流程
-            target = self._by_id(best)
-            if target is None or target not in self.flow.items:
+        if floating:
+            # 游离积木：只有落在流程节点们的纵向范围内（或附近）才接进去
+            if not order:
                 return False
+            top = self._rect_of(str(order[0].get("id") or "")).top() - 60
+            bottom = self._rect_of(str(order[-1].get("id") or "")).bottom() + 60
+            if not (top <= my_y <= bottom):
+                return False
+            index = len(order)
+            for n, other in enumerate(order):
+                if my_y < self._rect_of(str(other.get("id") or "")).center().y():
+                    index = n
+                    break
             self._push_undo()
-            self.flow.floating.remove(me)
-            self.flow.items.remove(me) if me in self.flow.items else None
-            index = self.flow.items.index(target)
-            self.flow.items.insert(index + (1 if after else 0), me)
+            self._drop_floating(item_id)
+            self.flow.items.insert(index, me)
             self.changed.emit()
             return True
 
-        target_item = self._by_id(best)
-        if target_item is None or target_item not in self.flow.items:
-            return False
-        old = self.flow.items.index(me)
-        self.flow.items.remove(me)
-        index = self.flow.items.index(target_item)
-        new = index + (1 if after else 0)
-        if new == old:
-            self.flow.items.insert(old, me)
+        # 流程节点：按新位置整体重排
+        effective = list(order)
+        insert_at = len(effective)
+        for n, other in enumerate(effective):
+            if my_y < self._rect_of(str(other.get("id") or "")).center().y():
+                insert_at = n
+                break
+        effective.insert(insert_at, me)
+
+        if effective == self._items():
             return False
         self._push_undo()
-        self.flow.items.insert(new, me)
+        # 只重排参与排序的流程项；备注等其它项保持原位置不变
+        rest = [i for i in self.flow.items if i not in effective]
+        merged: list[dict] = []
+        k = 0
+        for item in self.flow.items:
+            if item in rest:
+                merged.append(item)
+            elif k < len(effective):
+                merged.append(effective[k])
+                k += 1
+        while k < len(effective):
+            merged.append(effective[k])
+            k += 1
+        self.flow.items = merged
+        self._relayout_by_order()
         self.changed.emit()
         return True
+
+    def _relayout_by_order(self) -> None:
+        """按当前列表顺序重新竖排位置，并把游离积木挪到右边隔开。
+
+        两个目的：
+
+        1. 顺序改了之后坐标还是旧值，节点会叠在一起/穿插，这里重新分配
+           纵向槽位（只改 y，x 保留用户拖到的横向位置）。
+        2. **游离积木不能夹在流程节点中间**。它不参与执行，却占着流程的
+           纵向位置时，看起来就像流程的一环（"1、虚线、虚线、2"），
+           连线还会从它身上穿过去。所以统一把它们排到流程右侧的一列，
+           和流程彻底分开。
+        """
+        # 1) 流程节点：纵向对齐，x 不动
+        for n, item in enumerate(self._items()):
+            item_id = str(item.get("id") or "")
+            pos = self._pos_of(item_id)
+            new_y = MARGIN_Y + n * (NODE_H + NODE_GAP)
+            if pos.y() == new_y:
+                continue
+            new_pos = QPoint(pos.x(), new_y)
+            self._positions[item_id] = new_pos
+            item["_x"], item["_y"] = new_pos.x(), new_pos.y()
+
+        # 2) 游离积木：排到流程右侧一列，从顶部开始往下
+        free = self._floating()
+        if not free:
+            return
+        column_x = MARGIN_X + NODE_W + 90
+        for n, item in enumerate(free):
+            item_id = str(item.get("id") or "")
+            new_pos = QPoint(column_x, MARGIN_Y + n * (NODE_H + NODE_GAP))
+            self._positions[item_id] = new_pos
+            item["_x"], item["_y"] = new_pos.x(), new_pos.y()
 
     def _reorder_by_drop(self, item_id: str, drop_pos: QPoint) -> None:
         """松手时按落点决定插入到列表哪个位置。

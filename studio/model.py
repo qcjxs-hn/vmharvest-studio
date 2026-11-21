@@ -684,6 +684,22 @@ class Flow:
             entry.setdefault("id", new_id())
             entry.setdefault("kind", "block")
             items.append(entry)
+        # 读盘时清掉一类脏数据：同一个 id 既在 items 又在 floating。
+        # 那种节点会一边拿到执行序号、一边被画成虚线"未接入"，自相矛盾。
+        # 以 items 里的身份为准（它既然在流程里执行，就不是游离的）。
+        item_ids = {str(i.get("id") or "") for i in items}
+        floating: list[dict] = []
+        seen: set[str] = set()
+        for entry in (raw.get("_floating") or []):
+            if not isinstance(entry, dict):
+                continue
+            entry = dict(entry)
+            entry_id = str(entry.get("id") or "")
+            if entry_id and (entry_id in item_ids or entry_id in seen):
+                continue
+            if entry_id:
+                seen.add(entry_id)
+            floating.append(entry)
         return cls(
             id=str(raw.get("_id") or new_id()),
             key=str(raw.get("key") or "flow"),
@@ -691,8 +707,7 @@ class Flow:
             description=str(raw.get("description") or ""),
             enabled=bool(raw.get("enabled", True)),
             items=items,
-            floating=[dict(i) for i in (raw.get("_floating") or [])
-                      if isinstance(i, dict)],
+            floating=floating,
             extends=str(raw.get("extends") or ""),
             color=str(raw.get("color") or "#7B61FF"),
         )
