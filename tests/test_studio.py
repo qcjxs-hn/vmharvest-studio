@@ -2318,7 +2318,8 @@ def test_graph_edge_hit_and_delete() -> None:
 
     view._selected_edge = (src, dst)
     view.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Delete, Qt.NoModifier))
-    assert _order(flow)[:2] != [src, dst], "Delete 没删掉选中的连线"
+    assert (src, dst) not in view._edges(), "Delete 没删掉选中的连线"
+    assert view._by_id(dst).get("_cut_before") is True, "应留下断点"
     assert view._selected_edge is None
 
 
@@ -2624,7 +2625,10 @@ def test_graph_selected_edge_shows_delete_button() -> None:
 
     # 点 ✕ → 真的断开
     assert view.delete_selected_edge() is True
-    assert _order(flow)[:2] != [src, dst], f"线没断：{_order(flow)}"
+    # 新语义：顺序一项都不动，只是打个断点
+    assert _order(flow) == ids, f"删线不该动顺序：{_order(flow)}"
+    assert view._by_id(dst).get("_cut_before") is True
+    assert (src, dst) not in view._edges(), "线没断"
     assert view._selected_edge is None
 
 
@@ -2720,10 +2724,11 @@ def test_graph_edge_menu_has_cut_action() -> None:
     assert "edge_move_next" in names
     assert "edge_move_end" in names
 
-    # 点"断开"要真的断
+    # 点"断开"要真的断（顺序不变，但那条线消失、断点标上）
     cut = next(a for a in menu.actions() if a.objectName() == "edge_cut")
     cut.trigger()
-    assert _order(flow)[:2] != [src, dst], f"断开项没生效：{_order(flow)}"
+    assert (src, dst) not in view._edges(), f"断开项没生效：{view._edges()}"
+    assert view._by_id(dst).get("_cut_before") is True
 
 
 def test_graph_move_after_next_only_breaks_one_link() -> None:
@@ -2911,36 +2916,66 @@ def test_flow_item_names_match_engine_rule() -> None:
     assert names == ["积木一", "我改的", "k3"], names
 
 
-def test_graph_cut_sequence_edge_detaches_downstream() -> None:
-    """删顺序线 = 把下游节点**摘出流程**变成游离积木，其余节点原地不动。
+def test_graph_cut_sequence_edge_makes_break_not_floating() -> None:
+    """删顺序线 = 打个**断点**，节点一个都不动、绝不变成游离积木。
 
-    用户报"删除连线就跑下一个积木去了"。以前是把下游挪到列表末尾，
-    节点跑没影了还打乱了它的所有邻居。正确语义是"这一步先别跑了"：
-    摘成游离积木，别的项一个都不挪，而且随时能拖回去。
+    用户原话："我明明要删除两个积木中间的线，为什么下面变成游离积木了？"
+    —— 之前删线会把下游节点摘出流程变成虚线框，那是动了节点，不是删线。
+
+    断点的含义：这条线没了，而且它**下面的一概不跑**。导出 flow.json
+    时只写断点之前的部分（Flow.run_items）。
     """
+    from studio import publish as pub
+
     _game, flow, view = _graph_fixture()
     extra = next((b.key for b in _game.blocks
                   if not any(i.get("block") == b.key for i in flow.items)), None)
     assert extra
     flow.items.append({"kind": "block", "block": extra, "disabled": False,
                        "id": "extra_end"})
+    view.tidy_layout()
     ids = _order(flow)
     assert len(ids) >= 4
-    src, dst = ids[0], ids[1]
-    others_before = [i for i in ids if i != dst]
+    src, dst = ids[1], ids[2]
 
     view._selected_edge = (src, dst)
     assert view.delete_selected_edge() is True
 
-    # 其它节点顺序完全没变
-    assert _order(flow) == others_before, f"{_order(flow)} != {others_before}"
-    # dst 变成游离积木
-    assert view.is_floating(dst), "被剪断的下游应变成游离积木"
-    assert dst not in _order(flow)
+    # 顺序完全不变，节点一个都没被摘走
+    assert _order(flow) == ids, f"删线把节点动了：{_order(flow)} != {ids}"
+    assert view.is_floating(dst) is False, "不能变成游离积木"
+    # 那一条线没了，别的线还在
+    edges = view._edges()
+    assert (src, dst) not in edges, "线没断"
+    assert (ids[0], ids[1]) in edges, "不该影响别的线"
+    # 断点标记在
+    assert view._by_id(dst).get("_cut_before") is True
+
+    # 导出只保留断点之前的部分
+    payload = pub.game_to_flow_json(_game)
+    out = payload["flows"][flow.key]["blocks"]
+    assert len(out) == 2, f"应该只导出前两项：{out}"
 
     # 撤销能恢复
     view.undo()
-    assert _order(flow) == ids, _order(flow)
+    assert not view._by_id(dst).get("_cut_before")
+    assert (src, dst) in view._edges()
+
+
+def test_graph_cut_twice_removes_the_break() -> None:
+    """同一个位置再删一次 = 取消断点，线接回去。"""
+    _game, flow, view = _graph_fixture()
+    ids = _order(flow)
+    src, dst = ids[0], ids[1]
+
+    view._selected_edge = (src, dst)
+    assert view.delete_selected_edge() is True
+    assert view._by_id(dst).get("_cut_before") is True
+
+    view._selected_edge = (src, dst)
+    assert view.delete_selected_edge() is True
+    assert not view._by_id(dst).get("_cut_before"), "第二次应取消断点"
+    assert (src, dst) in view._edges()
 
 
 def test_graph_cut_jump_edge_clears_field_only() -> None:

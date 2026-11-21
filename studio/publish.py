@@ -98,7 +98,9 @@ def flow_to_json(flow: Flow) -> dict[str, Any]:
     #: 流程项里可以写进 flow.json 的覆盖参数（动作类型不在其中——它属于积木定义）
     overrides = ("label", "file", "after_wait", "on_missing", "crop", "masks")
     items: list[Any] = []
-    for item in flow.items:
+    # 只导出断点**之前**的部分：图里剪断一条线 = 下面不跑了。
+    # run_items() 负责截断，这里跟着它走，保证图上看到的就是推出去的。
+    for item in flow.run_items():
         kind = item.get("kind")
         if kind == "step" and item.get("step"):
             items.append(dict(item["step"]))

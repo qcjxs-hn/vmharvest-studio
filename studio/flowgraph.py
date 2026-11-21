@@ -234,6 +234,9 @@ class FlowGraphView(QWidget):
 
         # 再补顺序线；分支自己有两根出线，不再画它的普通顺序线
         for a, b in zip(items, items[1:]):
+            # 断点：两项之间不画线（这就是用户"删掉这条线"留下的痕迹）
+            if b.get("_cut_before"):
+                continue
             src = str(a.get("id") or "")
             dst = str(b.get("id") or "")
             if self._jump_edges_of(src):
@@ -795,6 +798,11 @@ class FlowGraphView(QWidget):
             else:
                 self._paint_node(painter, item, rect, index)
 
+        # 断点：在这里画一道"剪刀线"，并说明下面不跑了
+        for index, (item, rect) in enumerate(rects):
+            if item.get("_cut_before") and index > 0:
+                self._paint_cut_marker(painter, rect)
+
         # 游离积木：虚线框 + 「未接入」角标，一眼看出它还没进流程
         for item in floating:
             self._paint_floating(painter, item,
@@ -848,6 +856,30 @@ class FlowGraphView(QWidget):
             c2 = QPointF(end.x(), end.y() - drop)
         path.cubicTo(c1, c2, end)
         return path
+
+    def _paint_cut_marker(self, painter: QPainter, rect: QRectF) -> None:
+        """断点标记：节点上方一道红色虚线 + 「断点 · 下面不跑」。"""
+        y = rect.top() - 24
+        pen = QPen(QColor("#EF4444"))
+        pen.setWidthF(1.8)
+        pen.setDashPattern([5, 4])
+        painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
+        painter.drawLine(QPointF(rect.left() - 8, y), QPointF(rect.right() + 8, y))
+        # 两端的小圆点，像一个"剪开"的接头
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(QColor("#EF4444")))
+        painter.drawEllipse(QPointF(rect.left() - 8, y), 3, 3)
+        painter.drawEllipse(QPointF(rect.right() + 8, y), 3, 3)
+        painter.setBrush(Qt.NoBrush)
+
+        font = QFont()
+        font.setPixelSize(10)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QColor("#EF4444"))
+        painter.drawText(QRectF(rect.left(), y - 16, rect.width(), 14),
+                         Qt.AlignLeft | Qt.AlignVCenter, "断点 · 下面不跑")
 
     def _paint_edge(self, painter: QPainter, src: str, dst: str) -> None:
         """画 src→dst 这条线。
@@ -1354,21 +1386,31 @@ class FlowGraphView(QWidget):
                     self.changed.emit()
                     return True
 
-        # 2) 顺序线：把下游节点摘出流程，变成游离积木
+        # 2) 顺序线：在两项之间打一个断点，**节点一个都不动**
+        #
+        # 这里之前是"把下游节点摘出流程变成游离积木"——用户要删的是线，
+        # 结果下面的积木变成虚线"未接入"，莫名其妙。删除线就该只删线。
+        #
+        # 断点的含义：这一项和它上面那项之间不再连着，而且**下面都不跑了**
+        # （流程是一条链，断在哪儿就停在那儿）。导出 flow.json 时
+        # Flow.run_items() 只取断点之前的部分。
         dst_item = self._by_id(dst)
         if dst_item is None or dst_item not in self.flow.items:
             self._selected_edge = None
             self.update()
             return False
         index = self.flow.items.index(dst_item)
-        # 只有和它前面那个真的相邻，才叫"这条顺序线"
         if index == 0 or self.flow.items[index - 1] is not self._by_id(src):
             self._selected_edge = None
             self.update()
             return False
-        self._push_undo()
-        self.flow.items.remove(dst_item)
-        self.flow.floating.append(dst_item)
+        if dst_item.get("_cut_before"):
+            # 已经是断点了，再删一次等于取消
+            self._push_undo()
+            dst_item.pop("_cut_before", None)
+        else:
+            self._push_undo()
+            dst_item["_cut_before"] = True
         self._selected_edge = None
         self.update()
         self.changed.emit()

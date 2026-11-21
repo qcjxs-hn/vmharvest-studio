@@ -660,6 +660,23 @@ class Flow:
     def block_keys(self) -> list[str]:
         return [str(i.get("block")) for i in self.items if i.get("kind") == "block"]
 
+    def run_items(self) -> list[dict[str, Any]]:
+        """真正会被执行的流程项：**到第一个断点为止**。
+
+        ``_cut_before`` 是 studio 本地的断点标记（在图里删掉一条线留下的）：
+        这一项和它上面那项之间不再有连线，而且**下面的一概不跑**。
+
+        为什么是"截断"而不是"跳过这一条线"：流程是一条链，断了就该停在
+        断口处。如果只把这一条线去掉、后面照跑，那"断开"就没有任何实际
+        意义了。
+        """
+        out: list[dict[str, Any]] = []
+        for item in self.items:
+            if item.get("_cut_before"):
+                break
+            out.append(item)
+        return out
+
     def as_dict(self) -> dict[str, Any]:
         data = {"key": self.key, "label": self.label or self.key,
                 "description": self.description, "enabled": self.enabled,
