@@ -2536,8 +2536,10 @@ def test_graph_branch_node_has_two_ports() -> None:
 
     ports = view._branch_ports("branchnode")
     assert set(ports) == {"then", "else"}
-    assert ports["then"].y() < ports["else"].y(), "命中在上、未命中在下"
-    assert ports["then"].x() == ports["else"].x(), "两个出口应在同一条竖线上"
+    # 两个点都在积木**底部**，左=命中、右=未命中
+    rect = view._rect_of("branchnode")
+    assert ports["then"].y() == ports["else"].y() == rect.bottom(), "两个点都该在底边"
+    assert ports["then"].x() < ports["else"].x(), "命中在左、未命中在右"
 
     # 普通节点不该被当成分支
     plain = next(i for i in view._items() if i.get("id") != "branchnode")
@@ -2678,6 +2680,87 @@ def test_graph_relink_by_dragging_input_port() -> None:
     assert order.index(moving) == order.index(new_after) + 1, \
         f"没重连到 {new_after} 后面：{order}"
     assert view._relink_to == "", "重连状态没清掉"
+
+
+def test_graph_right_click_on_edge_is_recognized() -> None:
+    """右键该弹哪种菜单要判对：节点 → 节点菜单，连线 → 连线菜单。
+
+    用户报"右键连线还是无法删除"：contextMenuEvent 以前**只看节点**，
+    右键点在线上走的是空白菜单，里面根本没有删线的项。
+
+    这里只测 ``_menu_kind_at`` 判定，不调 ``contextMenuEvent``——
+    它末尾会 ``menu.exec()``，离屏下会永久阻塞。
+    """
+    _game, flow, view = _graph_fixture()
+    ids = _order(flow)
+    src, dst = ids[0], ids[1]
+
+    mid = view._edge_mid_point(src, dst).toPoint()
+    assert view._menu_kind_at(mid) == "edge", "右键连线应弹连线菜单"
+
+    node_center = view._rect_of(ids[1]).center().toPoint()
+    assert view._menu_kind_at(node_center) == "node", "右键节点应弹节点菜单"
+
+    from PySide6.QtCore import QPoint
+    assert view._menu_kind_at(QPoint(5000, 5000)) == "blank"
+
+
+def test_graph_edge_menu_has_cut_action() -> None:
+    """连线菜单里必须有能真正断开线的项。"""
+    _game, flow, view = _graph_fixture()
+    ids = _order(flow)
+    src, dst = ids[0], ids[1]
+
+    menu = view._build_edge_menu((src, dst))
+    names = [a.objectName() for a in menu.actions()]
+    assert "edge_cut" in names, f"连线菜单里没有断开项：{names}"
+    assert "edge_move_next" in names
+    assert "edge_move_end" in names
+
+    # 点"断开"要真的断
+    cut = next(a for a in menu.actions() if a.objectName() == "edge_cut")
+    cut.trigger()
+    assert _order(flow)[:2] != [src, dst], f"断开项没生效：{_order(flow)}"
+
+
+def test_graph_move_after_next_only_breaks_one_link() -> None:
+    """把节点挪到"下一个之后"：只拆开一条线，尽量不动别人的连接。
+
+    比挪到末尾副作用小——末尾方案会把该节点的邻居关系全打乱。
+    """
+    _game, flow, view = _graph_fixture()
+    # 演示流程只有 3 项，先补一块，否则"挪到下一个之后"没有下一个
+    spare = next((b.key for b in _game.blocks
+                  if not any(i.get("block") == b.key for i in flow.items)), None)
+    assert spare
+    flow.items.append({"kind": "block", "block": spare, "disabled": False,
+                       "id": "extra_node"})
+    ids = _order(flow)
+    assert len(ids) >= 4, ids
+    moving = ids[1]
+
+    before = _order(flow)
+    view._move_after_next(moving)
+    after = _order(flow)
+
+    # 它不再紧跟在 ids[0] 后面（那条线断了）
+    idx = after.index(moving)
+    assert after[idx - 1] != ids[0], f"还是相邻：{before} -> {after}"
+    # 但依然排在 ids[2] 之后，没有被甩到末尾
+    assert idx == after.index(ids[2]) + 1, after
+    assert idx != len(after) - 1, f"不该挪到末尾：{after}"
+
+
+def test_graph_move_to_end_breaks_link() -> None:
+    """挪到末尾也能断线（右键菜单的另一个选项）。"""
+    _game, flow, view = _graph_fixture()
+    ids = _order(flow)
+    assert len(ids) >= 3
+    src, dst = ids[0], ids[1]
+
+    view._move_to_end(dst)
+    assert _order(flow)[-1] == dst, _order(flow)
+    assert _order(flow)[:2] != [src, dst], _order(flow)
 
 
 def test_flow_page_has_both_views() -> None:

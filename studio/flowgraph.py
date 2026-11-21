@@ -229,11 +229,15 @@ class FlowGraphView(QWidget):
         }
 
     def _branch_ports(self, item_id: str) -> dict[str, QPointF]:
-        """分支节点的两个出口点：右侧偏上=命中，右侧偏下=未命中。"""
+        """分支节点的两个出口点：**底部左右各一个**。
+
+        命中在左下、未命中在右下。放底部是因为流程是往下走的，
+        从底部出去最自然，两根线也各自分开、不会挤在一个点上。
+        """
         rect = self._rect_of(item_id)
         return {
-            "then": QPointF(rect.right(), rect.center().y() - 12),
-            "else": QPointF(rect.right(), rect.center().y() + 12),
+            "then": QPointF(rect.center().x() - 34, rect.bottom()),
+            "else": QPointF(rect.center().x() + 34, rect.bottom()),
         }
 
     # ------------------------------------------------------------------
@@ -736,38 +740,32 @@ class FlowGraphView(QWidget):
         return edge if self._edge_mini_rect(*edge).contains(QPointF(pos)) else None
 
     def _branch_link_path(self, start: QPointF, end: QPointF) -> QPainterPath:
-        """从右侧出口绕回下游节点顶部。
+        """从**底部**出口到下游入点的曲线。
 
-        出口在节点**右边缘**，下游节点一般就在正下方。之前控制点往外
-        探 34px，下游又近，曲线会先向右鼓出一大块再兜回来，鼓起的弧
-        越过节点左右边缘，看起来像"从左边进来的线"。
-
-        改法：探出量按纵向距离缩放，且**严格小于**从出口到下游中心的
-        水平距离，保证曲线只在上方收拢、不会往外甩。
+        出口在节点底边（左=命中、右=未命中），下游在正下方，所以线
+        往下走一小段再收向中心线，不需要往外绕。
         """
         path = QPainterPath(start)
         dy = max(1.0, end.y() - start.y())
-        # 横向最多往外探：纵向越大探得越多，但不超过半路径宽
-        out = min(28.0, 6.0 + dy * 0.12)
-        c1 = QPointF(start.x() + out, start.y() + dy * 0.35)
-        c2 = QPointF(end.x() + min(out, abs(start.x() - end.x()) * 0.5),
-                     end.y() - dy * 0.35)
+        # 先竖直下沉一小段，再收向目标 —— 两根线自然分开、不交叉
+        c1 = QPointF(start.x(), start.y() + dy * 0.45)
+        c2 = QPointF(end.x(), end.y() - dy * 0.35)
         path.cubicTo(c1, c2, end)
         return path
 
     def _paint_branch_labels(self, painter: QPainter, item_id: str,
                              branch: dict) -> None:
-        """在两个出口点旁边标「命中 N 步 / 未命中 M 步」。"""
+        """在两个出口点**下方**标「命中 N 步 / 未命中 M 步」。"""
         rect = self._rect_of(item_id)
         font = QFont()
         font.setPixelSize(10)
         painter.setFont(font)
         painter.setPen(QColor("#22C55E"))
-        painter.drawText(QRectF(rect.right() + 8, rect.center().y() - 26, 90, 14),
-                         Qt.AlignLeft | Qt.AlignVCenter,
+        painter.drawText(QRectF(rect.center().x() - 100, rect.bottom() + 6, 96, 14),
+                         Qt.AlignRight | Qt.AlignVCenter,
                          f"命中 {branch['then']} 步")
         painter.setPen(QColor("#F59E0B"))
-        painter.drawText(QRectF(rect.right() + 8, rect.center().y() + 12, 90, 14),
+        painter.drawText(QRectF(rect.center().x() + 4, rect.bottom() + 6, 96, 14),
                          Qt.AlignLeft | Qt.AlignVCenter,
                          f"未命中 {branch['else']} 步")
 
@@ -839,9 +837,18 @@ class FlowGraphView(QWidget):
         painter.drawText(QRectF(text_left, rect.top() + 34, text_w, 18),
                          Qt.AlignLeft | Qt.AlignVCenter, _elide(painter, subtitle, text_w))
 
+        # 入点（顶部中间）：连线扎进来的地方。以前只画出点，用户看到
+        # 线连到节点上却找不到"点"，以为接不上。
+        in_port = self._port_in(item_id)
+        painter.setPen(QPen(QColor("#5A6A8E") if not hovered else QColor("#9B8BFF"),
+                            PORT_R))
+        painter.setBrush(QBrush(QColor("#0F1522")))
+        painter.drawEllipse(in_port, PORT_R, PORT_R)
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(Qt.NoPen)
+
         # 出边接点：分支节点画两个（右侧 命中/未命中），普通节点画一个（底部）
         branch = self._branch_of(item_id)
-        painter.setPen(Qt.NoPen)
         if branch is not None:
             for name, port in self._branch_ports(item_id).items():
                 color = QColor("#22C55E") if name == "then" else QColor("#F59E0B")
@@ -1454,12 +1461,38 @@ class FlowGraphView(QWidget):
         return [i for i in self._items() if str(i.get("id") or "") in self.selection]
 
     def contextMenuEvent(self, event) -> None:  # noqa: N802
+        """右键：点在线上 → 连线菜单；点在节点上 → 节点菜单；空白 → 通用菜单。"""
         pos = event.pos()
         item_id = self._node_at(pos)
+        kind = self._menu_kind_at(pos)
+        if kind == "edge":
+            edge = self._edge_at(pos)
+            if edge is not None:
+                self._selected_edge = edge
+                self.selection = []
+                self.selectionChanged.emit([])
+                self.update()
+                self._edge_menu(edge, event.globalPos())
+                return
         if item_id and item_id not in self.selection:
             self.selection = [item_id]
             self.selectionChanged.emit(list(self.selection))
             self.update()
+        self._build_node_menu(pos).exec(event.globalPos())
+
+    def _menu_kind_at(self, pos: QPoint) -> str:
+        """右键该弹哪种菜单：``node`` / ``edge`` / ``blank``。
+
+        单独抽出来是为了能测——``contextMenuEvent`` 末尾会 ``exec()``，
+        离屏下会阻塞。
+        """
+        if self._node_at(pos):
+            return "node"
+        if self._edge_at(pos) is not None:
+            return "edge"
+        return "blank"
+
+    def _build_node_menu(self, pos: QPoint) -> QMenu:
         menu = QMenu(self)
         count = len(self.selection)
         if count == 1:
@@ -1491,7 +1524,87 @@ class FlowGraphView(QWidget):
             menu.addAction("撤销", self.undo)
         if self._redo:
             menu.addAction("重做", self.redo)
-        menu.exec(event.globalPos())
+        return menu
+
+    def _edge_menu(self, edge: tuple[str, str], global_pos) -> None:
+        """右键连线的菜单：断开、把下游挪走。
+
+        拆成 build + exec 两段：``_build_edge_menu`` 可测（不会阻塞），
+        这里只负责弹出来。
+        """
+        self._build_edge_menu(edge).exec(global_pos)
+
+    def _build_edge_menu(self, edge: tuple[str, str]) -> QMenu:
+        src, dst = edge
+        src_item = self._by_id(src) or {}
+        dst_item = self._by_id(dst) or {}
+        src_name = self._label_of(src_item)[0]
+        dst_name = self._label_of(dst_item)[0]
+
+        menu = QMenu(self)
+        header = menu.addAction(f"连线：{src_name} → {dst_name}")
+        header.setEnabled(False)
+        header.setObjectName("edge_header")
+        menu.addSeparator()
+        menu.addAction("断开这条连线",
+                       lambda: self._cut_edge(edge)).setObjectName("edge_cut")
+        menu.addSeparator()
+        menu.addAction(f"只把「{dst_name}」挪到下一个之后",
+                       lambda: self._move_after_next(dst)).setObjectName("edge_move_next")
+        menu.addAction(f"把「{dst_name}」挪到末尾",
+                       lambda: self._move_to_end(dst)).setObjectName("edge_move_end")
+        menu.addSeparator()
+        menu.addAction("撤销", self.undo).setObjectName("edge_undo")
+        return menu
+
+    def _cut_edge(self, edge: tuple[str, str]) -> bool:
+        """断开**指定的**那条线。
+
+        菜单里不能绑 ``delete_selected_edge``：它读 ``self._selected_edge``，
+        菜单弹出期间这个状态可能被别的操作清掉，点了没反应。把边直接
+        闭包进来最稳。
+        """
+        self._selected_edge = edge
+        return self.delete_selected_edge()
+
+    def _move_after_next(self, item_id: str) -> None:
+        """把节点挪到它的**下一个**之后——只拆开这一条线，少动别人。
+
+        "删线"在列表模型里只能靠挪开实现。挪到末尾会把它的邻居关系
+        全打乱；挪到下一个之后只影响紧邻的两条线，副作用最小。
+        """
+        if self.flow is None:
+            return
+        item = self._by_id(item_id)
+        if item is None or item not in self.flow.items:
+            return
+        items = self._items()
+        index = next((n for n, i in enumerate(items)
+                      if str(i.get("id") or "") == item_id), -1)
+        if index < 0 or index + 1 >= len(items):
+            return
+        following = items[index + 1]
+        self._push_undo()
+        self.flow.items.remove(item)
+        self.flow.items.insert(self.flow.items.index(following) + 1, item)
+        self._selected_edge = None
+        self.update()
+        self.changed.emit()
+
+    def _move_to_end(self, item_id: str) -> None:
+        if self.flow is None:
+            return
+        item = self._by_id(item_id)
+        if item is None or item not in self.flow.items:
+            return
+        if self.flow.items[-1] is item:
+            return
+        self._push_undo()
+        self.flow.items.remove(item)
+        self.flow.items.append(item)
+        self._selected_edge = None
+        self.update()
+        self.changed.emit()
 
     def _cut(self) -> None:
         self.copy_selection()
