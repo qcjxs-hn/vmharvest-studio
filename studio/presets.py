@@ -49,6 +49,7 @@ PRESET_GROUPS: tuple[PresetGroup, ...] = (
     PresetGroup("base", "通用积木", "等待 · 识别点击 · 等待变化，换游戏不用重做", "#22D3EE"),
     PresetGroup("robust", "稳健性", "防漏点 · 防弹窗 · 防卡屏，真机上最省心的几块", "#F59E0B"),
     PresetGroup("list", "列表 & 循环", "滚动到底 · 列表循环，背包图鉴类通用", "#7B61FF"),
+    PresetGroup("branch", "条件分支", "某段文字在不在 → 两条路走不同的积木", "#EC4899"),
     PresetGroup("shot", "截图产出", "单张 / 滚动连拍，直接产出调度器要的业务图", "#22C55E"),
 )
 
@@ -89,6 +90,12 @@ class Preset:
     build: Any           # Callable[[Game], list[Step]]
     #: 需要用户改的两三个地方（新建后弹提示用）
     todo: tuple[str, ...] = ()
+    #: 这个预设用了**引擎还没支持**的动作（比如 branch）。
+    #:
+    #: 装了它，导出的 flow.json 里就会带上那个动作，采集端加载时直接
+    #: ``RuleError: action 必须是 [...] 之一``，整份脚本都用不了。
+    #: 所以默认**不批量安装**，只能在确实升级了引擎之后手动装。
+    needs_engine: bool = False
 
     def to_block(self, game: Game) -> Block:
         return Block(key=self.key, label=self.label, icon=self.icon,
@@ -255,6 +262,31 @@ def _scroll_shots(_game: Game) -> list[Step]:
                   file="scroll_{n}.png")]
 
 
+def _branch_if_text(_game: Game) -> list[Step]:
+    """条件分支：拿文字去画面上找，命中走一段，没命中走另一段。
+
+    刻意把要认的文字留成占位符样式，让用户一打开就知道该改哪里。
+    ``{{server}}`` 那种写法会被采集端换成调度器下发的值，所以这里
+    同时演示了「写死」和「来自调度器」两种来源。
+    """
+    return [Step(
+        name="如果画面有「某某」",
+        action="branch",
+        match=_ocr("某某"),
+        timeout=8.0,
+        on_missing="skip",
+        then_steps=[
+            _step("命中时：点它一下", "tap", match=_ocr("某某"),
+                  timeout=5.0, on_missing="skip", after_wait=0.6),
+        ],
+        else_steps=[
+            _step("没命中：等一会儿", "wait", timeout=5.0, on_missing="skip",
+                  after_wait=0.0, seconds=1.0),
+        ],
+        max_loops=3,
+    )]
+
+
 def _loop_pick(_game: Game) -> list[Step]:
     # 领奖循环：引擎没有真循环，这里用「重复 3 次点击」逼近；
     # 后续可在流程里多层嵌套。定位不到就跳过，不会中断整条流程。
@@ -289,6 +321,19 @@ PRESETS: tuple[Preset, ...] = (
            "最多等 20 秒直到出现目标文字，等不到算失败。\n"
            "比固定 sleep 可靠：快的时候立刻继续。",
            _wait_text, ("把 match.text「交易」换成判断界面就绪的文字",)),
+    # --- 条件分支 -----------------------------------------------------
+    Preset("branch_if_text", "如果画面有某段字", "branch", "⑃",
+           "拿一段文字去画面上找：找得到走「命中」，找不到走「没命中」。\n"
+           "文字可以写死，也可以写 {{server}} 这类占位符——采集端会换成\n"
+           "调度器下发的值（比如这次任务要去的区服名）。\n"
+           "两段里都能再放积木，所以可以一路分下去。\n"
+           "⚠ 现在改的是占位文字「某某」，换成你要判断的那段字。",
+           _branch_if_text,
+           ("把 match.text「某某」换成要判断的文字",
+            "想用调度器下发的值就写 {{server}}",
+            "两段子步骤里各放一块实际要做的积木"),
+           # 引擎还不认识 branch 动作；装了会让采集端整份脚本加载失败
+           needs_engine=True),
     # --- 稳健性 -------------------------------------------------------
     Preset("ocr_click_twice", "防漏点（点两次）", "robust", "⚡",
            "同一定位连点两次：第一次可能被加载遮罩吃掉。\n第二次落空不算失败。",
@@ -467,6 +512,11 @@ def install_presets(game: Game, groups: Iterable[str] | None = None,
         if want_keys is not None and preset.key not in want_keys:
             continue
         if want_keys is None and want_groups is not None and preset.group not in want_groups:
+            continue
+        # 明确点名要装的才装 needs_engine 的那些。批量安装（keys/groups 都为 None）
+        # 一律跳过——装了会让采集端 RuleError，整份脚本都用不了。
+        if preset.needs_engine and want_keys is None:
+            skipped.append(preset.key)
             continue
         existing = game.block_by_key(preset.key)
         if existing is not None:

@@ -1328,9 +1328,11 @@ class BlockLibrary(QWidget):
             self.btn_presets.setProperty("stale", True)
         else:
             self.btn_presets.setText("装通用积木")
+            # 数量别写死：加预设的时候老是忘记同步文案
+            from .presets import PRESETS as _ALL_PRESETS
             self.btn_presets.setToolTip(
-                "一键加入 19 块通用积木：等待 / OCR 识别点击 / 点图形 / 输文字 / "
-                "勾选复选框…")
+                f"一键加入 {len(_ALL_PRESETS)} 块通用积木：等待 / OCR 识别点击 / 点图形 / "
+                "输文字 / 勾选复选框 / 条件分支…")
             self.btn_presets.setVisible(total_have < total_all)
             self.btn_presets.setProperty("stale", False)
 
@@ -1348,13 +1350,21 @@ class BlockLibrary(QWidget):
         shown = 0
         for group in PRESET_GROUPS:
             items = buckets.get(group.key, [])
-            if not items:
-                continue
-            # 只显示装了的那几块；单组没装满时在标题右侧提示可装多少
             have, total = counts.get(group.key, 0), counts.get(f"{group.key}_total", 0)
+            # 一块都没装、也没搜到 → 不占地方。但「条件分支」这种
+            # 引擎还不支持的组要露出来，否则用户根本不知道有这个能力。
+            needs_engine_only = all(
+                p.needs_engine for p in PRESETS if p.group == group.key)
+            if not items and not (needs_engine_only and total and not needle):
+                continue
             label = _GroupLabel(group.label, f"{have}/{total}", group.color, self.host)
             label.setToolTip(group.hint)
             self.host_layout.addWidget(label)
+            if needs_engine_only:
+                note = QLabel("需要新版采集端才跑得动，暂不自动安装")
+                note.setObjectName("Dim")
+                note.setWordWrap(True)
+                self.host_layout.addWidget(note)
             if have < total and not needle:
                 more = QPushButton(f"＋ 补装「{group.label}」剩余 {total - have} 块")
                 more.setObjectName("Chip")

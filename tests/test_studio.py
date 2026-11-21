@@ -992,7 +992,12 @@ def test_block_level_file_alone_counts_as_output() -> None:
 # 通用积木（presets）
 # ---------------------------------------------------------------------------
 def test_presets_only_use_actions_the_engine_supports() -> None:
-    """每一块预设里出现的动作，都必须是 vmharvest Step.parse 认得的。"""
+    """每一块预设里出现的动作，都必须是 vmharvest Step.parse 认得的。
+
+    ``needs_engine=True`` 的预设是例外——它们故意用了引擎还没有的动作
+    （比如 ``branch``），但**批量安装时必须跳过**，否则装完之后
+    导出的 flow.json 会让采集端整份脚本加载失败。
+    """
     from studio import presets as pre
 
     engine_actions = {
@@ -1002,7 +1007,38 @@ def test_presets_only_use_actions_the_engine_supports() -> None:
     game = demo_workspace().games[0]
     for preset in pre.PRESETS:
         for step in preset.build(game):
+            if preset.needs_engine:
+                continue
             assert step.action in engine_actions, (preset.key, step.action)
+
+    # 批量安装不能把"引擎跑不了"的预设装进去
+    before = {b.key for b in game.blocks}
+    pre.install_presets(game)
+    installed = {b.key for b in game.blocks} - before
+    for preset in pre.PRESETS:
+        if preset.needs_engine:
+            assert preset.key not in installed, \
+                f"{preset.key} 用了引擎不支持的动作，不该被批量安装"
+
+
+def test_branch_preset_is_in_library_but_guarded() -> None:
+    """分支积木要出现在积木库里，但标成"需要新引擎"，默认不装。"""
+    from studio import presets as pre
+
+    branch = [p for p in pre.PRESETS if p.group == "branch"]
+    assert branch, "积木库里没有「条件分支」分组"
+    preset = next(p for p in branch if p.key == "branch_if_text")
+    assert preset.needs_engine is True
+    assert "条件分支" in [g.label for g in pre.PRESET_GROUPS]
+
+    steps = preset.build(demo_workspace().games[0])
+    assert steps[0].action == "branch"
+    assert steps[0].then_steps and steps[0].else_steps
+
+    # 明确点名要它 → 可以装（用户自己承担引擎风险）
+    game = demo_workspace().games[0]
+    result = pre.install_presets(game, keys=["branch_if_text"])
+    assert "branch_if_text" in result["added"]
 
 
 def test_presets_pass_studio_validation() -> None:
@@ -1012,8 +1048,10 @@ def test_presets_pass_studio_validation() -> None:
     game = demo_workspace().games[0]
     before = len(game.errors())
     result = pre.install_presets(game)
-    assert len(result["added"]) == len(pre.PRESETS)
-    assert not result["skipped"]
+    # needs_engine 的预设批量安装时会被跳过，不算进 added
+    installable = [p for p in pre.PRESETS if not p.needs_engine]
+    assert len(result["added"]) == len(installable)
+    assert set(result["skipped"]) == {p.key for p in pre.PRESETS if p.needs_engine}
     assert len(game.errors()) == before, [i.message for i in game.errors()]
 
 
@@ -1054,6 +1092,8 @@ def test_presets_survive_flow_json_roundtrip() -> None:
 
     game = demo_workspace().games[0]
     pre.install_presets(game)
+    # needs_engine 的预设批量装不进来，单独点名装（这个测试要验的就是它能存回来）
+    pre.install_presets(game, keys=[p.key for p in pre.PRESETS if p.needs_engine])
     keys = [p.key for p in pre.PRESETS]
     game.flows[0].items = list(game.flows[0].items) + [
         {"kind": "block", "block": k, "disabled": False, "id": f"i{j}"}
