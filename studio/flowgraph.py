@@ -891,21 +891,45 @@ class FlowGraphView(QWidget):
 
         branch = self._branch_of(src)
         color = QColor("#7B61FF") if selected else QColor("#46557A")
-
-        if branch is not None and not self._jump_edges_of(src):
-            # 分支连下一个节点都找不到（比如它是流程最后一项）：
-            # 不画"两根汇一处"的假线，标一句提示就够了
-            return
-
-        start = self._port_out(src)
         end = self._port_in(dst)
         pen = QPen(color)
         pen.setWidthF(3.2 if selected else 1.8)
         pen.setCapStyle(Qt.RoundCap)
+
+        if branch is not None:
+            # 分支的普通连线：两根线分别从**底部的两个点**出发，再汇到目标。
+            # 以前两根都从 rect.center() 出去，看着像"从积木正中间拖出来的"，
+            # 两个出点等于白画。
+            ports = self._branch_ports(src)
+            for name in ("then", "else"):
+                painter.setPen(pen)
+                painter.setBrush(Qt.NoBrush)
+                painter.drawPath(self._link_path(ports[name], end))
+            self._draw_arrow(painter, end, color)
+            self._paint_branch_labels(painter, src, branch)
+            return
+
+        start = self._port_out(src)
         painter.setPen(pen)
         painter.setBrush(Qt.NoBrush)
         painter.drawPath(self._link_path(start, end))
         self._draw_arrow(painter, end, color)
+
+    def _paint_branch_labels(self, painter: QPainter, item_id: str,
+                             branch: dict) -> None:
+        """在两个出点**下方**标「命中 N 步 / 未命中 M 步」。"""
+        rect = self._rect_of(item_id)
+        font = QFont()
+        font.setPixelSize(10)
+        painter.setFont(font)
+        painter.setPen(QColor("#22C55E"))
+        painter.drawText(QRectF(rect.center().x() - 100, rect.bottom() + 8, 96, 14),
+                         Qt.AlignRight | Qt.AlignVCenter,
+                         f"命中 {branch['then']} 步")
+        painter.setPen(QColor("#F59E0B"))
+        painter.drawText(QRectF(rect.center().x() + 4, rect.bottom() + 8, 96, 14),
+                         Qt.AlignLeft | Qt.AlignVCenter,
+                         f"未命中 {branch['else']} 步")
 
     def _jump_path(self, start: QPointF, end: QPointF) -> QPainterPath:
         """跳转线：从分支出口到目标节点顶部。
@@ -1551,13 +1575,83 @@ class FlowGraphView(QWidget):
         if hover_id != self._hover_id:
             self._hover_id = hover_id
             self.update()
-        if self._port_hit(pos)[0]:
+        port_id, port_side = self._port_hit(pos)
+        if port_id:
             self.setCursor(Qt.CrossCursor)
+            self.setToolTip(self._port_tooltip(port_id, port_side))
         elif hover_id:
             self.setCursor(Qt.OpenHandCursor)
+            self.setToolTip("")
         else:
             self.setCursor(Qt.ArrowCursor)
+            self.setToolTip("")
         super().mouseMoveEvent(event)
+
+    def _port_tooltip(self, item_id: str, side: str) -> str:
+        """鼠标停在接点上时给一句说明。
+
+        分支的两个出点长得一样（只有颜色不同），没有文字提示的话用户
+        不知道哪个是命中、哪个是未命中。
+        """
+        branch = self._branch_of(item_id)
+        if side == "in":
+            return "入点：把别的积木连到这里"
+        if branch is not None:
+            ports = self._branch_ports(item_id)
+            pos = self._mouse_pos if hasattr(self, "_mouse_pos") else QPoint()
+            # 判断更靠近哪个点
+            d_then = (QPointF(pos) - ports["then"]).manhattanLength()
+            d_else = (QPointF(pos) - ports["else"]).manhattanLength()
+            if d_then <= d_else:
+                return (f"命中出口（绿）：画面有「{branch.get('label') or '条件'}」时走这条\n"
+                        f"命中段有 {branch['then']} 步")
+            return (f"未命中出口（橙）：画面没有「{branch.get('label') or '条件'}」时走这条\n"
+                    f"未命中段有 {branch['else']} 步")
+        return "出点：从这里拖线连到别的积木"
+
+    def _join_floating(self, floating_id: str, anchor_id: str) -> str:
+        """把游离积木接进流程，插在 anchor 后面。返回提示文案。"""
+        if self.flow is None:
+            return ""
+        item = self._by_id(floating_id)
+        anchor = self._by_id(anchor_id)
+        if item is None or anchor is None or anchor not in self.flow.items:
+            return ""
+        self._drop_floating(floating_id)
+        index = self.flow.items.index(anchor)
+        # 如果游离积木本来就挡在 anchor 后面，插进去不会有坏影响
+        self.flow.items.insert(index + 1, item)
+        name = self._label_of(item)[0]
+        anchor_name = self._label_of(anchor)[0]
+        # 位置也贴着 anchor 摆，别让它还漂在右上角
+        rect = self._rect_of(anchor_id)
+        pos = QPoint(int(rect.left()), int(rect.bottom()) + NODE_GAP)
+        self._positions[floating_id] = pos
+        item["_x"], item["_y"] = pos.x(), pos.y()
+        return f"「{name}」已接入流程，排在「{anchor_name}」后面"
+
+    def _node_near(self, pos: QPoint, margin: int = 18) -> str:
+        """点到节点**外面一点点**也算命中。
+
+        松手容错：拖线时鼠标经常停在节点边缘或刚出边界，严格的"点在矩形
+        内"会判成没命中，线就白画了。这里把矩形外扩 ``margin`` 像素再判，
+        优先取中心最近的，避免两个节点外扩区域重叠时选错。
+        """
+        point = QPointF(pos)
+        best = ""
+        best_dist = None
+        for item in self._all_nodes():
+            if item.get("kind") == "note":
+                continue
+            item_id = str(item.get("id") or "")
+            rect = self._rect_of(item_id).adjusted(-margin, -margin, margin, margin)
+            if not rect.contains(point):
+                continue
+            center = self._rect_of(item_id).center()
+            dist = (point - center).manhattanLength()
+            if best_dist is None or dist < best_dist:
+                best, best_dist = item_id, dist
+        return best
 
     def _hover_target_at(self, pos: QPoint) -> str:
         """鼠标所在的节点——**包括它上方的悬停小按钮区域**。
@@ -1633,19 +1727,29 @@ class FlowGraphView(QWidget):
             elif target == source:
                 self.message.emit("没连上：起点和终点是同一块积木", "warn")
             elif self.flow is not None:
-                # **统一：拖出点 → 入点 = 加一条连线。**
-                # 流程项、游离积木一视同仁——连线是独立数据（G6 模型），
-                # 加一条就是加一条，不改位置、不改顺序、不改流程成员。
+                # 拖出点 → 入点 = 加一条连线。连线是独立数据（G6 模型），
+                # 加线本身不动位置、不动顺序。
                 self._push_undo()
-                if not self.flow.add_edge(source, target):
+                added = self.flow.add_edge(source, target)
+                src_name = self._label_of(self._by_id(source) or {})[0]
+                dst_name = self._label_of(self._by_id(target) or {})[0]
+                if not added and not self.is_floating(source):
                     self._undo.pop()
                     self.message.emit("这两块积木已经连着", "info")
                 else:
+                    # **游离积木一旦连上流程里的积木，就自动接进流程**——
+                    # 连线这个动作本身就表达了"我要用它"。
+                    joined = ""
+                    if self.is_floating(source) and not self.is_floating(target):
+                        joined = self._join_floating(source, target)
+                    elif self.is_floating(target) and not self.is_floating(source):
+                        joined = self._join_floating(target, source)
                     self.update()
                     self.changed.emit()
-                    src_name = self._label_of(self._by_id(source) or {})[0]
-                    dst_name = self._label_of(self._by_id(target) or {})[0]
-                    self.message.emit(f"已连接「{src_name}」→「{dst_name}」", "ok")
+                    if joined:
+                        self.message.emit(joined, "ok")
+                    elif added:
+                        self.message.emit(f"已连接「{src_name}」→「{dst_name}」", "ok")
             self.update()
             return
         if self._drag_id:

@@ -3502,19 +3502,16 @@ def test_floating_blocks_can_be_connected() -> None:
             getattr(view, {"press": "mousePressEvent", "move": "mouseMoveEvent",
                            "release": "mouseReleaseEvent"}[kind])(ev)
 
-    # 游离 → 流程
+    # 游离 → 流程：连上就自动接入流程
     drag(free1, ids[0])
     assert (free1, ids[0]) in view._edges(), f"游离→流程没连上：{view._edges()}"
-    # 连线不该改变它是不是游离的
-    assert view.is_floating(free1), "连线不该把游离积木接进流程"
+    assert not view.is_floating(free1), "连通之后应自动接入流程"
+    assert free1 in _order(flow), "接入后应出现在流程项里"
 
-    # 流程 → 游离
+    # 流程 → 游离：同样自动接入
     drag(ids[-1], free2)
     assert (ids[-1], free2) in view._edges(), f"流程→游离没连上：{view._edges()}"
-
-    # 游离 → 游离
-    drag(free1, free2)
-    assert (free1, free2) in view._edges()
+    assert not view.is_floating(free2), "连通之后应自动接入流程"
 
 
 def test_floating_links_survive_attach() -> None:
@@ -3589,6 +3586,114 @@ def test_input_port_hit_range_is_generous() -> None:
         assert hit == (ids[0], "in"), f"偏移 ({dx},{dy}) 没命中：{hit}"
     # 太远不该命中
     assert view._port_hit(QPoint(port.x() + 45, port.y())) == ("", "")
+
+
+def test_graph_drag_release_does_not_crash() -> None:
+    """拖线松手不能抛异常。
+
+    用户报的是 AttributeError: 'FlowGraphView' object has no attribute
+    '_node_near'——松手目标判定要调它，但那个方法在某次回退里丢了。
+    崩在 mouseReleaseEvent 里，整条拖线链就断了，用户看到的是"拖不动"。
+    """
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+
+    _game, flow, view = _graph_fixture()
+    ids = _order(flow)
+    assert len(ids) >= 2
+
+    # 这些辅助方法必须都在
+    for name in ("_node_at", "_node_near", "_port_hit", "_edge_at",
+                 "_hover_target_at", "_port_tooltip"):
+        assert hasattr(view, name), f"缺方法 {name}"
+
+    def send(kind: str, pos: QPoint) -> None:
+        ev = QMouseEvent(
+            {"press": QMouseEvent.MouseButtonPress,
+             "move": QMouseEvent.MouseMove,
+             "release": QMouseEvent.MouseButtonRelease}[kind],
+            QPointF(pos), QPointF(view.mapToGlobal(pos)), Qt.LeftButton,
+            Qt.LeftButton if kind != "move" else Qt.NoButton, Qt.NoModifier)
+        getattr(view, {"press": "mousePressEvent", "move": "mouseMoveEvent",
+                       "release": "mouseReleaseEvent"}[kind])(ev)
+
+    # 从出点拖到节点外一点点松手（以前会炸在 _node_near）
+    start = view._port_out(ids[0]).toPoint()
+    near = view._rect_of(ids[1]).topLeft().toPoint() + QPoint(-6, -6)
+    send("press", start)
+    send("move", near)
+    send("release", near)   # 不抛异常即通过
+
+    # 拖到完全空白处也不该炸
+    send("press", view._port_out(ids[0]).toPoint())
+    send("move", QPoint(2000, 2000))
+    send("release", QPoint(2000, 2000))
+
+
+def test_branch_edges_start_from_两个分支点() -> None:
+    """分支的普通连线要从**两个出点**出发，不是从积木正中间。
+
+    用户："拖线是从积木正中间出来的不是从两个点出来的"。
+    """
+    from studio.model import Block, Flow, Game, Match, Step
+
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio.flowgraph import FlowGraphView
+
+    br = Step(name="分支", action="branch",
+              match=Match.from_dict({"by": "ocr", "text": "x"}))
+    br.then_steps = [Step(name="点", action="tap",
+                          match=Match.from_dict({"by": "ocr", "text": "x"}))]
+    br.else_steps = []
+    blocks = [Block(key="brk", label="分支积木", steps=[br]),
+              Block(key="n1", label="下一块", steps=[Step(name="s", action="press")])]
+    flow = Flow(key="m", items=[{"kind": "block", "block": "brk", "id": "b0"},
+                                {"kind": "block", "block": "n1", "id": "n1"}])
+    game = Game(key="gg", name="gg", blocks=blocks, flows=[flow])
+    view = FlowGraphView()
+    view.resize(800, 600)
+    view.bind(game, flow)
+    view.tidy_layout()
+
+    center = view._port_out("b0").toPoint()
+    ports = view._branch_ports("b0")
+    assert center not in [p.toPoint() for p in ports.values()], \
+        "分支的 _port_out 是中心点，连线不该用它"
+    # 两个点都在底边、左右分开
+    rect = view._rect_of("b0")
+    for name, p in ports.items():
+        assert p.y() == rect.bottom(), f"{name} 不在底边"
+    assert ports["then"].x() < ports["else"].x()
+
+
+def test_branch_port_tooltips() -> None:
+    """分支出点要有悬停提示，告诉用户哪个是命中、哪个是未命中。"""
+    from PySide6.QtCore import QPoint
+
+    from studio.model import Block, Match, Step
+
+    _game, flow, view = _graph_fixture()
+    br = Step(name="有亮亮吗", action="branch",
+              match=Match.from_dict({"by": "ocr", "text": "亮亮"}))
+    br.then_steps = [Step(name="点", action="tap",
+                          match=Match.from_dict({"by": "ocr", "text": "亮亮"}))]
+    br.else_steps = []
+    _game.blocks.append(Block(key="bry", label="有亮亮吗", steps=[br]))
+    free = view.add_block("bry", QPoint(450, 100))
+
+    ports = view._branch_ports(free)
+    view._mouse_pos = ports["then"].toPoint()
+    tip_then = view._port_tooltip(free, "out")
+    assert "命中" in tip_then, tip_then
+
+    view._mouse_pos = ports["else"].toPoint()
+    tip_else = view._port_tooltip(free, "out")
+    assert "未命中" in tip_else, tip_else
+
+    assert "入点" in view._port_tooltip(free, "in")
 
 
 def test_flow_page_has_both_views() -> None:
