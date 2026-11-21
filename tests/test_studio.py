@@ -2403,8 +2403,58 @@ def test_graph_floating_does_not_reach_flow_json() -> None:
     assert new_id in ws_text
 
 
-def test_graph_floating_attaches_when_dragged_onto_a_node() -> None:
-    """游离积木拖到流程节点上 → 接进流程，位置按压在对方哪一半决定。"""
+def test_graph_drag_never_changes_order_or_membership() -> None:
+    """拖动节点**只挪位置**：不改顺序、不改流程成员、不产生连线。
+
+    用户反复报过"拖一个积木放下就自动连线了一个积木"、"没连改什么顺序
+    加什么流程"。根子是我给拖动加了一堆"聪明"的副作用（按位置重排、
+    拖到谁身上就插到谁旁边）。拖动就是拖动。
+    """
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+
+    game, flow, view = _graph_fixture()
+    spare = [b.key for b in game.blocks
+             if not any(i.get("block") == b.key for i in flow.items)][:2]
+    for n, key in enumerate(spare):
+        flow.items.append({"kind": "block", "block": key, "disabled": False,
+                           "id": f"tail{n}"})
+    view.tidy_layout()
+    ids = _order(flow)
+    before_order = list(ids)
+    before_edges = list(view._edges())
+    before_floating = len(flow.floating)
+
+    def drag(src_id: str, to: QPoint) -> None:
+        start = view._rect_of(src_id).center().toPoint()
+        for kind, pos in (("press", start), ("move", to), ("release", to)):
+            ev = QMouseEvent(
+                {"press": QMouseEvent.MouseButtonPress,
+                 "move": QMouseEvent.MouseMove,
+                 "release": QMouseEvent.MouseButtonRelease}[kind],
+                QPointF(pos), QPointF(view.mapToGlobal(pos)), Qt.LeftButton,
+                Qt.LeftButton if kind != "move" else Qt.NoButton, Qt.NoModifier)
+            getattr(view, {"press": "mousePressEvent", "move": "mouseMoveEvent",
+                           "release": "mouseReleaseEvent"}[kind])(ev)
+
+    # A) 拖到空白处
+    drag(ids[1], QPoint(800, 700))
+    assert _order(flow) == before_order, "拖到空白处改了顺序"
+    assert view._edges() == before_edges, "拖到空白处改了连线"
+
+    # B) 拖到另一个节点**正中间**（叠上去也不该改顺序）
+    center = view._rect_of(ids[-1]).center().toPoint()
+    drag(ids[0], center)
+    assert _order(flow) == before_order, "叠到别的节点上就改顺序了"
+    assert view._edges() == before_edges, "叠到别的节点上就改了连线"
+    assert len(flow.floating) == before_floating, "拖动把节点变成游离积木了"
+
+    # 位置确实变了（说明拖动本身生效）
+    assert view._positions.get(ids[0]) is not None
+
+
+def test_graph_floating_attaches_via_menu_not_by_drag() -> None:
+    """游离积木靠**明确的动作**接进流程，不靠"拖到谁身上"这种隐式手势。"""
     from PySide6.QtCore import QPoint
 
     game, flow, view = _graph_fixture()
@@ -2414,16 +2464,21 @@ def test_graph_floating_attaches_when_dragged_onto_a_node() -> None:
     ids = _order(flow)
     new_id = view.add_block(target, QPoint(700, 700))
     assert view.is_floating(new_id)
-    assert new_id not in _order(flow)
 
-    # 把它挪到 ids[1] 的上半部 → 应该排到 ids[1] 前面
-    rect = view._rect_of(ids[1])
-    view._positions[new_id] = QPoint(int(rect.center().x()) - 100,
-                                     int(rect.top()) - 4)
-    assert view._reorder_by_overlap(new_id), "压到节点上应该接进流程"
-    assert not view.is_floating(new_id), "接进流程后不该还是游离的"
+    # 明确动作：接到流程末尾
+    assert view._attach_floating(new_id) is True
+    assert not view.is_floating(new_id)
+    assert _order(flow)[-1] == new_id, _order(flow)   # 接到末尾
+
+    # 明确动作：接到某个已有节点前面
+    item = view._by_id(new_id)
+    flow.items.remove(item)
+    flow.floating.append(item)
+    assert view.is_floating(new_id)
+    anchor = _order(flow)[1]
+    assert view._attach_floating(new_id, anchor) is True
     order = _order(flow)
-    assert order.index(new_id) == order.index(ids[1]) - 1, order
+    assert order.index(new_id) == order.index(anchor) - 1, order
 
 
 def test_graph_insert_at_position_creates_floating() -> None:
@@ -2451,19 +2506,34 @@ def test_graph_insert_at_position_creates_floating() -> None:
 
 
 def test_graph_drag_to_blank_keeps_order() -> None:
-    """拖到空白处只挪位置，不改执行顺序；拖到别的节点上才调顺序。"""
-    from PySide6.QtCore import QPoint
+    """拖到空白处只挪位置，不改执行顺序。
+
+    这条是老行为，保留断言防止回退（拖动现在**任何情况**都不改顺序，
+    更强的断言见 test_graph_drag_never_changes_order_or_membership）。
+    """
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
 
     _game, flow, view = _graph_fixture()
     ids = _order(flow)
     before = list(ids)
 
-    view._reorder_by_drop(ids[-1], QPoint(5000, 5000))
-    assert _order(flow) == before, "拖到空白处不该改顺序"
+    def drag(src_id: str, to: QPoint) -> None:
+        start = view._rect_of(src_id).center().toPoint()
+        for kind, pos in (("press", start), ("move", to), ("release", to)):
+            ev = QMouseEvent(
+                {"press": QMouseEvent.MouseButtonPress,
+                 "move": QMouseEvent.MouseMove,
+                 "release": QMouseEvent.MouseButtonRelease}[kind],
+                QPointF(pos), QPointF(view.mapToGlobal(pos)), Qt.LeftButton,
+                Qt.LeftButton if kind != "move" else Qt.NoButton, Qt.NoModifier)
+            getattr(view, {"press": "mousePressEvent", "move": "mouseMoveEvent",
+                           "release": "mouseReleaseEvent"}[kind])(ev)
 
-    rect = view._rect_of(ids[0])
-    view._reorder_by_drop(ids[-1], QPoint(int(rect.center().x()), int(rect.top()) + 5))
-    assert _order(flow)[0] == ids[-1], _order(flow)
+    drag(ids[-1], QPoint(5000, 5000))
+    assert _order(flow) == before, "拖到空白处不该改顺序"
+    drag(ids[-1], view._rect_of(ids[0]).topLeft().toPoint())
+    assert _order(flow) == before, "拖到别的节点上也不该改顺序"
 
 
 def test_graph_edit_keeps_selection_and_positions() -> None:
