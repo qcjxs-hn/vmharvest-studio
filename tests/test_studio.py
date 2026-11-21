@@ -2238,7 +2238,208 @@ def test_graph_edits_change_list_order() -> None:
     ids_now = [str(i.get("id")) for i in flow.items
                if i.get("kind", "block") in ("block", "fragment")]
     assert view._edges() == list(zip(ids_now, ids_now[1:])), view._edges()
-    """列表和图两种视图共存，读的是同一份数据。"""
+
+
+def _graph_fixture():
+    """图视图测试的公共准备：4 个节点竖排好。"""
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio.flowgraph import FlowGraphView
+
+    ws = demo_workspace()
+    game = ws.games[0]
+    flow = game.flows[0]
+    view = FlowGraphView()
+    view.resize(900, 800)
+    view.bind(game, flow)
+    view.tidy_layout()
+    return game, flow, view
+
+
+def _order(flow) -> list:
+    return [str(i.get("id")) for i in flow.items
+            if i.get("kind", "block") in ("block", "fragment")]
+
+
+def test_graph_brush_select_starts_on_blank() -> None:
+    """左键在空白处按下要开始框选。
+
+    以前这个分支写成 ``if self._brush_start is not None``——属性初始就是
+    None，永远进不去，所以框选根本起不来（矩形也画不出来）。
+    """
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+
+    _game, _flow, view = _graph_fixture()
+    ids = _order(_flow)
+    assert len(ids) >= 3
+
+    r0, r2 = view._rect_of(ids[0]), view._rect_of(ids[2])
+    start = QPoint(int(r0.left()) - 30, int(r0.top()) - 20)
+    assert view._node_at(start) == ""
+    end = QPoint(int(r2.right()) + 30, int(r2.bottom()) + 20)
+
+    def send(kind, pos):
+        ev = QMouseEvent(
+            {"press": QMouseEvent.MouseButtonPress,
+             "move": QMouseEvent.MouseMove,
+             "release": QMouseEvent.MouseButtonRelease}[kind],
+            QPointF(pos), QPointF(view.mapToGlobal(pos)), Qt.LeftButton,
+            Qt.LeftButton if kind != "move" else Qt.NoButton, Qt.NoModifier)
+        getattr(view, {"press": "mousePressEvent", "move": "mouseMoveEvent",
+                       "release": "mouseReleaseEvent"}[kind])(ev)
+
+    send("press", start)
+    assert view._brush_start is not None, "空白处按下没开始框选"
+    send("move", end)
+    send("release", end)
+    assert sorted(view.selection) == sorted(ids[:3]), view.selection
+
+
+def test_graph_edge_hit_and_delete() -> None:
+    """点连线能选中，Delete 能删掉它（= 让两端不再相邻）。
+
+    以前 ``_edge_at`` 按直线插值算命中，实际画的却是竖直贝塞尔，
+    点在线中间也选不中；选中后 Delete 也没有处理分支。
+    """
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent
+
+    _game, flow, view = _graph_fixture()
+    ids = _order(flow)
+    src, dst = ids[0], ids[1]
+    mid = view._link_path(view._port_out(src), view._port_in(dst)).pointAtPercent(0.5).toPoint()
+    assert view._edge_at(mid) == (src, dst), view._edge_at(mid)
+
+    view._selected_edge = (src, dst)
+    view.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Delete, Qt.NoModifier))
+    assert _order(flow)[:2] != [src, dst], "Delete 没删掉选中的连线"
+    assert view._selected_edge is None
+
+
+def test_graph_hover_mini_buttons_clickable() -> None:
+    """悬停小按钮画在节点外面，鼠标移上去不能"当场消失"。"""
+    _game, _flow, view = _graph_fixture()
+    node = _order(_flow)[1]
+    box = view._mini_rects(view._rect_of(node))["edit"]
+    center = box.center().toPoint()
+
+    assert not view._rect_of(node).contains(box.center()), "小按钮应该在节点外"
+    assert view._mini_at(center) == (node, "edit"), view._mini_at(center)
+    assert view._hover_target_at(center) == node, "鼠标在按钮上时 hover 断了"
+
+    got = []
+    view.nodeDoubleClicked.connect(got.append)
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+
+    for kind in (QMouseEvent.MouseButtonPress, QMouseEvent.MouseButtonRelease):
+        ev = QMouseEvent(kind, QPointF(center), QPointF(view.mapToGlobal(center)),
+                         Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+        if kind == QMouseEvent.MouseButtonPress:
+            view.mousePressEvent(ev)
+        else:
+            view.mouseReleaseEvent(ev)
+    assert got == [node], got
+
+
+def test_graph_drop_from_library_uses_shared_mime() -> None:
+    """积木库拖进图里要真的能落。
+
+    ``flowcanvas`` 发的 MIME 是 ``application/x-studio-block``、载荷是 JSON；
+    图视图曾经按 ``application/x-vmharvest-block`` 找，永远收不到。
+    """
+    import json as _json
+
+    from PySide6.QtCore import QMimeData, QPointF, Qt
+    from PySide6.QtGui import QDropEvent
+
+    from studio.flowcanvas import MIME_BLOCK
+
+    game, flow, view = _graph_fixture()
+    target = next((b.key for b in game.blocks
+                   if not any(i.get("block") == b.key for i in flow.items)), None)
+    assert target, "演示数据里得有一块还没进流程的积木"
+
+    before = len(_order(flow))
+    mime = QMimeData()
+    mime.setData(MIME_BLOCK, _json.dumps({"kind": "new", "block": target}).encode())
+    view.dropEvent(QDropEvent(QPointF(300, 500), Qt.CopyAction, mime,
+                              Qt.LeftButton, Qt.NoModifier))
+    assert len(_order(flow)) == before + 1, "拖放没插入"
+
+
+def test_graph_insert_at_position_not_append() -> None:
+    """右键"在此插入积木"要插到点击的位置，不是永远追加到末尾。"""
+    from PySide6.QtCore import QPoint
+
+    game, flow, view = _graph_fixture()
+    ids = _order(flow)
+    target = next((b.key for b in game.blocks
+                   if not any(i.get("block") == b.key for i in flow.items)), None)
+    assert target
+
+    rect = view._rect_of(ids[1])
+    new_id = view.add_block(target, QPoint(int(rect.center().x()), int(rect.top()) + 5))
+    order = _order(flow)
+    assert order.index(new_id) < order.index(ids[1]), \
+        f"应插在 {ids[1]} 前面，实际 {order}"
+    # 落点坐标也要用上，不能跑到很远的默认位置
+    assert abs(view._pos_of(new_id).y() - rect.top()) < 100, view._pos_of(new_id)
+
+
+def test_graph_drag_to_blank_keeps_order() -> None:
+    """拖到空白处只挪位置，不改执行顺序；拖到别的节点上才调顺序。"""
+    from PySide6.QtCore import QPoint
+
+    _game, flow, view = _graph_fixture()
+    ids = _order(flow)
+    before = list(ids)
+
+    view._reorder_by_drop(ids[-1], QPoint(5000, 5000))
+    assert _order(flow) == before, "拖到空白处不该改顺序"
+
+    rect = view._rect_of(ids[0])
+    view._reorder_by_drop(ids[-1], QPoint(int(rect.center().x()), int(rect.top()) + 5))
+    assert _order(flow)[0] == ids[-1], _order(flow)
+
+
+def test_graph_edit_keeps_selection_and_positions() -> None:
+    """在图里操作之后，选中状态和摆好的位置不能被清掉。
+
+    以前 ``graph.changed`` 直接接 ``_on_changed → _refresh_canvas``，
+    每次动作都 ``bind()`` 两个视图，选中丢了、平移归零、刚拖的节点
+    跳回原位——表现就是"一操作就跳"。
+    """
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio.page_flows import FlowPage
+
+    ws = demo_workspace()
+    page = FlowPage()
+    page.bind(ws.games[0])
+    view = page.graph
+    assert view._items(), "流程里应该有积木"
+
+    ids = [str(i.get("id")) for i in view._items()]
+    view.selection = [ids[0], ids[1]] if len(ids) > 1 else [ids[0]]
+    picked = list(view.selection)
+    view._pan = QPoint(-40, -20)
+    view._positions[ids[-1]] = QPoint(400, 300)
+
+    view.toggle_disabled()          # 触发 changed
+
+    assert view.selection == picked, "选中被清掉了"
+    assert view._pan == QPoint(-40, -20), "平移被重置了"
+    assert view._pos_of(ids[-1]) == QPoint(400, 300), "节点位置被重置了"
+
+
+def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
 

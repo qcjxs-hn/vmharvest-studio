@@ -172,8 +172,11 @@ class FlowPage(QWidget):
         self.graph_scroll.setWidgetResizable(True)
         self.graph_scroll.setFrameShape(QFrame.NoFrame)
         self.graph = FlowGraphView()
-        self.graph.changed.connect(self._on_changed)
-        self.graph.nodeDoubleClicked.connect(self.editBlock.emit)
+        # 图里改的是同一份 Flow.items，列表已经"就是"最新数据，不用重建。
+        # 之前接 _on_changed → 每次在图里拖一下/按一下方向键都会 bind()
+        # 两个视图，把选中状态、平移、刚摆好的位置全清掉。
+        self.graph.changed.connect(self._on_graph_changed)
+        self.graph.nodeDoubleClicked.connect(self._edit_graph_node)
         # 图视图里双击空白 / 右键「在此插入积木」→ 打开积木库挑一块
         self.graph.requestAddBlock.connect(self._insert_block_at)
         self.graph_scroll.setWidget(self.graph)
@@ -392,6 +395,27 @@ class FlowPage(QWidget):
         self._refresh_canvas()
         self.flowChanged.emit()
 
+    def _on_graph_changed(self) -> None:
+        """图里改了数据：只同步列表的显示和右栏统计，**不重建图自己**。
+
+        数据是同一份 ``Flow.items``，图已经把改动写进去了；这里再
+        ``graph.bind()`` 只会把选中/平移/位置清掉，看起来像"一操作就跳"。
+        """
+        if self.game is None:
+            return
+        flow = self.current_flow()
+        # 列表那边要跟着变：它读的也是同一份 items，重绑一次只是刷新显示
+        self.canvas.bind(self.game, flow)
+        if flow is not None:
+            count = len([i for i in flow.items if i.get("kind", "block") == "block"])
+            self.pill_count.setText(f"{count} 块积木")
+            shots = self.game.shots_of_flow(flow)
+            self.pill_shots.setText(f"{len(shots)} 张图")
+            self.pill_shots.set_color("#22C55E" if shots else "#F59E0B")
+        self.graph.refresh_size()
+        self._render_right()
+        self.flowChanged.emit()
+
     def _switch_flow(self, key: str) -> None:
         if self.game is None:
             return
@@ -520,6 +544,21 @@ class FlowPage(QWidget):
         self.flowChanged.emit()
         self.notify.emit(f"已复制为「{clone.label}」", "ok")
 
+    def _edit_graph_node(self, item_id: str) -> None:
+        """图视图双击节点 → 跟列表视图双击卡片走同一条编辑路径。
+
+        列表视图双击打开的是 ``FlowItemDialog``（改这一项在本流程里的参数：
+        名字 / 产出图 / 等待 / 找不到策略…），不是积木编辑器。
+        图视图原来把 item id 直接丢给 ``editBlock``，那个信号要的是**积木 key**，
+        于是报「流程里引用了不存在的积木：<item id>」。
+        这里转交给画布的同名处理器，保证两边行为一致。
+        """
+        self.canvas._on_edit_request(item_id)
+        # 编辑对话框可能改了 label / 停用状态，图上的节点要重画；
+        # 用 _on_graph_changed 而不是 _refresh_canvas——后者会 bind()，
+        # 把用户在图里的选中和摆位清掉。
+        self._on_graph_changed()
+
     def _insert_block_at(self, where: dict) -> None:
         """图视图里双击空白 / 右键插入 → 挑一块积木放到那个位置。"""
         from PySide6.QtCore import QPoint
@@ -527,16 +566,19 @@ class FlowPage(QWidget):
         if self.game is None or not self.game.blocks:
             self.notify.emit("积木库是空的，先去左边「装通用积木」", "warn")
             return
-        names = [f"{b.label}（{b.key}）" for b in self.game.blocks]
-        choice, ok = QInputDialog.getItem(self, "在图上插入积木", "选一块：",
-                                          names, 0, False)
+        keys = [b.key for b in self.game.blocks]
+        labels = [f"{b.label}  ({b.key})" for b in self.game.blocks]
+        choice, ok = QInputDialog.getItem(
+            self, "在图上插入积木", "选一块（点一下就插入）：", labels, 0, False)
         if not ok or not choice:
             return
-        index = names.index(choice)
+        index = labels.index(choice)
         pos = QPoint(int(where.get("x", 40)), int(where.get("y", 30)))
-        self.graph.add_block(self.game.blocks[index].key, pos)
+        # add_block 自己会 emit changed → _on_graph_changed 负责同步列表和统计，
+        # 这里再 emit 一次 flowChanged 是重复刷
+        self.graph.add_block(keys[index], pos)
+        self.graph.refresh_size()
         self.library.bind(self.game)
-        self.flowChanged.emit()
         self.notify.emit(f"已插入「{self.game.blocks[index].label}」", "ok")
 
     def insert_fragment(self) -> None:

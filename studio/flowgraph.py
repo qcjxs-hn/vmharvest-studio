@@ -29,6 +29,7 @@ from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QPainter,
                            QPainterPath, QPen, QPolygonF)
 from PySide6.QtWidgets import QMenu, QSizePolicy, QWidget
 
+from .flowcanvas import MIME_BLOCK
 from .model import Flow, Game
 
 NODE_W = 200
@@ -79,8 +80,11 @@ class FlowGraphView(QWidget):
         # 连线拖拽
         self._link_from = ""
         self._link_to: QPointF | None = None
+        # 选中的连线 (from, to)；None 表示没选中线
+        self._selected_edge: tuple[str, str] | None = None
         # 悬停
         self._hover_id = ""
+        self._mouse_pos = QPoint()
         # 剪贴板（跨流程/跨游戏）
         self._clipboard: list[dict] = []
         # 撤销栈：存整份 items 的深拷贝
@@ -107,6 +111,7 @@ class FlowGraphView(QWidget):
         self._drag_id = ""
         self._link_from = ""
         self._hover_id = ""
+        self._selected_edge = None
         self._pan = QPoint(0, 0)
         if flow is not None:
             for item in self._items():
@@ -219,13 +224,32 @@ class FlowGraphView(QWidget):
     # ------------------------------------------------------------------
     # 编辑
     # ------------------------------------------------------------------
-    def add_block(self, block_key: str, at: QPoint | None = None) -> str:
+    def add_block(self, block_key: str, at: QPoint | None = None,
+                  near: str = "") -> str:
+        """插入一块积木。
+
+        ``near`` 给了就把新积木插到那个节点**后面**（"在它这里插入"）；
+        不给且有落点坐标时，按落点的纵向位置插进对应的顺序里——
+        以前一律追加到末尾，用户在图中间右键插入，结果跑到最后去了。
+        """
         if self.flow is None:
             return ""
         self._push_undo()
         item_id = uuid.uuid4().hex[:10]
         item = {"kind": "block", "block": block_key, "disabled": False, "id": item_id}
-        self.flow.items.append(item)
+        insert_at = len(self.flow.items)
+        anchor_id = near or (self._nearest_node_by_y(at) if at is not None else "")
+        anchor = self._by_id(anchor_id) if anchor_id else None
+        if anchor is not None and anchor in self.flow.items:
+            insert_at = self.flow.items.index(anchor)
+            if at is not None:
+                # 落点在节点下半部 → 插到它后面
+                rect = self._rect_of(str(anchor.get("id") or ""))
+                if at.y() > (rect.top() - self._pan.y()) + rect.height() / 2:
+                    insert_at += 1
+            else:
+                insert_at += 1
+        self.flow.items.insert(insert_at, item)
         pos = self._snap(at) if at is not None else QPoint(
             MARGIN_X, MARGIN_Y + len(self._items()) * (NODE_H + NODE_GAP))
         self._positions[item_id] = pos
@@ -235,6 +259,18 @@ class FlowGraphView(QWidget):
         self.selectionChanged.emit(list(self.selection))
         self.changed.emit()
         return item_id
+
+    def _nearest_node_by_y(self, at: QPoint) -> str:
+        """找落点附近最近的那个节点（按纵向距离），用来决定插到哪。"""
+        best = ""
+        best_dist = None
+        for item, rect in self._node_rects():
+            center = rect.center()
+            dist = abs(center.y() - at.y())
+            if rect.left() - 200 <= at.x() <= rect.right() + 200:
+                if best_dist is None or dist < best_dist:
+                    best, best_dist = str(item.get("id") or ""), dist
+        return best
 
     def add_note(self, text: str = "备注", at: QPoint | None = None) -> str:
         if self.flow is None:
@@ -464,18 +500,56 @@ class FlowGraphView(QWidget):
             else:
                 self._paint_node(painter, item, rect, index)
 
+        # 框选矩形（最后画，压在最上面）
+        if self._brush_start is not None and self._brush_current is not None:
+            box = QRectF(QPointF(self._brush_start),
+                         QPointF(self._brush_current)).normalized()
+            fill = QColor("#7B61FF")
+            fill.setAlpha(38)
+            painter.setPen(QPen(QColor("#7B61FF"), 1.4, Qt.DashLine))
+            painter.setBrush(QBrush(fill))
+            painter.drawRect(box)
+            painter.setBrush(Qt.NoBrush)
+
     def _link_path(self, start: QPointF, end: QPointF) -> QPainterPath:
+        """从出点竖直落下、从入点竖直接入的三次贝塞尔。
+
+        控制点都取各自端点的 x，保证"出门竖直、进屋竖直"。
+        两端横向错得远、纵向又错得少时，纯竖直控制点会把线拉成又宽又扁的
+        S 形，贴着两个节点的**侧边**走、甚至压到边框上。这时把纵向控制
+        距离拉长（至少到两节点间距的一半），曲线就会绕到节点外面去，
+        不会刮到边框。
+
+        纵向几乎齐平时（并排两个节点），中点本来就是横着走的，
+        得给控制点一个最小竖直偏移，否则退化成一条斜线穿过节点。
+        """
         path = QPainterPath(start)
-        mid = (start.y() + end.y()) / 2
-        path.cubicTo(QPointF(start.x(), mid), QPointF(end.x(), mid), end)
+        dy = end.y() - start.y()
+        dx = abs(end.x() - start.x())
+        if abs(dy) >= 24:
+            mid = (start.y() + end.y()) / 2
+            if dx > dy * 1.6:
+                # 横向远大于纵向：把控制点往外拉，让线绕开节点侧边
+                reach = max(abs(dy) / 2, NODE_GAP)
+                c1 = QPointF(start.x(), start.y() + reach)
+                c2 = QPointF(end.x(), end.y() - reach)
+            else:
+                c1 = QPointF(start.x(), mid)
+                c2 = QPointF(end.x(), mid)
+        else:
+            drop = 40.0
+            c1 = QPointF(start.x(), start.y() + drop)
+            c2 = QPointF(end.x(), end.y() - drop)
+        path.cubicTo(c1, c2, end)
         return path
 
     def _paint_edge(self, painter: QPainter, src: str, dst: str) -> None:
         start = self._port_out(src)
         end = self._port_in(dst)
-        color = QColor("#46557A")
+        selected = self._selected_edge == (src, dst)
+        color = QColor("#7B61FF") if selected else QColor("#46557A")
         pen = QPen(color)
-        pen.setWidthF(1.8)
+        pen.setWidthF(3.2 if selected else 1.8)
         pen.setCapStyle(Qt.RoundCap)
         painter.setPen(pen)
         painter.setBrush(Qt.NoBrush)
@@ -483,6 +557,11 @@ class FlowGraphView(QWidget):
         self._draw_arrow(painter, end, color)
 
     def _draw_arrow(self, painter: QPainter, tip: QPointF, color: QColor) -> None:
+        """箭头扎进入点：三角形尖端落在 ``tip``，底边在它**上方**。
+
+        入点都在节点顶边上，线从上方下来扎进去，所以底边在上面。
+        原来把三角形画成"底边在 tip、尖朝上"，看起来像从节点里往外飞。
+        """
         size = 7.0
         head = QPolygonF([QPointF(tip.x(), tip.y()),
                           QPointF(tip.x() - size * 0.62, tip.y() - size),
@@ -653,15 +732,16 @@ class FlowGraphView(QWidget):
     # 交互
     # ------------------------------------------------------------------
     def _mini_at(self, pos: QPoint) -> tuple[str, str]:
-        """命中了哪个节点的哪个小按钮。"""
-        if not self._hover_id:
-            return "", ""
-        item = self._by_id(self._hover_id)
-        if item is None or item.get("kind") == "note":
-            return "", ""
-        for name, box in self._mini_rects(self._rect_of(self._hover_id)).items():
-            if box.contains(QPointF(pos)):
-                return self._hover_id, name
+        """命中了哪个节点的哪个小按钮。
+
+        不能只查 ``_hover_id``：鼠标第一次进到按钮上时 hover 状态可能还没更新，
+        直接按坐标把所有节点的小按钮区域扫一遍更可靠。
+        """
+        for item in self._items():
+            node_id = str(item.get("id") or "")
+            for name, box in self._mini_rects(self._rect_of(node_id)).items():
+                if box.contains(QPointF(pos)):
+                    return node_id, name
         return "", ""
 
     def _port_hit(self, pos: QPoint) -> tuple[str, str]:
@@ -678,6 +758,72 @@ class FlowGraphView(QWidget):
                 return item_id, "in"
         return "", ""
 
+    def _edge_at(self, pos: QPoint) -> tuple[str, str] | None:
+        """点到某条连线了吗。返回 ``(from, to)``。
+
+        采样点必须和 ``_link_path`` 画的是同一条曲线（竖直三次贝塞尔），
+        以前按直线插值算，点和线画的位置对不上，点不准。
+        """
+        point = QPointF(pos)
+        for src, dst in self._edges():
+            path = self._link_path(self._port_out(src), self._port_in(dst))
+            for step in range(1, 25):
+                p = path.pointAtPercent(step / 24)
+                if (point - p).manhattanLength() < 9:
+                    return (src, dst)
+        return None
+
+    def delete_selected_edge(self) -> bool:
+        """删掉当前选中的连线 = 让两端不再相邻。"""
+        edge = self._selected_edge
+        if edge is None or self.flow is None:
+            return False
+        src, dst = edge
+        src_item = self._by_id(src)
+        dst_item = self._by_id(dst)
+        if src_item is None or dst_item is None:
+            self._selected_edge = None
+            return False
+        self._push_undo()
+        # 把 dst 挪到 src 前面：src 和 dst 就不相邻了（等于剪断这条线）
+        self.flow.items.remove(dst_item)
+        index = self.flow.items.index(src_item)
+        self.flow.items.insert(index, dst_item)
+        self._selected_edge = None
+        self.update()
+        self.changed.emit()
+        return True
+
+    def detach_after(self, item_id: str) -> None:
+        """断开这个节点**之后**的连线：把它挪到列表末尾，后面就没邻居了。
+
+        连线就是列表相邻关系，所以"删掉一条 A→B 的线"= 让 A 和 B 不相邻。
+        最直观的做法是把 A 挪到末尾（它后面就没有连线了）。
+        """
+        if self.flow is None:
+            return
+        item = self._by_id(item_id)
+        if item is None or item not in self.flow.items:
+            return
+        self._push_undo()
+        self.flow.items.remove(item)
+        self.flow.items.append(item)
+        self.update()
+        self.changed.emit()
+
+    def detach_before(self, item_id: str) -> None:
+        """断开这个节点**之前**的连线：把它挪到列表最前面。"""
+        if self.flow is None:
+            return
+        item = self._by_id(item_id)
+        if item is None or item not in self.flow.items:
+            return
+        self._push_undo()
+        self.flow.items.remove(item)
+        self.flow.items.insert(0, item)
+        self.update()
+        self.changed.emit()
+
     def mousePressEvent(self, event) -> None:  # noqa: N802
         pos = event.position().toPoint()
         if event.button() == Qt.LeftButton:
@@ -690,6 +836,15 @@ class FlowGraphView(QWidget):
                     self.selection = [node_id]
                     self.delete_selection()
                 return
+            # 点到连线 → 选中这条线（Delete 可删）
+            edge = self._edge_at(pos)
+            if edge is not None:
+                self._selected_edge = edge
+                self.selection = []
+                self.selectionChanged.emit([])
+                self.update()
+                return
+            self._selected_edge = None
             # 接点 → 拖连线
             port_id, side = self._port_hit(pos)
             if port_id and side == "out":
@@ -723,17 +878,20 @@ class FlowGraphView(QWidget):
                 self.update()
                 self.selectionChanged.emit(list(self.selection))
                 return
-            # 空白处 → 框选
+        if event.button() == Qt.MiddleButton:
+            self._pan_start = (pos, QPoint(self._pan))
+            self.setCursor(Qt.ClosedHandCursor)
+            return
+        if event.button() == Qt.LeftButton:
+            # 左键点到空白 → 开始框选
+            self._selected_edge = None
             self._brush_start = pos
+            self._brush_current = pos
             self._brush_add = bool(event.modifiers() & Qt.ControlModifier)
             if not self._brush_add:
                 self.selection = []
                 self.selectionChanged.emit([])
             self.update()
-            return
-        if event.button() == Qt.MiddleButton:
-            self._pan_start = (pos, QPoint(self._pan))
-            self.setCursor(Qt.ClosedHandCursor)
             return
         super().mousePressEvent(event)
 
@@ -755,7 +913,7 @@ class FlowGraphView(QWidget):
                     item["_x"], item["_y"] = target.x(), target.y()
             self.update()
             return
-        if getattr(self, "_pan_start", None) is not None:
+        if self._pan_start is not None:
             origin, pan0 = self._pan_start
             self._pan = pan0 + (pos - origin)
             self.update()
@@ -764,10 +922,9 @@ class FlowGraphView(QWidget):
             self._brush_current = pos
             self.update()
             return
-        # 悬停
-        hover_id, _btn = self._mini_at(pos)
-        if not hover_id:
-            hover_id = self._node_at(pos)
+        # 悬停：先把鼠标位置记下来，小按钮和节点都按它判断
+        self._mouse_pos = pos
+        hover_id = self._hover_target_at(pos)
         if hover_id != self._hover_id:
             self._hover_id = hover_id
             self.update()
@@ -778,6 +935,23 @@ class FlowGraphView(QWidget):
         else:
             self.setCursor(Qt.ArrowCursor)
         super().mouseMoveEvent(event)
+
+    def _hover_target_at(self, pos: QPoint) -> str:
+        """鼠标所在的节点——**包括它上方的悬停小按钮区域**。
+
+        小按钮画在节点外面（``rect.top() - 26``），如果只认节点矩形，
+        鼠标一移到按钮上 hover 就断了，按钮当场消失，永远点不到。
+        """
+        item_id = self._node_at(pos)
+        if item_id:
+            return item_id
+        for item in self._items():
+            node_id = str(item.get("id") or "")
+            rect = self._rect_of(node_id)
+            zone = QRectF(rect.left(), rect.top() - MINI - 8, rect.width(), MINI + 10)
+            if zone.contains(QPointF(pos)):
+                return node_id
+        return ""
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         pos = event.position().toPoint()
@@ -804,7 +978,9 @@ class FlowGraphView(QWidget):
             self.setCursor(Qt.ArrowCursor)
             return
         if self._brush_start is not None:
-            current = getattr(self, "_brush_current", self._brush_start)
+            # 一次都没移动过时 _brush_current 是 None；getattr 的默认值
+            # 在这种情况下不生效（属性存在、值是 None），会炸 QPointF(None)
+            current = self._brush_current if self._brush_current is not None else pos
             box = QRectF(QPointF(self._brush_start), QPointF(current)).normalized()
             picked = [str(i.get("id") or "") for i, rect in self._node_rects()
                       if box.intersects(rect)]
@@ -836,7 +1012,10 @@ class FlowGraphView(QWidget):
         key = event.key()
         ctrl = bool(event.modifiers() & Qt.ControlModifier)
         if key in (Qt.Key_Delete, Qt.Key_Backspace):
-            self.delete_selection()
+            if self._selected_edge is not None:
+                self.delete_selected_edge()
+            else:
+                self.delete_selection()
         elif ctrl and key == Qt.Key_A:
             self.selection = [str(i.get("id") or "") for i in self._items()]
             self.selectionChanged.emit(list(self.selection))
@@ -936,10 +1115,16 @@ class FlowGraphView(QWidget):
             return
         rect = self._rect_of(target)
         after = drop_pos.y() > rect.center().y()
-        self._push_undo()
+        old = self.flow.items.index(item)
         self.flow.items.remove(item)
         index = self.flow.items.index(target_item)
-        self.flow.items.insert(index + (1 if after else 0), item)
+        new = index + (1 if after else 0)
+        if new == old:
+            # 顺序没变，别压撤销栈（否则一次次拖拽把栈塞满，撤销要按很多下）
+            self.flow.items.insert(old, item)
+            return
+        self._push_undo()
+        self.flow.items.insert(new, item)
         self.changed.emit()
 
     def _select_all(self) -> None:
@@ -967,34 +1152,61 @@ class FlowGraphView(QWidget):
 
     # --- 拖放 ---------------------------------------------------------
     def dragEnterEvent(self, event) -> None:  # noqa: N802
-        if event.mimeData().hasFormat("application/x-vmharvest-block"):
+        if event.mimeData().hasFormat(MIME_BLOCK):
             event.acceptProposedAction()
             return
         super().dragEnterEvent(event)
 
     def dragMoveEvent(self, event) -> None:  # noqa: N802
-        if event.mimeData().hasFormat("application/x-vmharvest-block"):
+        if event.mimeData().hasFormat(MIME_BLOCK):
             event.acceptProposedAction()
             return
         super().dragMoveEvent(event)
 
     def dropEvent(self, event) -> None:  # noqa: N802
-        if not event.mimeData().hasFormat("application/x-vmharvest-block"):
+        if not event.mimeData().hasFormat(MIME_BLOCK) or self.flow is None:
             super().dropEvent(event)
             return
-        data = bytes(event.mimeData().data("application/x-vmharvest-block")).decode("utf-8", "replace")
-        if data:
-            pos = event.position().toPoint()
-            self.add_block(data.strip(), QPoint(pos.x() - self._pan.x(),
-                                                pos.y() - self._pan.y()))
+        import json
+
+        try:
+            payload = json.loads(
+                bytes(event.mimeData().data(MIME_BLOCK)).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            super().dropEvent(event)
+            return
+        block_key = str(payload.get("block") or "")
+        if not block_key:
+            super().dropEvent(event)
+            return
+        pos = event.position().toPoint()
+        # _rect_of 已经含 _pan；这里传给 add_block 的是**画布坐标**，
+        # 要减掉平移量，否则平移过之后落点会偏。
+        self.add_block(block_key, QPoint(pos.x() - self._pan.x(),
+                                         pos.y() - self._pan.y()))
+        self.refresh_size()
         event.acceptProposedAction()
 
     def wheelEvent(self, event) -> None:  # noqa: N802
-        # 滚轮平移画布（纵向），Ctrl+滚轮缩放留给以后；先保证能滚
-        delta = event.angleDelta().y()
-        self._pan += QPoint(0, -delta // 2)
+        """交给外面的 QScrollArea 滚。
+
+        原来自己维护 ``_pan`` 累加，滚几下坐标就跑到很远，
+        节点跑出可视区再也滚不回来（没有任何边界）。这里交还事件，
+        让滚动区按内容高度正常滚；画布高度由内容算出来（见 _content_height）。
+        """
+        event.ignore()
+
+    def _content_height(self) -> int:
+        """所有节点下边界 + 余量，给外层滚动区定高度。"""
+        bottom = MARGIN_Y
+        for item in self._all_nodes():
+            bottom = max(bottom, int(self._rect_of(str(item.get("id") or "")).bottom()))
+        return max(320, bottom + MARGIN_Y + 40)
+
+    def refresh_size(self) -> None:
+        """内容变化后调整自身高度，让滚动区知道要滚多远。"""
+        self.setMinimumHeight(self._content_height())
         self.update()
-        event.accept()
 
 
 def _elide(painter: QPainter, text: str, width: float) -> str:
