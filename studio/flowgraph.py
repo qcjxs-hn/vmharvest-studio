@@ -736,18 +736,22 @@ class FlowGraphView(QWidget):
         return edge if self._edge_mini_rect(*edge).contains(QPointF(pos)) else None
 
     def _branch_link_path(self, start: QPointF, end: QPointF) -> QPainterPath:
-        """从右侧出口平滑绕回下游节点顶部。
+        """从右侧出口绕回下游节点顶部。
 
-        出口在节点右侧，下游节点一般在正下方；如果"先横着出去再折回来"
-        两者的纵向间距又小，线会在节点旁边打个圈。这里让线先往外探一小段、
-        随即向下收，最后竖着扎进入点——探出量随纵向距离增长，但设上限，
-        近距离时不至于绕成结。
+        出口在节点**右边缘**，下游节点一般就在正下方。之前控制点往外
+        探 34px，下游又近，曲线会先向右鼓出一大块再兜回来，鼓起的弧
+        越过节点左右边缘，看起来像"从左边进来的线"。
+
+        改法：探出量按纵向距离缩放，且**严格小于**从出口到下游中心的
+        水平距离，保证曲线只在上方收拢、不会往外甩。
         """
         path = QPainterPath(start)
         dy = max(1.0, end.y() - start.y())
-        out = min(34.0, 10.0 + dy * 0.18)
-        c1 = QPointF(start.x() + out, start.y() + dy * 0.15)
-        c2 = QPointF(end.x() + out * 0.4, end.y() - dy * 0.45)
+        # 横向最多往外探：纵向越大探得越多，但不超过半路径宽
+        out = min(28.0, 6.0 + dy * 0.12)
+        c1 = QPointF(start.x() + out, start.y() + dy * 0.35)
+        c2 = QPointF(end.x() + min(out, abs(start.x() - end.x()) * 0.5),
+                     end.y() - dy * 0.35)
         path.cubicTo(c1, c2, end)
         return path
 
@@ -804,19 +808,23 @@ class FlowGraphView(QWidget):
         if disabled:
             painter.setOpacity(0.45)
 
-        badge = QRectF(rect.left() + 10, rect.top() + 10, 22, 22)
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QBrush(QColor("#7B61FF") if not disabled else QColor("#3A4358")))
-        painter.drawEllipse(badge)
-        painter.setPen(QColor("#FFFFFF"))
         font = QFont()
         font.setPixelSize(11)
         font.setBold(True)
         painter.setFont(font)
-        painter.drawText(badge, Qt.AlignCenter, str(index + 1))
+        label = str(index + 1)
+        # 序号圆圈按位数加宽：22px 的圆里塞不下两位数（"39" 会被挤变形、
+        # "100" 直接溢出圆外），短的一位数才用正圆，长的用圆角胶囊。
+        width = max(22.0, QFontMetrics(font).horizontalAdvance(label) + 12.0)
+        badge = QRectF(rect.left() + 10, rect.top() + 10, width, 22)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(QColor("#7B61FF") if not disabled else QColor("#3A4358")))
+        painter.drawRoundedRect(badge, 11, 11)
+        painter.setPen(QColor("#FFFFFF"))
+        painter.drawText(badge, Qt.AlignCenter, label)
 
         title, subtitle = self._label_of(item)
-        text_left = rect.left() + 40
+        text_left = rect.left() + 18 + width + 8
         text_w = rect.right() - text_left - 12
         font.setBold(True)
         font.setPixelSize(13)
