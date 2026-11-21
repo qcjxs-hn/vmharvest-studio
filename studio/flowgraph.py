@@ -107,16 +107,76 @@ class FlowGraphView(QWidget):
         return ""
 
     def _label_of(self, item: dict) -> tuple[str, str]:
-        """节点的主标题与副标题。"""
+        """节点的主标题与副标题。
+
+        **只用给人看的名字，不露内部 key**（``ocr_click`` / ``input_by_ocr``
+        这种是积木库里查定义用的标识，画在图上没有意义）。
+
+        标题优先级：
+          1. 流程项自己的 ``label``（同一积木在本流程里可以有不同叫法）
+          2. 积木的 ``label``（积木编辑器里改的名字）
+
+        副标题用**展开后的真实步骤**，不是积木模板里的原始文字。
+        模板里写的是「点背包」，实际这一步可能是「点击短信登录」——
+        直接显示模板文字会让人以为推错了。
+        """
         kind = item.get("kind", "block")
         if kind == "fragment":
             return f"@{item.get('block') or '（片段）'}", "片段"
         key = str(item.get("block") or "")
         block = self.game.block_by_key(key) if self.game is not None else None
+
+        own = str(item.get("label") or "").strip()
         if block is None:
-            return key or "（空）", "积木不存在"
-        steps = len(block.steps)
-        return block.label or key, f"{key} · {steps} 步"
+            return own or key or "（空）", "积木不存在"
+
+        title = own or (block.label or "").strip() or key
+        return title, self._subtitle(item, block)
+
+    def _subtitle(self, item: dict, block) -> str:
+        """副标题：这一步实际做什么。"""
+        names = self._real_step_names(item, block)
+        if not names:
+            return f"{len(block.steps)} 步"
+        if len(names) <= 2:
+            return " → ".join(names)
+        return f"{' → '.join(names[:2])} 等 {len(names)} 步"
+
+    def _real_step_names(self, item: dict, block) -> list[str]:
+        """取这块积木**在本流程里实际会执行的那几步**的名字。
+
+        不能只看"名字相同"——很多步骤叫同名（两个「点背包」都叫「点背包」），
+        那样会把整条流程的步骤都算进来（实测「打开主菜单」的副标题
+        因此变成「按 Esc 开菜单 → 按 Esc 开菜单 等 10 步」）。
+
+        也不能自己推"这一项几步"：展开规则有好几条（use 前置、when 插 check、
+        带 file 补截图），漏一条就数错。
+
+        最稳的办法：**让 ``expanded_steps`` 只展开这一项**——临时把流程项
+        换成只有这一项，跑一遍拿到它的步数。算不出就退回积木自己的步骤名。
+        """
+        raw = [s.name.strip() for s in block.steps if s.name.strip()]
+        if self.flow is None or self.game is None:
+            return raw
+        try:
+            steps = self._expand_one(item)
+        except Exception:  # noqa: BLE001 —— 展开失败就用原始名，别让画布崩
+            return raw
+        names = [s.name.strip() for s in steps if s.name.strip()]
+        return names or raw
+
+    def _expand_one(self, item: dict) -> list:
+        """只展开流程里的这一项，返回它产生的步骤列表。"""
+        from .model import Flow
+
+        probe = Flow(key=self.flow.key, label=self.flow.label, items=[dict(item)])
+        # 不碰真实流程，用一个临时 Flow 让 expanded_steps 只算这一项
+        saved = self.game.flows
+        self.game.flows = [*(f for f in saved if f is not self.flow), probe]
+        try:
+            return self.game.expanded_steps(probe)
+        finally:
+            self.game.flows = saved
 
     # --- 绘制 ---------------------------------------------------------
     def paintEvent(self, event) -> None:  # noqa: N802

@@ -2069,6 +2069,87 @@ def test_launch_click_mode_roundtrip_and_validation() -> None:
     assert set(LaunchSetting.CLICK_MODES) == {"auto", "send", "post"}
 
 
+def test_graph_subtitles_match_real_steps() -> None:
+    """图节点副标题要反映**实际会执行的步骤**，且步数加总要对得上。
+
+    两个坑：
+    1. 副标题显示积木模板里的原始文字（「点背包」），而这一步实际是
+       「点击短信登录」——用户会以为推错了；
+    2. 自己推"这一项几步"时漏掉展开规则（use 前置 / when 插 check /
+       带 file 补截图），出现「按 Esc 开菜单 → 按 Esc 开菜单 等 10 步」
+       这种把整条流程都算进来的结果。
+    """
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio import presets as pre
+    from studio.flowgraph import FlowGraphView
+
+    game = demo_workspace().games[0]
+    pre.install_presets(game)
+    block = game.block_by_key("ocr_click")
+    # 让这块积木真实点一个别的东西，再放进流程
+    block.steps[0].match.text = "真正的目标"
+    block.steps[0].name = "点「真正的目标」"
+    flow = game.flows[0]
+
+    view = FlowGraphView()
+    view.bind(game, flow)
+
+    # 逐项展开的步数加起来，必须等于整条流程展开的总步数
+    total = len(game.expanded_steps(flow))
+    per_item = sum(len(view._expand_one(i)) for i in view._items())
+    assert per_item == total, f"逐项 {per_item} ≠ 整条 {total}"
+
+    # 副标题不能是积木库的 key
+    for item in view._items():
+        if item.get("kind") == "fragment":
+            continue
+        _title, detail = view._label_of(item)
+        assert str(item.get("block") or "") not in detail, (item.get("block"), detail)
+
+
+def test_graph_node_labels_are_human_readable() -> None:
+    """图视图的节点标题/副标题都要是给人看的名字，不能露内部 key。
+
+    用户看到 ``ocr_click · 1 步`` 完全不知道那是什么——``ocr_click``
+    只是积木库里查定义用的标识。
+    """
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio import presets as pre
+    from studio.flowgraph import FlowGraphView
+
+    game = demo_workspace().games[0]
+    pre.install_presets(game)
+    flow = game.flows[0]
+    view = FlowGraphView()
+    view.bind(game, flow)
+
+    for item in view._items():
+        if item.get("kind") == "fragment":
+            continue
+        title, detail = view._label_of(item)
+        key = str(item.get("block") or "")
+        assert key not in title, (key, title)
+        assert key not in detail, (key, detail)
+
+    # 流程项自己的 label 最优先（同一积木可以有两个叫法）
+    block_key = "ocr_click"
+    block = game.block_by_key(block_key)
+    assert block is not None
+    _, plain = view._label_of({"block": block_key})
+    custom_title, _ = view._label_of({"block": block_key, "label": "我改的名字"})
+    assert custom_title == "我改的名字", custom_title
+    plain_title, plain_detail = view._label_of({"block": block_key})
+    assert plain_title == block.label, plain_title
+    # 副标题应该是"这一步做什么"，而不是步数或 key
+    assert plain_detail and plain_detail != "1 步", plain_detail
+
+
 def test_flow_graph_view_nodes_and_positions() -> None:
     """图视图：一块积木一个节点，拖动位置要能存住，但不进 flow.json。"""
     pytest.importorskip("PySide6")
