@@ -3108,9 +3108,10 @@ def test_graph_floating_ports_are_painted() -> None:
     for label, port in (("入点", view._port_in(free)),
                         ("出点", view._port_out(free))):
         cx, cy = int(port.x()), int(port.y())
-        # 圆点区域内应当出现描边色，而不是纯背景
+        # 圆点区域内应当出现描边色，而不是纯背景。
+        # 采样范围要覆盖整个圆（端口半径会变），取 ±10px。
         colors = {image.pixelColor(cx + dx, cy + dy).rgb()
-                  for dx in range(-3, 4) for dy in range(-3, 4)}
+                  for dx in range(-10, 11) for dy in range(-10, 11)}
         assert len(colors) > 1, f"{label}没画出来：{colors}"
 
 
@@ -3533,6 +3534,61 @@ def test_floating_links_survive_attach() -> None:
     assert view._attach_floating(free) is True
     assert view.is_floating(free) is False
     assert (free, ids[0]) in view._edges(), "接进流程后线丢了"
+
+
+def test_floating_branch_has_two_output_ports() -> None:
+    """游离的分支积木也要有两个出口（底部左右）。
+
+    用户截图里游离的「如果画面有某段字」底部只有一个点——_paint_floating
+    只画了一个出点，没走分支判断。
+    """
+    from PySide6.QtCore import QPoint
+
+    from studio.model import Block, Match, Step
+
+    _game, flow, view = _graph_fixture()
+    br = Step(name="分支", action="branch",
+              match=Match.from_dict({"by": "ocr", "text": "x"}))
+    br.then_steps = [Step(name="点", action="tap",
+                          match=Match.from_dict({"by": "ocr", "text": "x"}))]
+    br.else_steps = []
+    _game.blocks.append(Block(key="brx", label="如果画面有某段字", steps=[br]))
+
+    free = view.add_block("brx", QPoint(450, 100))
+    assert view.is_floating(free)
+    assert view._branch_of(free) is not None, "游离的分支应被识别为分支"
+
+    ports = view._branch_ports(free)
+    rect = view._rect_of(free)
+    assert set(ports) == {"then", "else"}
+    for name, port in ports.items():
+        assert port.y() == rect.bottom(), f"{name} 该在底边"
+        hit = view._port_hit(QPoint(int(port.x()), int(port.y())))
+        assert hit == (free, "out"), f"{name} 命中不了：{hit}"
+
+
+def test_input_port_hit_range_is_generous() -> None:
+    """入点判定范围要够大——用户报"有些时候对不准连不上"。"""
+    from PySide6.QtCore import QPoint
+
+    from studio.flowgraph import IN_HIT, PORT_HIT
+    from studio.flowgraph import FlowGraphView
+
+    _game, flow, _view = _graph_fixture()
+    view = FlowGraphView()
+    view.resize(800, 600)
+    view.bind(_game, flow)
+    view.tidy_layout()
+    ids = _order(flow)
+
+    assert IN_HIT > PORT_HIT, "入点判定应比出点更宽"
+    port = view._port_in(ids[0]).toPoint()
+    # 偏 20px 仍应命中
+    for dx, dy in ((0, 0), (12, 0), (-12, 0), (0, 12), (0, -12), (14, 14)):
+        hit = view._port_hit(QPoint(port.x() + dx, port.y() + dy))
+        assert hit == (ids[0], "in"), f"偏移 ({dx},{dy}) 没命中：{hit}"
+    # 太远不该命中
+    assert view._port_hit(QPoint(port.x() + 45, port.y())) == ("", "")
 
 
 def test_flow_page_has_both_views() -> None:

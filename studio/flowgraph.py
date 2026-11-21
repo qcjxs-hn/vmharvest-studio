@@ -42,8 +42,11 @@ MARGIN_Y = 30
 #: 拖拽吸附网格
 GRID = 8
 #: 连线的接点半径 / 命中半径
-PORT_R = 5.0
-PORT_HIT = 11.0
+PORT_R = 6.5
+#: 出点命中半径。出点长在节点底边、离相邻节点很近，半径太大会挡住"点连线"。
+PORT_HIT = 16.0
+#: 入点命中半径。入点周围通常空着，放大一些，用户拖线过来才容易对上。
+IN_HIT = 26.0
 #: 悬停小按钮尺寸
 MINI = 20
 #: 便签节点尺寸
@@ -1155,15 +1158,29 @@ class FlowGraphView(QWidget):
                          Qt.AlignLeft | Qt.AlignVCenter,
                          _elide(painter, "未接入流程 · 拖到某个积木上才生效", text_w))
 
-        # 上下两个点都要画。以前只画出点，游离积木看着"没有点"，
-        # 用户不知道它能连、也不知道从哪连进来。
-        # 虚线空心点 = 这个点还没接上任何东西。
+        # 上下两点都要画。游离积木如果是**分支**，出点也是底部左右两个
+        # （和流程里的分支一样），否则用户看不出它有两个出口。
         edge_color = QColor("#9B8BFF") if hovered else QColor("#6B7A94")
         painter.setPen(QPen(edge_color, 1.6))
         painter.setBrush(QBrush(QColor("#0F1522")))
         painter.drawEllipse(self._port_in(item_id), PORT_R, PORT_R)
-        painter.drawEllipse(self._port_out(item_id), PORT_R, PORT_R)
         painter.setBrush(Qt.NoBrush)
+
+        branch = self._branch_of(item_id)
+        painter.setPen(Qt.NoPen)
+        if branch is not None:
+            for name, port in self._branch_ports(item_id).items():
+                color = QColor("#22C55E") if name == "then" else QColor("#F59E0B")
+                if not hovered:
+                    color = color.darker(140)
+                painter.setBrush(QBrush(color))
+                painter.drawEllipse(port, PORT_R, PORT_R)
+            painter.setBrush(Qt.NoBrush)
+        else:
+            painter.setPen(QPen(edge_color, 1.6))
+            painter.setBrush(QBrush(QColor("#0F1522")))
+            painter.drawEllipse(self._port_out(item_id), PORT_R, PORT_R)
+            painter.setBrush(Qt.NoBrush)
 
         if hovered:
             self._paint_mini_buttons(painter, rect, False)
@@ -1276,22 +1293,37 @@ class FlowGraphView(QWidget):
     def _port_hit(self, pos: QPoint) -> tuple[str, str]:
         """命中了哪个接点。返回 ``(节点id, in|out)``。
 
-        判定半径不能太大：以前是 ``PORT_HIT * 2`` = 22px，把节点上下各
-        22px 都算成接点，用户想点连线中间时老是先命中接点，变成"拖新线"
-        而不是"选中这根线"。
+        判定用**欧氏**距离：曼哈顿的判定区是菱形，斜着点明明在圆点上，
+        算出来却超了半径，用户觉得"对不准"。
+
+        半径分两种：**入点比出点更大**。出点长在节点底边上、离下一项很近，
+        半径大了会挡住点连线；入点周围通常空着，放大到 24px 才好点中。
+
+        分支节点有两个出点（底部左右），两个都要能命中。
         """
+        point = QPointF(pos)
         best = ("", "")
-        best_dist = PORT_HIT
-        # 游离积木也要能拖线：它只有出点（还没接进流程，无所谓入点）
+        best_dist = 1e9
         for item in self._items() + self._floating():
             if item.get("kind") == "note":
                 continue
             item_id = str(item.get("id") or "")
-            for side, port in (("out", self._port_out(item_id)),
-                               ("in", self._port_in(item_id))):
-                dist = (QPointF(pos) - port).manhattanLength()
-                if dist < best_dist:
-                    best, best_dist = (item_id, side), dist
+            # 入点：判定放宽
+            port_in = self._port_in(item_id)
+            dist_in = ((point.x() - port_in.x()) ** 2
+                       + (point.y() - port_in.y()) ** 2) ** 0.5
+            if dist_in < IN_HIT and dist_in < best_dist:
+                best, best_dist = (item_id, "in"), dist_in
+            # 出点：分支有两个，普通节点一个
+            if self._branch_of(item_id) is not None:
+                outs = list(self._branch_ports(item_id).values())
+            else:
+                outs = [self._port_out(item_id)]
+            for port in outs:
+                dist = ((point.x() - port.x()) ** 2
+                        + (point.y() - port.y()) ** 2) ** 0.5
+                if dist < PORT_HIT and dist < best_dist:
+                    best, best_dist = (item_id, "out"), dist
         return best
 
     def _edge_at(self, pos: QPoint) -> tuple[str, str] | None:
