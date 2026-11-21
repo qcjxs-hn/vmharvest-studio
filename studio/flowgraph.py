@@ -236,9 +236,10 @@ class FlowGraphView(QWidget):
         seen: set[tuple[str, str]] = set()
         result: list[tuple[str, str]] = []
 
-        # 1) 用户维护的连线
+        # 1) 用户维护的连线（分支连线可能带第三位出口名，这里只要端点）
         if self.flow is not None:
-            for src, dst in self.flow.link_edges():
+            for edge in self.flow.link_edges():
+                src, dst = edge[0], edge[1]
                 if (src, dst) not in seen:
                     seen.add((src, dst))
                     result.append((src, dst))
@@ -921,12 +922,22 @@ class FlowGraphView(QWidget):
         pen.setCapStyle(Qt.RoundCap)
 
         if branch is not None:
-            # 分支的普通连线：从**底部的两个点**分别出发，再汇到目标。
-            for start in self._out_starts(src):
+            # 分支的普通连线：**一条线画一根**，从它自己那个出口出发。
+            # 用户从左边口拖的线，连上后就该只有左边那根；以前这里把
+            # 两个出口都画了一遍，于是"拖的时候一根、连上变两根"。
+            side = self.flow.edge_side(src, dst) if self.flow is not None else ""
+            ports = self._branch_ports(src)
+            start = ports.get(side) if side else None
+            if start is not None:
+                pen.setColor(QColor("#22C55E") if side == "then"
+                             else QColor("#F59E0B"))
+                pen.setStyle(Qt.SolidLine if side == "then" else Qt.DashLine)
+            starts = [start] if start is not None else self._out_starts(src)
+            for point in starts:
                 painter.setPen(pen)
                 painter.setBrush(Qt.NoBrush)
-                painter.drawPath(self._link_path(start, end))
-            self._draw_arrow(painter, end, color)
+                painter.drawPath(self._link_path(point, end))
+            self._draw_arrow(painter, end, pen.color())
             self._paint_branch_labels(painter, src, branch)
             return
 
@@ -1378,8 +1389,8 @@ class FlowGraphView(QWidget):
     def _edge_at(self, pos: QPoint) -> tuple[str, str] | None:
         """点到某条连线了吗。返回 ``(from, to)``。
 
-        采样点必须和画出来的是同一条曲线。普通节点用 ``_link_path``、
-        分支节点用 ``_branch_link_path``（两条），漏了哪条都会点不中。
+        采样点必须和 ``_paint_edge`` 画出来的是同一条曲线，否则线画在那、
+        点却点不中。分支连线只画它自己那个出口那一根，这里也只算那一根。
         """
         point = QPointF(pos)
         # 判定距离用欧氏距离，曼哈顿会把斜向的容差放大到 ~1.4 倍
@@ -1389,9 +1400,10 @@ class FlowGraphView(QWidget):
             end = self._port_in(dst)
             branch = self._branch_of(src)
             if branch is not None:
-                ports = self._branch_ports(src)
-                paths = [self._branch_link_path(ports["then"], end),
-                         self._branch_link_path(ports["else"], end)]
+                side = self.flow.edge_side(src, dst) if self.flow is not None else ""
+                start = self._branch_ports(src).get(side) if side else None
+                starts = [start] if start is not None else self._out_starts(src)
+                paths = [self._link_path(s, end) for s in starts]
             else:
                 paths = [self._link_path(self._port_out(src), end)]
             for path in paths:
@@ -1650,7 +1662,8 @@ class FlowGraphView(QWidget):
         up = ""
         down = ""
         items = {str(i.get("id") or "") for i in self.flow.items}
-        for src, dst in self.flow.link_edges():
+        for edge in self.flow.link_edges():
+            src, dst = edge[0], edge[1]
             if dst == floating_id and src in items:
                 up = src
             elif src == floating_id and dst in items:
@@ -1784,6 +1797,7 @@ class FlowGraphView(QWidget):
             if not target:
                 target = self._node_near(pos)
             source = self._link_from
+            source_side = self._link_side
             self._link_from = ""
             self._link_side = ""
             self._link_to = None
@@ -1793,9 +1807,11 @@ class FlowGraphView(QWidget):
                 self.message.emit("没连上：起点和终点是同一块积木", "warn")
             elif self.flow is not None:
                 # 拖出点 → 入点 = 加一条连线。连线是独立数据（G6 模型），
-                # 加线本身不动位置、不动顺序。
+                # 加线本身不动位置、不动顺序。分支出口名一起存下来，
+                # 画的时候只画从那个口出去的一根。
                 self._push_undo()
-                added = self.flow.add_edge(source, target)
+                added = self.flow.add_edge(source, target,
+                                           side=source_side if source_side else "")
                 src_name = self._label_of(self._by_id(source) or {})[0]
                 dst_name = self._label_of(self._by_id(target) or {})[0]
                 if not added and not self.is_floating(source):

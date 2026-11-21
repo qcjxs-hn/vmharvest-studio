@@ -3820,6 +3820,67 @@ def test_drag_preview_follows_only_the_port_pressed() -> None:
         assert view._link_side == "", "松手后要清掉拖拽的出口"
 
 
+def test_connected_edge_keeps_only_the_port_it_was_dragged_from() -> None:
+    """从左边出口拖出来的线，**连上后也只画一根**，不能变两根。
+
+    用户原话："拖出来是对的连上就变两根线了"。原因是连线只存了
+    `[src, dst]`，画的时候不知道当初从哪个口拉的，只好两个口都画。
+    现在连线多存一位出口名（`then` / `else`），画的时候只画那一根。
+    """
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent, QPainter, QPixmap
+
+    from studio.model import Block, Match, Step
+
+    game, flow, view = _graph_fixture()
+    br = Step(name="有亮亮吗", action="branch",
+              match=Match.from_dict({"by": "ocr", "text": "亮亮"}))
+    br.then_steps = []
+    br.else_steps = []
+    game.blocks.append(Block(key="bry4", label="有亮亮吗", steps=[br]))
+    node = view.add_block("bry4", QPoint(500, 120))
+    ports = view._branch_ports(node)
+    target = _order(flow)[0]
+
+    def send(kind, pt):
+        events = {"press": QMouseEvent.MouseButtonPress,
+                  "move": QMouseEvent.MouseMove,
+                  "release": QMouseEvent.MouseButtonRelease}
+        buttons = Qt.NoButton if kind == "release" else Qt.LeftButton
+        ev = QMouseEvent(events[kind], QPointF(pt), buttons, Qt.LeftButton, Qt.NoModifier)
+        {"press": view.mousePressEvent,
+         "move": view.mouseMoveEvent,
+         "release": view.mouseReleaseEvent}[kind](ev)
+
+    start = ports["then"]
+    send("press", start)
+    send("move", QPointF(start.x() - 80, start.y() + 100))
+    send("release", view._port_in(target))
+
+    assert flow.edge_side(node, target) == "then", \
+        f"连线没记住出口: {flow.edges}"
+
+    # 数成品线画了几根
+    drawn = []
+    original = view._link_path
+
+    def counting(start_pt, end_pt):
+        drawn.append(start_pt.toPoint())
+        return original(start_pt, end_pt)
+
+    view._link_path = counting
+    try:
+        pm = QPixmap(200, 200)
+        painter = QPainter(pm)
+        view._paint_edge(painter, node, target)
+        painter.end()
+    finally:
+        view._link_path = original
+
+    assert len(drawn) == 1, f"连上后画了 {len(drawn)} 根线，应该只有 1 根"
+    assert drawn[0] == start.toPoint(), f"线不是从 {start} 出发的，而是 {drawn[0]}"
+
+
 def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication

@@ -676,17 +676,29 @@ class Flow:
         游离积木也要算进来：用户可以先画好 "游离积木 → 流程节点" 的线，
         再把游离积木接进流程。要是这里把游离子过滤掉，那条线就会消失，
         用户看到的是"游离积木连不上"。
+
+        每项是 ``[src, dst]``；分支积木从某个出点拉出来的线带第三位
+        ``"then"`` / ``"else"``，记着它从哪个出口出去。**一条线就画一根**——
+        用户从左边出口拖的，就只该有左边那根，不能连上之后变成两根。
         """
         alive = {str(i.get("id") or "") for i in self.items}
         alive |= {str(i.get("id") or "") for i in self.floating}
         out: list[list[str]] = []
-        for pair in self.edges:
-            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+        for edge in self.edges:
+            if not isinstance(edge, (list, tuple)) or len(edge) < 2:
                 continue
-            src, dst = str(pair[0]), str(pair[1])
+            src, dst = str(edge[0]), str(edge[1])
             if src in alive and dst in alive and src != dst:
-                out.append([src, dst])
+                side = str(edge[2]) if len(edge) > 2 and edge[2] else ""
+                out.append([src, dst, side] if side else [src, dst])
         return out
+
+    def edge_side(self, src: str, dst: str) -> str:
+        """这条线从分支的哪个出口出去；不是分支口的线返回空串。"""
+        for edge in self.link_edges():
+            if edge[0] == src and edge[1] == dst:
+                return edge[2] if len(edge) > 2 else ""
+        return ""
 
     def ensure_edges(self) -> None:
         """老数据（没有 edges 字段）→ 按列表顺序自动生成一条链。"""
@@ -699,19 +711,34 @@ class Flow:
         """删掉一条连线。**只删连线数据**，节点和顺序都不动。"""
         self.ensure_edges()
         before = len(self.edges)
-        self.edges = [p for p in self.edges
-                      if not (isinstance(p, (list, tuple)) and len(p) == 2
-                              and str(p[0]) == src and str(p[1]) == dst)]
+        self.edges = [e for e in self.edges
+                      if not (isinstance(e, (list, tuple)) and len(e) >= 2
+                              and str(e[0]) == src and str(e[1]) == dst)]
         return len(self.edges) != before
 
-    def add_edge(self, src: str, dst: str) -> bool:
-        """加一条连线（已存在就不重复加）。"""
+    def add_edge(self, src: str, dst: str, side: str = "") -> bool:
+        """加一条连线（已存在就不重复加）。
+
+        ``side`` 是分支出口名（``then`` / ``else``）：从哪个出口拉的就记哪个，
+        画的时候只画那一根，不会连上后就冒出两根。
+        """
         self.ensure_edges()
         if not src or not dst or src == dst:
             return False
-        if [src, dst] in self.link_edges():
-            return False
-        self.edges.append([src, dst])
+        for edge in self.link_edges():
+            if edge[0] == src and edge[1] == dst:
+                # 已经连着：如果是同一对端、但这次指明了另一个出口，
+                # 就更新出口，不再加一条重复的线。
+                if side and len(edge) < 3:
+                    for stored in self.edges:
+                        if (isinstance(stored, (list, tuple)) and len(stored) >= 2
+                                and str(stored[0]) == src and str(stored[1]) == dst):
+                            while len(stored) < 3:
+                                stored.append("")
+                            stored[2] = side
+                            return True
+                return False
+        self.edges.append([src, dst, side] if side else [src, dst])
         return True
 
     def run_order(self) -> list[dict[str, Any]]:
@@ -726,9 +753,9 @@ class Flow:
             return []
         outgoing: dict[str, list[str]] = {}
         incoming: set[str] = set()
-        for src, dst in self.link_edges():
-            outgoing.setdefault(src, []).append(dst)
-            incoming.add(dst)
+        for edge in self.link_edges():
+            outgoing.setdefault(edge[0], []).append(edge[1])
+            incoming.add(edge[1])
         # 起点：没有任何入线的节点里排在最前面的那个
         starts = [str(i.get("id") or "") for i in self.items
                   if str(i.get("id") or "") not in incoming]
