@@ -3460,6 +3460,64 @@ def test_graph_link_drop_tolerates_edge_of_node() -> None:
     assert _order(flow) == before, "拖到空白处不该命中任何节点"
 
 
+def test_graph_link_drag_connects_source_after_target() -> None:
+    """从 A 的出点拖到 B 的入点 = "A 接在 B 后面"，方向不能反。
+
+    用户报："我是从上面3号的出点连到2号的入点，怎么变反着连了"。
+    之前调的是 move_before（"移到我前面"），于是 A→B 变成了 B→A，
+    图上就是从下面那个往上面那个连。
+    """
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+
+    _game, flow, view = _graph_fixture()
+    spare = [b.key for b in _game.blocks
+             if not any(i.get("block") == b.key for i in flow.items)][:4]
+    assert len(spare) >= 3
+    for n, key in enumerate(spare):
+        flow.items.append({"kind": "block", "block": key, "disabled": False,
+                           "id": f"px{n}"})
+    ids = _order(flow)
+    assert len(ids) >= 5
+
+    def drag(src_id: str, to: QPoint) -> None:
+        start = view._port_out(src_id).toPoint()
+        for kind, pos in (("press", start),
+                          ("move", QPoint((start.x() + to.x()) // 2,
+                                          (start.y() + to.y()) // 2)),
+                          ("release", to)):
+            ev = QMouseEvent(
+                {"press": QMouseEvent.MouseButtonPress,
+                 "move": QMouseEvent.MouseMove,
+                 "release": QMouseEvent.MouseButtonRelease}[kind],
+                QPointF(pos), QPointF(view.mapToGlobal(pos)), Qt.LeftButton,
+                Qt.LeftButton if kind != "move" else Qt.NoButton, Qt.NoModifier)
+            getattr(view, {"press": "mousePressEvent", "move": "mouseMoveEvent",
+                           "release": "mouseReleaseEvent"}[kind])(ev)
+
+    # 情况 1：源在目标**前面**，拖到目标入点 → 源应挪到目标后面
+    for n, item in enumerate(flow.items):
+        item["_x"], item["_y"] = 110, 30 + n * (68 + 46)
+    view._reload_positions()
+    order0 = _order(flow)
+    src, dst = order0[0], order0[3]
+    drag(src, view._port_in(dst).toPoint())
+    order1 = _order(flow)
+    assert order1.index(src) == order1.index(dst) + 1, \
+        f"从 {src} 拖到 {dst} 入点，{src} 该在 {dst} 后面：{order1}"
+
+    # 情况 2：源在目标**后面**，拖到更靠前的入点 → 源该挪到那个目标后面
+    for n, item in enumerate(flow.items):
+        item["_x"], item["_y"] = 110, 30 + n * (68 + 46)
+    view._reload_positions()
+    order0 = _order(flow)
+    src2, dst2 = order0[-1], order0[1]
+    drag(src2, view._port_in(dst2).toPoint())
+    order2 = _order(flow)
+    assert order2.index(src2) == order2.index(dst2) + 1, \
+        f"从 {src2} 拖到 {dst2} 入点，{src2} 该在 {dst2} 后面：{order2}"
+
+
 def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication

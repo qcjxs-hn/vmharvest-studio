@@ -681,7 +681,7 @@ class FlowGraphView(QWidget):
         self.changed.emit()
 
     def move_before(self, item_id: str, target_id: str) -> None:
-        """把 ``item_id`` 移到 ``target_id`` **前面**——这就是"连线 A→B"的含义。"""
+        """把 ``item_id`` 移到 ``target_id`` **前面**。"""
         if self.flow is None or item_id == target_id:
             return
         item = self._by_id(item_id)
@@ -691,6 +691,35 @@ class FlowGraphView(QWidget):
         self._push_undo()
         self.flow.items.remove(item)
         index = self.flow.items.index(target)
+        self.flow.items.insert(index, item)
+        self.update()
+        self.changed.emit()
+
+    def move_after(self, item_id: str, target_id: str) -> None:
+        """把 ``item_id`` 移到 ``target_id`` **后面**。
+
+        从出点拖一条线到别人的**入点**，意思是"我接在它后面"：
+
+            source ──▶ target      →      target → source
+
+        ``move_before`` 做不到这个——它是"移到我前面"，方向正好反过来。
+        之前拖线连的是 move_before，于是从 3 号出点拖到 2 号入点，结果变成
+        2 → 3，线从下面那个连到了上面那个（用户报的"变反着连了"）。
+        """
+        if self.flow is None or item_id == target_id:
+            return
+        item = self._by_id(item_id)
+        target = self._by_id(target_id)
+        if item is None or target is None or item not in self.flow.items or target not in self.flow.items:
+            return
+        old = self.flow.items.index(item)
+        self.flow.items.remove(item)
+        index = self.flow.items.index(target) + 1
+        if index == old:
+            # 位置没变，别压撤销栈
+            self.flow.items.insert(old, item)
+            return
+        self._push_undo()
         self.flow.items.insert(index, item)
         self.update()
         self.changed.emit()
@@ -1686,8 +1715,10 @@ class FlowGraphView(QWidget):
                     self.move_before(source, self._items()[0].get("id")
                                      if self._items() else "")
                 elif not floating and target_ok:
-                    # 普通情况："连一条 A→B 的线" = 把 A 挪到 B 前面，让它们相邻
-                    self.move_before(source, target)
+                    # 从出点拖到别人的入点 = "我接在它后面"：source 挪到 target 之后。
+                    # 不能调 move_before（那是"移到我前面"），否则线会反过来从
+                    # target 连到 source。
+                    self.move_after(source, target)
             self.update()
             return
         if self._drag_id:
