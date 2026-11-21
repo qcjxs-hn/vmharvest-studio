@@ -2318,7 +2318,8 @@ def test_graph_edge_hit_and_delete() -> None:
 
     view._selected_edge = (src, dst)
     view.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Delete, Qt.NoModifier))
-    assert _order(flow)[:2] != [src, dst], "Delete 没删掉选中的连线"
+    assert (src, dst) not in view._edges(), "Delete 没删掉选中的连线"
+    assert _order(flow) == ids, "删线不该动流程项"
     assert view._selected_edge is None
 
 
@@ -2692,9 +2693,10 @@ def test_graph_selected_edge_shows_delete_button() -> None:
     button = view._edge_mini_rect(src, dst)
     assert view._edge_mini_at(button.center().toPoint()) == (src, dst)
 
-    # 点 ✕ → 真的断开
+    # 点 ✕ → 只删线，两块积木都留在流程里
     assert view.delete_selected_edge() is True
-    assert _order(flow)[:2] != [src, dst], f"线没断：{_order(flow)}"
+    assert (src, dst) not in view._edges(), f"线没删掉：{view._edges()}"
+    assert _order(flow) == ids, "删线不该动流程项"
     assert view._selected_edge is None
 
 
@@ -2790,10 +2792,11 @@ def test_graph_edge_menu_has_cut_action() -> None:
     assert "edge_move_next" in names
     assert "edge_move_end" in names
 
-    # 点"断开"要真的断
+    # 点"删除"：只删线
     cut = next(a for a in menu.actions() if a.objectName() == "edge_cut")
     cut.trigger()
-    assert _order(flow)[:2] != [src, dst], f"断开项没生效：{_order(flow)}"
+    assert (src, dst) not in view._edges(), f"删除项没生效：{view._edges()}"
+    assert len(_order(flow)) == len(ids), "积木不该被删掉"
 
 
 def test_graph_move_after_next_only_breaks_one_link() -> None:
@@ -2981,36 +2984,52 @@ def test_flow_item_names_match_engine_rule() -> None:
     assert names == ["积木一", "我改的", "k3"], names
 
 
-def test_graph_cut_sequence_edge_detaches_downstream() -> None:
-    """删顺序线 = 把下游节点**摘出流程**变成游离积木，其余节点原地不动。
+def test_graph_cut_sequence_edge_keeps_both_blocks() -> None:
+    """删顺序线 = **只删线**：两块积木都留在流程里，下面那段不跑。
 
-    用户报"删除连线就跑下一个积木去了"。以前是把下游挪到列表末尾，
-    节点跑没影了还打乱了它的所有邻居。正确语义是"这一步先别跑了"：
-    摘成游离积木，别的项一个都不挪，而且随时能拖回去。
+    用户原话："删线只删线，从上到下运行，没接上的流程不运行了"。
+
+    历史（全都不对）：把下游摘成游离积木（节点被藏起来了）、挪到末尾
+    （打乱邻居）、干脆不让删。现在：只打一个 _cut_before 标记——
+    线不画了、下面不推出去，别的什么都不动。
     """
+    from studio import publish as pub
+
     _game, flow, view = _graph_fixture()
     extra = next((b.key for b in _game.blocks
                   if not any(i.get("block") == b.key for i in flow.items)), None)
     assert extra
     flow.items.append({"kind": "block", "block": extra, "disabled": False,
                        "id": "extra_end"})
+    view.tidy_layout()
     ids = _order(flow)
     assert len(ids) >= 4
     src, dst = ids[0], ids[1]
-    others_before = [i for i in ids if i != dst]
 
     view._selected_edge = (src, dst)
     assert view.delete_selected_edge() is True
 
-    # 其它节点顺序完全没变
-    assert _order(flow) == others_before, f"{_order(flow)} != {others_before}"
-    # dst 变成游离积木
-    assert view.is_floating(dst), "被剪断的下游应变成游离积木"
-    assert dst not in _order(flow)
+    # 流程项一个不少、顺序不变、没变成游离积木
+    assert _order(flow) == ids, f"删线把节点动了：{_order(flow)} != {ids}"
+    assert view.is_floating(dst) is False, "不能变成游离积木"
+    # 那条线没了，别的线还在
+    edges = view._edges()
+    assert (src, dst) not in edges, "线没删掉"
+    assert (ids[1], ids[2]) in edges, "不该影响别的线"
+    # 下面那段不跑：导出只保留断点之前的
+    exported = pub.game_to_flow_json(_game)["flows"][flow.key]["blocks"]
+    assert len(exported) == 1, f"应该只导出第一个：{exported}"
 
-    # 撤销能恢复
+    # 恢复
+    assert view.restore_link(dst) is True
+    assert (src, dst) in view._edges()
+    assert len(pub.game_to_flow_json(_game)["flows"][flow.key]["blocks"]) == len(ids)
+
+    # 撤销也能回去
+    view._selected_edge = (src, dst)
+    view.delete_selected_edge()
     view.undo()
-    assert _order(flow) == ids, _order(flow)
+    assert (src, dst) in view._edges()
 
 
 def test_graph_cut_jump_edge_clears_field_only() -> None:

@@ -99,6 +99,10 @@ def flow_to_json(flow: Flow) -> dict[str, Any]:
     overrides = ("label", "file", "after_wait", "on_missing", "crop", "masks")
     items: list[Any] = []
     for item in flow.items:
+        # 连线被删掉的地方就停：流程自上而下执行，断在哪儿就停在哪儿，
+        # 下面那段不推出去、也不跑。两块积木本身都还在 studio 里。
+        if item.get("_cut_before"):
+            break
         kind = item.get("kind")
         if kind == "step" and item.get("step"):
             items.append(dict(item["step"]))
