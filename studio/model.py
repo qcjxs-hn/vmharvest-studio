@@ -815,12 +815,19 @@ class Flow:
             floating.append(entry)
         # 连线数据。老数据没有 _edges → 留空，后面 ensure_edges() 会按
         # 列表顺序生成一条链，行为和以前一致。
+        #
+        # 注意第三位：分支出口的连线存成 [src, dst, "then"|"else"]。
+        # 这里以前写死 `len(pair) == 2`，于是带出口名的线**读盘时直接被丢掉**，
+        # 表现就是"明明保存了，重启后分支积木的线没了"。
         edges: list[list[str]] = []
         for pair in (raw.get("_edges") or []):
-            if isinstance(pair, (list, tuple)) and len(pair) == 2:
-                a, b = str(pair[0]), str(pair[1])
-                if a and b and a != b:
-                    edges.append([a, b])
+            if not isinstance(pair, (list, tuple)) or len(pair) < 2:
+                continue
+            a, b = str(pair[0]), str(pair[1])
+            if not a or not b or a == b:
+                continue
+            side = str(pair[2]) if len(pair) > 2 and pair[2] else ""
+            edges.append([a, b, side] if side else [a, b])
         return cls(
             id=str(raw.get("_id") or new_id()),
             key=str(raw.get("key") or "flow"),

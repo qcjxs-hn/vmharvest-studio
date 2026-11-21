@@ -4010,6 +4010,51 @@ def test_block_editor_opens_with_branch_step() -> None:
         editor.close()
 
 
+def test_branch_edges_survive_save_and_reload() -> None:
+    """分支出口的连线必须能保存、能读回来。
+
+    连线存成 `[src, dst, "then"|"else"]`，但 `Flow.from_dict` 里写死了
+    `len(pair) == 2`，带出口名的线**读盘时被直接丢掉**——表现就是
+    "明明保存了，重启软件分支积木的线没了"。
+    """
+    import json
+
+    from studio.model import Block, Flow, Game, Match, Step
+
+    def tap(name, text):
+        return Step(name=name, action="tap",
+                    match=Match.from_dict({"by": "ocr", "text": text}))
+
+    br = Step(name="有某段字吗", action="branch",
+              match=Match.from_dict({"by": "ocr", "text": "某某"}))
+    br.then_steps = []
+    br.else_steps = []
+    blocks = [
+        Block(key="rb-br", label="有某段字吗", steps=[br]),
+        Block(key="rb-1", label="块一", steps=[tap("点1", "一")]),
+        Block(key="rb-2", label="块二", steps=[tap("点2", "二")]),
+    ]
+    flow = Flow(key="rb", label="t")
+    flow.items = [{"id": "a", "kind": "block", "block": "rb-1"},
+                  {"id": "b", "kind": "block", "block": "rb-br"},
+                  {"id": "c", "kind": "block", "block": "rb-2"}]
+    flow.edges = [["a", "b"], ["b", "c", "then"]]
+    game = Game(name="t")
+    game.blocks = blocks
+    game.flows = [flow]
+
+    saved = game.as_dict()
+    assert ["b", "c", "then"] in saved["flows"][0]["_edges"]
+
+    # 过一遍 JSON，模拟重启
+    raw = json.loads(json.dumps(saved))
+    reloaded = Game.from_dict(raw["games"][0] if "games" in raw else raw)
+    rt = reloaded.flows[0]
+    assert ["b", "c", "then"] in rt.link_edges(), f"读盘后线没了: {rt.link_edges()}"
+    assert rt.edge_side("b", "c") == "then"
+    assert rt.edge_side("a", "b") == ""
+
+
 def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
