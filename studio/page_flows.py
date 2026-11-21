@@ -184,10 +184,10 @@ class FlowPage(QWidget):
 
         center_layout.addWidget(self.center_stack, 1)
         hint = QLabel(
-            "拖到空白处 = 先放一块游离积木（虚线框，不进流程、不执行）；把它拖到某个节点上才接入　·　"
-            "拖到卡片上半 → 插到它前面，下半 → 插到它后面　·　"
-            "Ctrl+点击 加选、Shift+点击 连选、Ctrl+A 全选　·　"
-            "点连线选中后 Delete 剪断　·　Delete 删除选中")
+            "拖到空白处 = 先放一块游离积木（虚线框，不进流程、不执行）；"
+            "把它拖到某个节点上、或右键「接到流程末尾」就接入　·　"
+            "右键节点「移出流程」可以把它变回游离积木　·　"
+            "点连线选中后 Delete 剪断（跳转线直接删，顺序线把下游摘出流程）")
         hint.setWordWrap(True)
         hint.setObjectName("Dim")
         center_layout.addWidget(hint)

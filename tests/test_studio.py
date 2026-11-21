@@ -2911,6 +2911,120 @@ def test_flow_item_names_match_engine_rule() -> None:
     assert names == ["积木一", "我改的", "k3"], names
 
 
+def test_graph_cut_sequence_edge_detaches_downstream() -> None:
+    """删顺序线 = 把下游节点**摘出流程**变成游离积木，其余节点原地不动。
+
+    用户报"删除连线就跑下一个积木去了"。以前是把下游挪到列表末尾，
+    节点跑没影了还打乱了它的所有邻居。正确语义是"这一步先别跑了"：
+    摘成游离积木，别的项一个都不挪，而且随时能拖回去。
+    """
+    _game, flow, view = _graph_fixture()
+    extra = next((b.key for b in _game.blocks
+                  if not any(i.get("block") == b.key for i in flow.items)), None)
+    assert extra
+    flow.items.append({"kind": "block", "block": extra, "disabled": False,
+                       "id": "extra_end"})
+    ids = _order(flow)
+    assert len(ids) >= 4
+    src, dst = ids[0], ids[1]
+    others_before = [i for i in ids if i != dst]
+
+    view._selected_edge = (src, dst)
+    assert view.delete_selected_edge() is True
+
+    # 其它节点顺序完全没变
+    assert _order(flow) == others_before, f"{_order(flow)} != {others_before}"
+    # dst 变成游离积木
+    assert view.is_floating(dst), "被剪断的下游应变成游离积木"
+    assert dst not in _order(flow)
+
+    # 撤销能恢复
+    view.undo()
+    assert _order(flow) == ids, _order(flow)
+
+
+def test_graph_cut_jump_edge_clears_field_only() -> None:
+    """删跳转线 = 清掉 then_to / else_to 字段，流程顺序一项都不动。"""
+    _game, flow, view = _branch_flow_fixture()
+    before = _order(flow)
+    branch = flow.items[1]
+    block = _game.block_by_key("branch_block")
+    step = block.steps[0]
+    assert step.then_to == "到B"
+
+    view._selected_edge = ("iBR", "iB")   # 命中那条跳转线
+    assert view.delete_selected_edge() is True
+
+    assert step.then_to == "", f"字段没清掉：{step.then_to!r}"
+    assert _order(flow) == before, "删跳转线不该动流程顺序"
+    # 另一条跳转线还在
+    assert step.else_to == "到D"
+
+
+def test_graph_detach_and_attach_roundtrip() -> None:
+    """右键"移出流程" / "接到流程末尾" 能来回切换，不丢数据。"""
+    _game, flow, view = _graph_fixture()
+    ids = _order(flow)
+    target = ids[1]
+
+    view.selection = [target]
+    assert view._detach_selection() == 1
+    assert view.is_floating(target)
+    assert target not in _order(flow)
+
+    view.selection = []
+    assert view._attach_floating(target) is True
+    assert not view.is_floating(target)
+    assert _order(flow)[-1] == target, "接到末尾应排在最后"
+
+
+def test_graph_floating_has_both_ports() -> None:
+    """游离积木上下都要有点：入点能接进来，出点能拖出去。
+
+    用户连着报了两次"积木没有点"——先是出点没画，补了出点之后
+    入点仍然没画。
+    """
+    from PySide6.QtCore import QPoint
+
+    _game, _flow, view = _graph_fixture()
+    free = view.add_block("ocr_click", QPoint(500, 60))
+
+    out_hit = view._port_hit(
+        QPoint(int(view._port_out(free).x()), int(view._port_out(free).y())))
+    assert out_hit == (free, "out"), f"出点命中不了：{out_hit}"
+
+    in_hit = view._port_hit(
+        QPoint(int(view._port_in(free).x()), int(view._port_in(free).y())))
+    assert in_hit == (free, "in"), f"入点命中不了：{in_hit}"
+
+    rect = view._rect_of(free)
+    assert view._port_in(free).y() == rect.top(), "入点该在顶边"
+    assert view._port_out(free).y() == rect.bottom(), "出点该在底边"
+
+
+def test_graph_floating_ports_are_painted() -> None:
+    """两个点要真的画出来，不能只有命中的代码。"""
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QPixmap
+
+    _game, _flow, view = _graph_fixture()
+    view.resize(760, 620)
+    free = view.add_block("ocr_click", QPoint(460, 60))
+    view.refresh_size()
+
+    pm = QPixmap(view.size())
+    view.render(pm)
+    image = pm.toImage()
+
+    for label, port in (("入点", view._port_in(free)),
+                        ("出点", view._port_out(free))):
+        cx, cy = int(port.x()), int(port.y())
+        # 圆点区域内应当出现描边色，而不是纯背景
+        colors = {image.pixelColor(cx + dx, cy + dy).rgb()
+                  for dx in range(-3, 4) for dy in range(-3, 4)}
+        assert len(colors) > 1, f"{label}没画出来：{colors}"
+
+
 def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication

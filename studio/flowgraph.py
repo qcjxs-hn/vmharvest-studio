@@ -893,13 +893,15 @@ class FlowGraphView(QWidget):
     def _draw_arrow(self, painter: QPainter, tip: QPointF, color: QColor) -> None:
         """箭头扎进入点：三角形尖端落在 ``tip``，底边在它**上方**。
 
-        入点都在节点顶边上，线从上方下来扎进去，所以底边在上面。
-        原来把三角形画成"底边在 tip、尖朝上"，看起来像从节点里往外飞。
+        节点是**在连线之后**才画的，所以画在入点正上的箭头会被节点盖住
+        （以前箭头看起来"没有"就是这个原因）。这里把整个三角形往上挪
+        一个节点边框的量，让它完整露在节点外面。
         """
         size = 7.0
-        head = QPolygonF([QPointF(tip.x(), tip.y()),
-                          QPointF(tip.x() - size * 0.62, tip.y() - size),
-                          QPointF(tip.x() + size * 0.62, tip.y() - size)])
+        lift = size + 2.0
+        head = QPolygonF([QPointF(tip.x(), tip.y() - lift),
+                          QPointF(tip.x() - size * 0.62, tip.y() - lift - size),
+                          QPointF(tip.x() + size * 0.62, tip.y() - lift - size)])
         painter.setPen(Qt.NoPen)
         painter.setBrush(QBrush(color))
         painter.drawPolygon(head)
@@ -1047,15 +1049,16 @@ class FlowGraphView(QWidget):
         painter.setPen(QColor("#6B7A94"))
         painter.drawText(QRectF(text_left, rect.top() + 34, text_w, 18),
                          Qt.AlignLeft | Qt.AlignVCenter,
-                         _elide(painter, "未接入流程 · 拖到两个节点之间才生效", text_w))
+                         _elide(painter, "未接入流程 · 拖到某个积木上才生效", text_w))
 
-        # 出点也要画：没有点就没法从它拖线，用户直接说"积木没有点"。
+        # 上下两个点都要画。以前只画出点，游离积木看着"没有点"，
+        # 用户不知道它能连、也不知道从哪连进来。
         # 虚线空心点 = 这个点还没接上任何东西。
-        port = self._port_out(item_id)
-        painter.setPen(QPen(QColor("#6B7A94") if not hovered else QColor("#9B8BFF"),
-                            1.6))
+        edge_color = QColor("#9B8BFF") if hovered else QColor("#6B7A94")
+        painter.setPen(QPen(edge_color, 1.6))
         painter.setBrush(QBrush(QColor("#0F1522")))
-        painter.drawEllipse(port, PORT_R, PORT_R)
+        painter.drawEllipse(self._port_in(item_id), PORT_R, PORT_R)
+        painter.drawEllipse(self._port_out(item_id), PORT_R, PORT_R)
         painter.setBrush(Qt.NoBrush)
 
         if hovered:
@@ -1215,34 +1218,58 @@ class FlowGraphView(QWidget):
         return best
 
     def delete_selected_edge(self) -> bool:
-        """剪断当前选中的连线。
+        """剪断选中的连线。
 
-        **难点**：连线就是"列表里相邻"。只要两个节点还挨着，就一定有线。
-        所以"删线"只能等价于"让它们不再相邻"。而把 dst 挪到 src 前面
-        只是把顺序反过来——它们**仍然相邻**，只是线的方向反了，
-        用户看到的是"没删掉，还多了一根"。
+        分两种情况，因为两种线代表的东西不同：
 
-        真正能做到的是：把 dst 挪到**末尾**（离开 src 身边）。这样
-        src→dst 这条线确实没了；代价是 dst 的其它邻居关系会变。
-        这跟"拖动节点重排"是同一类操作，撤销能回去，所以可以接受。
+        * **跳转线**（分支的 ``then_to`` / ``else_to``）：线就是那个字段，
+          直接把字段清空 —— 真正的删除，别的什么都不动。
+        * **顺序线**（列表相邻）：线不是数据，是"两项挨着"这个事实。
+          所以"删掉它"唯一诚实的做法是**把下游节点摘出流程**，变成游离
+          积木（虚线框，不执行、不连线）。用户想要的就是"这一步先别跑了"，
+          而且随时能拖回去。以前是挪到末尾，节点跑没影了，等于什么都没删。
         """
         edge = self._selected_edge
         if edge is None or self.flow is None:
             return False
         src, dst = edge
-        src_item = self._by_id(src)
+
+        # 1) 跳转线：清掉分支上对应的字段
+        side = self._side_of_edge(src, dst)
+        if side:
+            for item in (self._by_id(src),):
+                if item is None:
+                    continue
+                block = (self.game.block_by_key(str(item.get("block") or ""))
+                         if self.game is not None else None)
+                if block is None:
+                    continue
+                for branch in _iter_all_branches(block.steps):
+                    if str(getattr(branch, side + "_to", "") or "").strip() != \
+                            _target_name_for(self, dst):
+                        continue
+                    self._push_undo()
+                    setattr(branch, side + "_to", "")
+                    self._selected_edge = None
+                    self.update()
+                    self.changed.emit()
+                    return True
+
+        # 2) 顺序线：把下游节点摘出流程，变成游离积木
         dst_item = self._by_id(dst)
-        if src_item is None or dst_item is None:
+        if dst_item is None or dst_item not in self.flow.items:
             self._selected_edge = None
             self.update()
             return False
-        if dst_item not in self.flow.items:
+        index = self.flow.items.index(dst_item)
+        # 只有和它前面那个真的相邻，才叫"这条顺序线"
+        if index == 0 or self.flow.items[index - 1] is not self._by_id(src):
             self._selected_edge = None
             self.update()
             return False
         self._push_undo()
         self.flow.items.remove(dst_item)
-        self.flow.items.append(dst_item)
+        self.flow.floating.append(dst_item)
         self._selected_edge = None
         self.update()
         self.changed.emit()
@@ -1601,6 +1628,26 @@ class FlowGraphView(QWidget):
             self.update()
         self._build_node_menu(pos).exec(event.globalPos())
 
+    def _first_item_id(self) -> str:
+        items = self._items()
+        return str(items[0].get("id") or "") if items else ""
+
+    def _detach_selection(self) -> int:
+        """把选中的流程节点摘出流程，变成游离积木（不执行、不连线）。"""
+        if self.flow is None or not self.selection:
+            return 0
+        gone = [self._by_id(i) for i in self.selection]
+        gone = [g for g in gone if g is not None and g in self.flow.items]
+        if not gone:
+            return 0
+        self._push_undo()
+        for item in gone:
+            self.flow.items.remove(item)
+            self.flow.floating.append(item)
+        self.update()
+        self.changed.emit()
+        return len(gone)
+
     def _menu_kind_at(self, pos: QPoint) -> str:
         """右键该弹哪种菜单：``node`` / ``edge`` / ``blank``。
 
@@ -1616,15 +1663,30 @@ class FlowGraphView(QWidget):
     def _build_node_menu(self, pos: QPoint) -> QMenu:
         menu = QMenu(self)
         count = len(self.selection)
+        floating = [i for i in self.selection if self.is_floating(i)]
         if count == 1:
             item = self._by_id(self.selection[0]) or {}
             if item.get("kind") == "note":
                 menu.addAction("编辑备注…", lambda: self._ask_note(item))
+            elif floating:
+                # 游离积木：最要紧的是"怎么把它接进去"，别只给通用项
+                head = menu.addAction("游离积木 · 还没接进流程")
+                head.setEnabled(False)
+                menu.addSeparator()
+                menu.addAction("编辑积木…",
+                               lambda: self.nodeDoubleClicked.emit(self.selection[0]))
+                menu.addAction("接到流程末尾", lambda: self._attach_floating(
+                    self.selection[0]))
+                menu.addAction("挪到第一个", lambda: self._attach_floating(
+                    self.selection[0], self._first_item_id()))
+                menu.addAction("重命名…", lambda: self._ask_rename(self.selection[0]))
+                menu.addSeparator()
             else:
                 menu.addAction("编辑积木…", lambda: self.nodeDoubleClicked.emit(self.selection[0]))
                 menu.addAction("重命名…", lambda: self._ask_rename(self.selection[0]))
                 label = "启用" if item.get("disabled") else "停用"
                 menu.addAction(label, self.toggle_disabled)
+                menu.addAction("移出流程（变成游离积木）", self._detach_selection)
             menu.addSeparator()
         if count >= 1:
             menu.addAction(f"复制 ({count})", self.duplicate_selection)
@@ -1925,6 +1987,25 @@ class FlowGraphView(QWidget):
         """内容变化后调整自身高度，让滚动区知道要滚多远。"""
         self.setMinimumHeight(self._content_height())
         self.update()
+
+
+def _iter_all_branches(steps):
+    """递归列出所有分支步骤（含 then/else 里嵌套的）。"""
+    for step in steps:
+        yield from _iter_all_branches(step.then_steps)
+        yield from _iter_all_branches(step.else_steps)
+        if step.action == "branch":
+            yield step
+
+
+def _target_name_for(view, item_id: str) -> str:
+    """某个流程节点"叫什么"，用来和分支的 then_to / else_to 比对。"""
+    names = view._flow_item_names()
+    items = view._items()
+    for index, item in enumerate(items):
+        if str(item.get("id") or "") == item_id and index < len(names):
+            return names[index]
+    return ""
 
 
 def _elide(painter: QPainter, text: str, width: float) -> str:
