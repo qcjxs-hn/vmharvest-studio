@@ -3735,12 +3735,11 @@ def test_link_path_handles_target_above() -> None:
         "曲线退化成直线了"
 
 
-def test_drag_preview_starts_at_same_point_as_finished_edge() -> None:
-    """拖线时的**预览线**和松手后的**成品线**必须从同一个点出发。
+def test_branch_out_starts_are_two_ports() -> None:
+    """分支积木的成品线从底部两个出点出发，不是底部中点。
 
-    以前预览线固定写 `_port_out()`（底部中点），而分支的成品线从底部
-    两个出点出去。于是拖的时候看着像"从积木正中间拉出来的"，
-    松手后又变成两根——同一件事两个样子。现在两边都走 `_out_starts()`。
+    以前成品线两根都从 `rect.center()` 出去，两个出点等于白画；
+    看着就像"线从积木正中间出来的"。
     """
     from PySide6.QtCore import QPoint, QPointF
 
@@ -3765,6 +3764,60 @@ def test_drag_preview_starts_at_same_point_as_finished_edge() -> None:
     plain = _order(flow)[0]
     assert view._out_starts(plain) == [view._port_out(plain)]
     assert isinstance(view._out_starts(plain)[0], QPointF)
+
+
+def test_drag_preview_follows_only_the_port_pressed() -> None:
+    """从哪个出点按下拖线，就只有那一个点的线跟着鼠标。
+
+    分支有两个出点，但拖的时候手只在一个口上。早先预览线一次画两根，
+    用户从左边拉，右边那根也出来，看着像"两条线从积木中间一起冒出来"。
+    """
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+
+    from studio.model import Block, Match, Step
+
+    game, flow, view = _graph_fixture()
+    br = Step(name="有亮亮吗", action="branch",
+              match=Match.from_dict({"by": "ocr", "text": "亮亮"}))
+    br.then_steps = []
+    br.else_steps = []
+    game.blocks.append(Block(key="bry3", label="有亮亮吗", steps=[br]))
+    node = view.add_block("bry3", QPoint(500, 120))
+    ports = view._branch_ports(node)
+
+    def send(kind, pt):
+        events = {"press": QMouseEvent.MouseButtonPress,
+                  "move": QMouseEvent.MouseMove,
+                  "release": QMouseEvent.MouseButtonRelease}
+        buttons = Qt.NoButton if kind == "release" else Qt.LeftButton
+        ev = QMouseEvent(events[kind], QPointF(pt), buttons, Qt.LeftButton, Qt.NoModifier)
+        {"press": view.mousePressEvent,
+         "move": view.mouseMoveEvent,
+         "release": view.mouseReleaseEvent}[kind](ev)
+
+    def preview_points() -> list:
+        """复刻 _paint_edge 里拖拽预览的取点逻辑。"""
+        if not (view._link_from and view._link_to is not None):
+            return []
+        if view._link_side:
+            return [view._branch_ports(view._link_from)[view._link_side]]
+        return view._out_starts(view._link_from)
+
+    for side in ("then", "else"):
+        start = ports[side]
+        send("press", start)
+        assert view._link_from == node, side
+        assert view._link_side == side, f"按下 {side} 却记成 {view._link_side!r}"
+
+        send("move", QPointF(start.x() + 100, start.y() + 180))
+        points = preview_points()
+        assert len(points) == 1, f"从 {side} 拖出了 {len(points)} 根线"
+        assert points[0].toPoint() == start.toPoint(), \
+            f"从 {side} 拖，线却从 {points[0]} 出发"
+
+        send("release", QPointF(start.x() + 100, start.y() + 180))
+        assert view._link_side == "", "松手后要清掉拖拽的出口"
 
 
 def test_flow_page_has_both_views() -> None:

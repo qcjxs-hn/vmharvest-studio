@@ -87,6 +87,9 @@ class FlowGraphView(QWidget):
         # 连线拖拽
         self._link_from = ""
         self._link_to: QPointF | None = None
+        #: 拖着的是分支的哪个出口（``then`` / ``else``；普通出点为空串）。
+        #: 用户从左边那个口拉线，就只画左边那根，另一个口不动。
+        self._link_side = ""
         #: 拖入点重连时：被拖的那个"下游"节点
         self._relink_to = ""
         # 选中的连线 (from, to)；None 表示没选中线
@@ -120,6 +123,7 @@ class FlowGraphView(QWidget):
         self._drag_id = ""
         self._link_from = ""
         self._link_to = None
+        self._link_side = ""
         self._relink_to = ""
         self._hover_id = ""
         self._selected_edge = None
@@ -782,10 +786,13 @@ class FlowGraphView(QWidget):
             pen.setStyle(Qt.DashLine)
             painter.setPen(pen)
             painter.setBrush(Qt.NoBrush)
-            # 起点的取法和"画成品线"一致：分支要分两根，从两个点出去。
-            # 以前这里只取 _port_out（底部中点），拖的时候看着就是从积木
-            # 正中间出来的，和松手后连上的样子对不上。
-            starts = self._out_starts(self._link_from)
+            # 只画用户按住的那一个出口出去的线。分支有两个出点，但拖的
+            # 时候手只在一个口上——两个都画出来会像"从积木正中间出来两根"。
+            # （松手后才有两根，因为那时两个口都连上了同一个下游。）
+            if self._link_side:
+                starts = [self._branch_ports(self._link_from)[self._link_side]]
+            else:
+                starts = self._out_starts(self._link_from)
             for start in starts:
                 painter.drawPath(self._link_path(start, self._link_to))
 
@@ -1329,7 +1336,12 @@ class FlowGraphView(QWidget):
         return "", ""
 
     def _port_hit(self, pos: QPoint) -> tuple[str, str]:
-        """命中了哪个接点。返回 ``(节点id, in|out)``。
+        """命中了哪个接点。返回 ``(节点id, in|out)``。"""
+        item_id, side, _port = self._port_hit_detail(pos)
+        return (item_id, side)
+
+    def _port_hit_detail(self, pos: QPoint) -> tuple[str, str, str]:
+        """命中了哪个接点，**并且是哪一个口**。返回 ``(节点id, in|out, 口名)``。
 
         判定用**欧氏**距离：曼哈顿的判定区是菱形，斜着点明明在圆点上，
         算出来却超了半径，用户觉得"对不准"。
@@ -1337,10 +1349,12 @@ class FlowGraphView(QWidget):
         半径分两种：**入点比出点更大**。出点长在节点底边上、离下一项很近，
         半径大了会挡住点连线；入点周围通常空着，放大到 24px 才好点中。
 
-        分支节点有两个出点（底部左右），两个都要能命中。
+        分支节点有两个出点（底部左右），两个都要能命中，而且要说出是
+        哪一个（``then`` / ``else``）——用户从左边那个拉线，就只能有左边
+        那根线跟着鼠标走，不能两根一起出来。``口名`` 对普通出点是空串。
         """
         point = QPointF(pos)
-        best = ("", "")
+        best = ("", "", "")
         best_dist = 1e9
         for item in self._items() + self._floating():
             if item.get("kind") == "note":
@@ -1351,17 +1365,14 @@ class FlowGraphView(QWidget):
             dist_in = ((point.x() - port_in.x()) ** 2
                        + (point.y() - port_in.y()) ** 2) ** 0.5
             if dist_in < IN_HIT and dist_in < best_dist:
-                best, best_dist = (item_id, "in"), dist_in
+                best, best_dist = (item_id, "in", ""), dist_in
             # 出点：分支有两个，普通节点一个
-            if self._branch_of(item_id) is not None:
-                outs = list(self._branch_ports(item_id).values())
-            else:
-                outs = [self._port_out(item_id)]
-            for port in outs:
+            ports = self._branch_ports(item_id) if self._branch_of(item_id) is not None else {}
+            for name, port in (ports.items() if ports else [("", self._port_out(item_id))]):
                 dist = ((point.x() - port.x()) ** 2
                         + (point.y() - port.y()) ** 2) ** 0.5
                 if dist < PORT_HIT and dist < best_dist:
-                    best, best_dist = (item_id, "out"), dist
+                    best, best_dist = (item_id, "out", name), dist
         return best
 
     def _edge_at(self, pos: QPoint) -> tuple[str, str] | None:
@@ -1487,9 +1498,10 @@ class FlowGraphView(QWidget):
                 return
             # 3) 接点 → 拖出连线 / 重连。要排在线段判定**前面**：接点就长在
             #    节点边上，线段端点也在这里，先判线段会把"拖新线"吃成"选中旧线"
-            port_id, side = self._port_hit(pos)
+            port_id, side, port_side = self._port_hit_detail(pos)
             if port_id and side == "out":
                 self._link_from = port_id
+                self._link_side = port_side
                 self._link_to = QPointF(pos)
                 self._selected_edge = None
                 self.update()
@@ -1737,6 +1749,7 @@ class FlowGraphView(QWidget):
             relink = self._relink_to
             self._relink_to = ""
             self._link_from = ""
+            self._link_side = ""
             self._link_to = None
             if (target and target != relink and self.flow is not None
                     and not self.is_floating(relink)):
@@ -1772,6 +1785,7 @@ class FlowGraphView(QWidget):
                 target = self._node_near(pos)
             source = self._link_from
             self._link_from = ""
+            self._link_side = ""
             self._link_to = None
             if not target:
                 self.message.emit("没连上：松手的位置不在任何积木上", "warn")
