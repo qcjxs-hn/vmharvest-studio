@@ -3325,6 +3325,71 @@ def test_graph_content_height_grows_with_nodes() -> None:
     assert full > empty, f"加了 10 个节点高度没变：{empty} -> {full}"
 
 
+def test_graph_link_drop_tolerates_edge_of_node() -> None:
+    """拖连线松手时，鼠标在节点**边缘或刚出边界**也要算命中。
+
+    用户报"有线出来没连上"：松手判定用 ``_node_at``（严格的点在矩形内），
+    而拖线时鼠标经常停在节点边缘、或者刚出边界一点点，于是线画出来了
+    却什么都没发生。
+    """
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+
+    _game, flow, view = _graph_fixture()
+    spare = [b.key for b in _game.blocks
+             if not any(i.get("block") == b.key for i in flow.items)][:3]
+    assert len(spare) >= 2
+    for n, key in enumerate(spare):
+        flow.items.append({"kind": "block", "block": key, "disabled": False,
+                           "id": f"tail{n}"})
+    view.tidy_layout()
+    ids = _order(flow)
+    assert len(ids) >= 4
+
+    def drag_to(src: str, target: QPoint) -> None:
+        start = view._port_out(src).toPoint()
+        for kind, pos in (("press", start), ("move", target),
+                          ("release", target)):
+            ev = QMouseEvent(
+                {"press": QMouseEvent.MouseButtonPress,
+                 "move": QMouseEvent.MouseMove,
+                 "release": QMouseEvent.MouseButtonRelease}[kind],
+                QPointF(pos), QPointF(view.mapToGlobal(pos)), Qt.LeftButton,
+                Qt.LeftButton if kind != "move" else Qt.NoButton, Qt.NoModifier)
+            getattr(view, {"press": "mousePressEvent", "move": "mouseMoveEvent",
+                           "release": "mouseReleaseEvent"}[kind])(ev)
+
+    # 每次用第一项拖到最后一项：它们不相邻，拖过去顺序必然变
+    for label, offset in (
+            ("入点正中", 0),
+            ("入点上方 8px（节点外）", -8),
+            ("顶部边缘偏左 60px", None)):
+        # 重置成固定顺序
+        for n, item in enumerate(flow.items):
+            item["_x"], item["_y"] = 110, 30 + n * (68 + 46)
+        view._reload_positions()
+        src = _order(flow)[0]
+        dst = _order(flow)[-1]
+        before = _order(flow)
+        port = view._port_in(dst).toPoint()
+        if offset is None:
+            target = QPoint(port.x() - 60, port.y())
+        else:
+            target = QPoint(port.x(), port.y() + offset)
+        drag_to(src, target)
+        assert _order(flow) != before, \
+            f"{label}：拖到 {target} 松手什么都没发生"
+
+    # 拖到远离所有节点的空白处：不该命中任何节点
+    for n, item in enumerate(flow.items):
+        item["_x"], item["_y"] = 110, 30 + n * (68 + 46)
+    view._reload_positions()
+    before = _order(flow)
+    src = before[0]
+    drag_to(src, QPoint(700, 640))   # 节点都在 x=110~310，这里是空白
+    assert _order(flow) == before, "拖到空白处不该命中任何节点"
+
+
 def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication

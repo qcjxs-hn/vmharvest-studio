@@ -1574,6 +1574,28 @@ class FlowGraphView(QWidget):
             self.setCursor(Qt.ArrowCursor)
         super().mouseMoveEvent(event)
 
+    def _node_near(self, pos: QPoint, margin: int = 14) -> str:
+        """点到节点**外面一点点**也算命中。
+
+        松手容错：拖线时鼠标经常停在节点边缘或刚出边界，严格的"点在矩形
+        内"会判成没命中，线就白画了。这里把矩形外扩 ``margin`` 像素再判，
+        优先取离得最近的那个。
+        """
+        point = QPointF(pos)
+        best = ""
+        best_dist = None
+        for item in self._all_nodes():
+            item_id = str(item.get("id") or "")
+            rect = self._rect_of(item_id).adjusted(-margin, -margin, margin, margin)
+            if not rect.contains(point):
+                continue
+            # 中心距离最近的优先（避免两个节点外扩区域重叠时选错）
+            center = self._rect_of(item_id).center()
+            dist = (point - center).manhattanLength()
+            if best_dist is None or dist < best_dist:
+                best, best_dist = item_id, dist
+        return best
+
     def _hover_target_at(self, pos: QPoint) -> str:
         """鼠标所在的节点——**包括它上方的悬停小按钮区域**。
 
@@ -1630,7 +1652,17 @@ class FlowGraphView(QWidget):
             self.update()
             return
         if self._link_from:
+            # 目标判定要宽容：用户常常在节点**边缘**、或者刚出边界一点点
+            # 就松手，_node_at 用的是"点在矩形内"，这时候命不中，于是
+            # 拖出来的线看着画了却什么都没发生（"有线出来没连上"）。
+            # 依次放宽：点在节点内 → 点在接点附近 → 矩形外扩一圈。
             target = self._node_at(pos)
+            if not target:
+                port_id, _side = self._port_hit(pos)
+                if port_id:
+                    target = port_id
+            if not target:
+                target = self._node_near(pos)
             source = self._link_from
             self._link_from = ""
             self._link_to = None
