@@ -652,6 +652,15 @@ class Flow:
     #: 拖到空白处新建的积木先落在这里，等用户把它拖到两个节点之间才接进流程。
     #: 只存 studio.json，**永不导出到 flow.json**，引擎完全看不到。
     floating: list[dict[str, Any]] = field(default_factory=list)
+    #: **连线的独立数据**，照 AntV G6 的模型：`[[source_id, target_id], ...]`
+    #:
+    #: 关键区别：连线是**独立对象**，不是"两项相邻"推导出来的。
+    #: 所以删线 = 从这张表里删掉一条，节点、顺序、位置全都不受影响。
+    #: 这是用户反复要的"删线只删线"。
+    #:
+    #: 只在 studio.json 里存；推进 flow.json 时按它决定顺序——
+    #: 从上往下沿着连线走，走不到的（没接上的）就不推。
+    edges: list[list[str]] = field(default_factory=list)
     #: extends：继承另一个流程（原样透传；本应用里编辑 items 就是最终结果）
     extends: str = ""
     #: 该流程产出的业务图文件名（按出现顺序推导，可在 GUI 里看）
@@ -660,6 +669,75 @@ class Flow:
     def block_keys(self) -> list[str]:
         return [str(i.get("block")) for i in self.items if i.get("kind") == "block"]
 
+    # --- 连线（照 G6 的数据模型：连线是独立对象） ---------------------
+    def link_edges(self) -> list[list[str]]:
+        """当前有效的连线（两端节点都还在流程里）。"""
+        alive = {str(i.get("id") or "") for i in self.items}
+        out: list[list[str]] = []
+        for pair in self.edges:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                continue
+            src, dst = str(pair[0]), str(pair[1])
+            if src in alive and dst in alive and src != dst:
+                out.append([src, dst])
+        return out
+
+    def ensure_edges(self) -> None:
+        """老数据（没有 edges 字段）→ 按列表顺序自动生成一条链。"""
+        if self.edges:
+            return
+        ids = [str(i.get("id") or "") for i in self.items]
+        self.edges = [[a, b] for a, b in zip(ids, ids[1:]) if a and b]
+
+    def remove_edge(self, src: str, dst: str) -> bool:
+        """删掉一条连线。**只删连线数据**，节点和顺序都不动。"""
+        self.ensure_edges()
+        before = len(self.edges)
+        self.edges = [p for p in self.edges
+                      if not (isinstance(p, (list, tuple)) and len(p) == 2
+                              and str(p[0]) == src and str(p[1]) == dst)]
+        return len(self.edges) != before
+
+    def add_edge(self, src: str, dst: str) -> bool:
+        """加一条连线（已存在就不重复加）。"""
+        self.ensure_edges()
+        if not src or not dst or src == dst:
+            return False
+        if [src, dst] in self.link_edges():
+            return False
+        self.edges.append([src, dst])
+        return True
+
+    def run_order(self) -> list[dict[str, Any]]:
+        """从第一项开始**沿着连线往下走**，得到真正会执行的那串积木。
+
+        走不到的（没接上的）不执行——这就是"没接上的流程不运行"。
+        同一个节点可能出现多次（循环连线），加了次数上限防止死循环。
+        """
+        self.ensure_edges()
+        by_id = {str(i.get("id") or ""): i for i in self.items}
+        if not by_id:
+            return []
+        outgoing: dict[str, list[str]] = {}
+        incoming: set[str] = set()
+        for src, dst in self.link_edges():
+            outgoing.setdefault(src, []).append(dst)
+            incoming.add(dst)
+        # 起点：没有任何入线的节点里排在最前面的那个
+        starts = [str(i.get("id") or "") for i in self.items
+                  if str(i.get("id") or "") not in incoming]
+        start = starts[0] if starts else str(self.items[0].get("id") or "")
+
+        order: list[dict[str, Any]] = []
+        seen: dict[str, int] = {}
+        node = start
+        while node and node in by_id and seen.get(node, 0) < 3:
+            seen[node] = seen.get(node, 0) + 1
+            order.append(by_id[node])
+            nxt = outgoing.get(node) or []
+            node = nxt[0] if nxt else ""
+        return order
+
     def as_dict(self) -> dict[str, Any]:
         data = {"key": self.key, "label": self.label or self.key,
                 "description": self.description, "enabled": self.enabled,
@@ -667,6 +745,8 @@ class Flow:
                 "color": self.color, "items": copy.deepcopy(self.items), "_id": self.id}
         if self.floating:
             data["_floating"] = copy.deepcopy(self.floating)
+        if self.edges:
+            data["_edges"] = [list(p) for p in self.edges]
         return data
 
     @classmethod
@@ -700,6 +780,14 @@ class Flow:
             if entry_id:
                 seen.add(entry_id)
             floating.append(entry)
+        # 连线数据。老数据没有 _edges → 留空，后面 ensure_edges() 会按
+        # 列表顺序生成一条链，行为和以前一致。
+        edges: list[list[str]] = []
+        for pair in (raw.get("_edges") or []):
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                a, b = str(pair[0]), str(pair[1])
+                if a and b and a != b:
+                    edges.append([a, b])
         return cls(
             id=str(raw.get("_id") or new_id()),
             key=str(raw.get("key") or "flow"),
@@ -708,6 +796,7 @@ class Flow:
             enabled=bool(raw.get("enabled", True)),
             items=items,
             floating=floating,
+            edges=edges,
             extends=str(raw.get("extends") or ""),
             color=str(raw.get("color") or "#7B61FF"),
         )

@@ -3379,6 +3379,91 @@ def test_graph_content_height_grows_with_nodes() -> None:
     assert full > empty, f"加了 10 个节点高度没变：{empty} -> {full}"
 
 
+def test_flow_edges_are_independent_data() -> None:
+    """连线是**独立数据**（照 AntV G6 的模型）：删线只删线，能连回去。
+
+    用户："又回到积木与积木连不回去了"、"看看 antvG6 这么设计的"。
+
+    G6 里连线是 {source, target} 独立对象，addEdgeData / removeEdgeData
+    增删它，节点位置和顺序完全不受影响。studio 原来把连线当成"列表相邻"
+    推导出来，所以怎么删线都会牵动节点。
+    """
+    from studio.model import Block, Flow, Game, Step
+
+    blocks = [Block(key=f"k{i}", label=f"积木{i}",
+                    steps=[Step(name="s", action="press")]) for i in range(4)]
+    flow = Flow(key="main", items=[{"kind": "block", "block": f"k{i}",
+                                    "id": f"i{i}"} for i in range(4)])
+    game = Game(key="gg", name="gg", blocks=blocks, flows=[flow])
+
+    # 老数据没有 edges → 自动按顺序生成
+    flow.ensure_edges()
+    assert flow.link_edges() == [["i0", "i1"], ["i1", "i2"], ["i2", "i3"]]
+    assert [str(i.get("id")) for i in flow.run_order()] == ["i0", "i1", "i2", "i3"]
+
+    # 删一条：节点一个不动，只是走不到后面了
+    assert flow.remove_edge("i1", "i2") is True
+    assert len(flow.items) == 4, "删线不能动节点"
+    assert [str(i.get("id")) for i in flow.run_order()] == ["i0", "i1"], \
+        "没接上的下面不该跑"
+
+    # 连回去
+    assert flow.add_edge("i1", "i2") is True
+    assert [str(i.get("id")) for i in flow.run_order()] == ["i0", "i1", "i2", "i3"]
+
+    # 重复加同一条不该重复
+    assert flow.add_edge("i1", "i2") is False
+    assert flow.link_edges().count(["i1", "i2"]) == 1
+
+
+def test_flow_edges_roundtrip() -> None:
+    """连线要存进 studio.json 并读回来。"""
+    from studio.model import Flow
+
+    flow = Flow(key="f", items=[
+        {"kind": "block", "block": "a", "id": "i0"},
+        {"kind": "block", "block": "b", "id": "i1"},
+        {"kind": "block", "block": "c", "id": "i2"},
+    ])
+    flow.edges = [["i0", "i2"]]        # 故意跳过 i1
+    raw = flow.as_dict()
+    assert raw["_edges"] == [["i0", "i2"]]
+
+    back = Flow.from_dict(raw)
+    assert back.edges == [["i0", "i2"]]
+    # i1 没接上，不参与运行
+    assert [str(i.get("id")) for i in back.run_order()] == ["i0", "i2"]
+
+
+def test_graph_delete_edge_keeps_nodes_and_can_relink() -> None:
+    """图里删线 → 节点不动 → 能连回去。"""
+    from PySide6.QtCore import QPoint
+
+    _game, flow, view = _graph_fixture()
+    spare = [b.key for b in _game.blocks
+             if not any(i.get("block") == b.key for i in flow.items)][:3]
+    for n, key in enumerate(spare):
+        flow.items.append({"kind": "block", "block": key, "disabled": False,
+                           "id": f"ln{n}"})
+    view.tidy_layout()
+    ids = _order(flow)
+    assert len(ids) >= 4
+    view.restore_all_links()
+    before_nodes = list(ids)
+
+    src, dst = ids[1], ids[2]
+    view._selected_edge = (src, dst)
+    assert view.delete_selected_edge() is True
+
+    # 节点一个不动
+    assert _order(flow) == before_nodes, "删线动了节点"
+    assert (src, dst) not in view._edges(), "线还在"
+
+    # 能连回去
+    assert view.restore_link(dst) is True
+    assert (src, dst) in view._edges(), "连不回去"
+
+
 def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
