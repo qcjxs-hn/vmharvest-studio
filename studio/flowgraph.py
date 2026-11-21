@@ -80,6 +80,8 @@ class FlowGraphView(QWidget):
         # 连线拖拽
         self._link_from = ""
         self._link_to: QPointF | None = None
+        #: 拖入点重连时：被拖的那个"下游"节点
+        self._relink_to = ""
         # 选中的连线 (from, to)；None 表示没选中线
         self._selected_edge: tuple[str, str] | None = None
         # 悬停
@@ -110,6 +112,8 @@ class FlowGraphView(QWidget):
         self._anchor = ""
         self._drag_id = ""
         self._link_from = ""
+        self._link_to = None
+        self._relink_to = ""
         self._hover_id = ""
         self._selected_edge = None
         self._pan = QPoint(0, 0)
@@ -569,6 +573,9 @@ class FlowGraphView(QWidget):
         # 连线
         for src, dst in self._edges():
             self._paint_edge(painter, src, dst)
+        # 选中的连线上画一个 ✕ 按钮（点它就剪断）
+        if self._selected_edge is not None and self._selected_edge in self._edges():
+            self._paint_edge_mini(painter, *self._selected_edge)
         # 正在拖的连线
         if self._link_from and self._link_to is not None:
             pen = QPen(QColor("#7B61FF"))
@@ -688,6 +695,45 @@ class FlowGraphView(QWidget):
         painter.setBrush(Qt.NoBrush)
         painter.drawPath(self._link_path(start, end))
         self._draw_arrow(painter, end, color)
+
+    def _edge_mid_point(self, src: str, dst: str) -> QPointF:
+        """这条线上放"剪断"按钮的位置。
+
+        不放在正中间：正中间往往紧挨箭头，按钮会把箭头盖住。
+        取 35% 处，离起点近一点，线上还有空间。
+        """
+        end = self._port_in(dst)
+        branch = self._branch_of(src)
+        if branch is not None:
+            ports = self._branch_ports(src)
+            path = self._branch_link_path(ports["then"], end)
+        else:
+            path = self._link_path(self._port_out(src), end)
+        return path.pointAtPercent(0.35)
+
+    def _edge_mini_rect(self, src: str, dst: str) -> QRectF:
+        mid = self._edge_mid_point(src, dst)
+        size = 22
+        return QRectF(mid.x() - size / 2, mid.y() - size / 2, size, size)
+
+    def _paint_edge_mini(self, painter: QPainter, src: str, dst: str) -> None:
+        """选中连线的中点画一个剪刀按钮：点它就能剪断。"""
+        box = self._edge_mini_rect(src, dst)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(QColor("#EF4444")))
+        painter.drawEllipse(box)
+        font = QFont()
+        font.setPixelSize(12)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QColor("#FFFFFF"))
+        painter.drawText(box, Qt.AlignCenter, "✕")
+
+    def _edge_mini_at(self, pos: QPoint) -> tuple[str, str] | None:
+        edge = self._selected_edge
+        if edge is None:
+            return None
+        return edge if self._edge_mini_rect(*edge).contains(QPointF(pos)) else None
 
     def _branch_link_path(self, start: QPointF, end: QPointF) -> QPainterPath:
         """从右侧出口平滑绕回下游节点顶部。
@@ -867,6 +913,15 @@ class FlowGraphView(QWidget):
                          Qt.AlignLeft | Qt.AlignVCenter,
                          _elide(painter, "未接入流程 · 拖到两个节点之间才生效", text_w))
 
+        # 出点也要画：没有点就没法从它拖线，用户直接说"积木没有点"。
+        # 虚线空心点 = 这个点还没接上任何东西。
+        port = self._port_out(item_id)
+        painter.setPen(QPen(QColor("#6B7A94") if not hovered else QColor("#9B8BFF"),
+                            1.6))
+        painter.setBrush(QBrush(QColor("#0F1522")))
+        painter.drawEllipse(port, PORT_R, PORT_R)
+        painter.setBrush(Qt.NoBrush)
+
         if hovered:
             self._paint_mini_buttons(painter, rect, False)
 
@@ -976,36 +1031,65 @@ class FlowGraphView(QWidget):
         return "", ""
 
     def _port_hit(self, pos: QPoint) -> tuple[str, str]:
-        """命中了哪个接点。返回 ``(节点id, in|out)``。"""
-        for item in self._items():
+        """命中了哪个接点。返回 ``(节点id, in|out)``。
+
+        判定半径不能太大：以前是 ``PORT_HIT * 2`` = 22px，把节点上下各
+        22px 都算成接点，用户想点连线中间时老是先命中接点，变成"拖新线"
+        而不是"选中这根线"。
+        """
+        best = ("", "")
+        best_dist = PORT_HIT
+        # 游离积木也要能拖线：它只有出点（还没接进流程，无所谓入点）
+        for item in self._items() + self._floating():
             if item.get("kind") == "note":
                 continue
             item_id = str(item.get("id") or "")
-            out = self._port_out(item_id)
-            if (QPointF(pos) - out).manhattanLength() < PORT_HIT * 2:
-                return item_id, "out"
-            inn = self._port_in(item_id)
-            if (QPointF(pos) - inn).manhattanLength() < PORT_HIT * 2:
-                return item_id, "in"
-        return "", ""
+            for side, port in (("out", self._port_out(item_id)),
+                               ("in", self._port_in(item_id))):
+                dist = (QPointF(pos) - port).manhattanLength()
+                if dist < best_dist:
+                    best, best_dist = (item_id, side), dist
+        return best
 
     def _edge_at(self, pos: QPoint) -> tuple[str, str] | None:
         """点到某条连线了吗。返回 ``(from, to)``。
 
-        采样点必须和 ``_link_path`` 画的是同一条曲线（竖直三次贝塞尔），
-        以前按直线插值算，点和线画的位置对不上，点不准。
+        采样点必须和画出来的是同一条曲线。普通节点用 ``_link_path``、
+        分支节点用 ``_branch_link_path``（两条），漏了哪条都会点不中。
         """
         point = QPointF(pos)
+        # 判定距离用欧氏距离，曼哈顿会把斜向的容差放大到 ~1.4 倍
+        best = None
+        best_dist = 10.0
         for src, dst in self._edges():
-            path = self._link_path(self._port_out(src), self._port_in(dst))
-            for step in range(1, 25):
-                p = path.pointAtPercent(step / 24)
-                if (point - p).manhattanLength() < 9:
-                    return (src, dst)
-        return None
+            end = self._port_in(dst)
+            branch = self._branch_of(src)
+            if branch is not None:
+                ports = self._branch_ports(src)
+                paths = [self._branch_link_path(ports["then"], end),
+                         self._branch_link_path(ports["else"], end)]
+            else:
+                paths = [self._link_path(self._port_out(src), end)]
+            for path in paths:
+                for step in range(0, 31):
+                    p = path.pointAtPercent(step / 30)
+                    dist = ((point - p).x() ** 2 + (point - p).y() ** 2) ** 0.5
+                    if dist < best_dist:
+                        best, best_dist = (src, dst), dist
+        return best
 
     def delete_selected_edge(self) -> bool:
-        """删掉当前选中的连线 = 让两端不再相邻。"""
+        """剪断当前选中的连线。
+
+        **难点**：连线就是"列表里相邻"。只要两个节点还挨着，就一定有线。
+        所以"删线"只能等价于"让它们不再相邻"。而把 dst 挪到 src 前面
+        只是把顺序反过来——它们**仍然相邻**，只是线的方向反了，
+        用户看到的是"没删掉，还多了一根"。
+
+        真正能做到的是：把 dst 挪到**末尾**（离开 src 身边）。这样
+        src→dst 这条线确实没了；代价是 dst 的其它邻居关系会变。
+        这跟"拖动节点重排"是同一类操作，撤销能回去，所以可以接受。
+        """
         edge = self._selected_edge
         if edge is None or self.flow is None:
             return False
@@ -1014,12 +1098,15 @@ class FlowGraphView(QWidget):
         dst_item = self._by_id(dst)
         if src_item is None or dst_item is None:
             self._selected_edge = None
+            self.update()
+            return False
+        if dst_item not in self.flow.items:
+            self._selected_edge = None
+            self.update()
             return False
         self._push_undo()
-        # 把 dst 挪到 src 前面：src 和 dst 就不相邻了（等于剪断这条线）
         self.flow.items.remove(dst_item)
-        index = self.flow.items.index(src_item)
-        self.flow.items.insert(index, dst_item)
+        self.flow.items.append(dst_item)
         self._selected_edge = None
         self.update()
         self.changed.emit()
@@ -1058,7 +1145,11 @@ class FlowGraphView(QWidget):
     def mousePressEvent(self, event) -> None:  # noqa: N802
         pos = event.position().toPoint()
         if event.button() == Qt.LeftButton:
-            # 小按钮
+            # 1) 选中连线上的 ✕ 按钮 → 剪断
+            if self._edge_mini_at(pos) is not None:
+                self.delete_selected_edge()
+                return
+            # 2) 节点上的悬停小按钮
             node_id, btn = self._mini_at(pos)
             if node_id:
                 if btn == "edit":
@@ -1067,7 +1158,26 @@ class FlowGraphView(QWidget):
                     self.selection = [node_id]
                     self.delete_selection()
                 return
-            # 点到连线 → 选中这条线（Delete 可删）
+            # 3) 接点 → 拖出连线 / 重连。要排在线段判定**前面**：接点就长在
+            #    节点边上，线段端点也在这里，先判线段会把"拖新线"吃成"选中旧线"
+            port_id, side = self._port_hit(pos)
+            if port_id and side == "out":
+                self._link_from = port_id
+                self._link_to = QPointF(pos)
+                self._selected_edge = None
+                self.update()
+                return
+            if port_id and side == "in":
+                # 拖入点 = 重连：这条线的"下游"是 port_id，改接到别处去
+                self._relink_to = port_id
+                self._link_to = QPointF(pos)
+                # 画出它现在连着谁，拖的时候有根线跟着走
+                src = self._upstream_of(port_id)
+                self._link_from = src
+                self._selected_edge = None
+                self.update()
+                return
+            # 4) 点到连线 → 选中（选中后中点出现 ✕，Delete 也能删）
             edge = self._edge_at(pos)
             if edge is not None:
                 self._selected_edge = edge
@@ -1076,13 +1186,6 @@ class FlowGraphView(QWidget):
                 self.update()
                 return
             self._selected_edge = None
-            # 接点 → 拖连线
-            port_id, side = self._port_hit(pos)
-            if port_id and side == "out":
-                self._link_from = port_id
-                self._link_to = QPointF(pos)
-                self.update()
-                return
             item_id = self._node_at(pos)
             if item_id:
                 if event.modifiers() & Qt.ControlModifier:
@@ -1184,15 +1287,71 @@ class FlowGraphView(QWidget):
                 return node_id
         return ""
 
+    def _upstream_of(self, item_id: str) -> str:
+        """列表里排在这个节点前面、并且直接连着它的那个节点。"""
+        items = self._items()
+        for index, item in enumerate(items):
+            if str(item.get("id") or "") == item_id and index > 0:
+                return str(items[index - 1].get("id") or "")
+        return ""
+
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         pos = event.position().toPoint()
-        if self._link_from:
+        if self._relink_to:
+            # 重连：把 _relink_to 这个下游节点接到松手的那个节点后面
             target = self._node_at(pos)
-            if target and target != self._link_from:
-                # "连一条 A→B 的线" = 把 A 挪到 B 前面，让它们相邻
-                self.move_before(self._link_from, target)
+            relink = self._relink_to
+            self._relink_to = ""
             self._link_from = ""
             self._link_to = None
+            if (target and target != relink and self.flow is not None
+                    and not self.is_floating(relink)):
+                target_item = self._by_id(target)
+                relink_item = self._by_id(relink)
+                if (target_item is not None and relink_item is not None
+                        and target_item in self.flow.items
+                        and relink_item in self.flow.items
+                        and not self.is_floating(target)):
+                    moved = self._by_id(relink)
+                    if moved in self.flow.items:
+                        old = self.flow.items.index(moved)
+                        self.flow.items.remove(moved)
+                        new = self.flow.items.index(target_item) + 1
+                        if new == old:
+                            self.flow.items.insert(old, moved)
+                        else:
+                            self._push_undo()
+                            self.flow.items.insert(new, moved)
+                            self.changed.emit()
+            self.update()
+            return
+        if self._link_from:
+            target = self._node_at(pos)
+            source = self._link_from
+            self._link_from = ""
+            self._link_to = None
+            if target and target != source and self.flow is not None:
+                floating = self.is_floating(source)
+                target_ok = not self.is_floating(target)
+                if floating and target_ok:
+                    # 游离积木拖线到流程节点 → 接进流程，排在那个节点后面。
+                    # 这是最自然的一条路径：拖出线就说明"我要它接在这儿"。
+                    target_item = self._by_id(target)
+                    if target_item is not None and target_item in self.flow.items:
+                        self._push_undo()
+                        item = self._by_id(source)
+                        if item is not None:
+                            self.flow.floating.remove(item)
+                            self.flow.items.insert(
+                                self.flow.items.index(target_item) + 1, item)
+                            self.changed.emit()
+                elif not floating and not target_ok:
+                    # 流程节点连到游离积木上：把它接到这个位置之后
+                    self.move_before(source, self._items()[0].get("id")
+                                     if self._items() else "")
+                elif not floating and target_ok:
+                    # 普通情况："连一条 A→B 的线" = 把 A 挪到 B 前面，让它们相邻
+                    self.move_before(source, target)
             self.update()
             return
         if self._drag_id:

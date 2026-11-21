@@ -2583,6 +2583,103 @@ def test_graph_notes_are_painted() -> None:
     assert len(colors) > 1, f"便签区域是纯色，没画出来：{colors}"
 
 
+def test_graph_floating_has_output_port() -> None:
+    """游离积木也要有出点——没有点就没法从它拖线。
+
+    用户原话："拖得积木和插入的积木都没有点"。虚线上画个空心圆表示
+    "这个点还没接上任何东西"。
+    """
+    from PySide6.QtCore import QPoint
+
+    _game, _flow, view = _graph_fixture()
+    free = view.add_block("ocr_click", QPoint(500, 60))
+    port = view._port_out(free)
+    hit = view._port_hit(QPoint(int(port.x()), int(port.y())))
+    assert hit == (free, "out"), f"游离积木的出点命中不了：{hit}"
+
+
+def test_graph_selected_edge_shows_delete_button() -> None:
+    """选中连线后中点出现 ✕ 按钮，点它就剪断。
+
+    用户问"为什么流程上的连线不能删除"——除了 Delete 键，还得有能点的东西。
+    """
+    from PySide6.QtCore import QPoint
+
+    _game, flow, view = _graph_fixture()
+    ids = _order(flow)
+    src, dst = ids[0], ids[1]
+
+    # 点在线上 → 选中
+    mid = view._edge_mid_point(src, dst).toPoint()
+    assert view._edge_at(mid) == (src, dst), view._edge_at(mid)
+
+    view._selected_edge = (src, dst)
+    button = view._edge_mini_rect(src, dst)
+    assert view._edge_mini_at(button.center().toPoint()) == (src, dst)
+
+    # 点 ✕ → 真的断开
+    assert view.delete_selected_edge() is True
+    assert _order(flow)[:2] != [src, dst], f"线没断：{_order(flow)}"
+    assert view._selected_edge is None
+
+
+def test_graph_port_hit_does_not_steal_edge_clicks() -> None:
+    """接点的命中范围不能太大，否则点线中间会变成"拖新线"。
+
+    以前是 PORT_HIT*2 = 22px，节点上下各 22px 都算接点。
+    """
+    from PySide6.QtCore import QPoint
+
+    _game, flow, view = _graph_fixture()
+    ids = _order(flow)
+    src, dst = ids[0], ids[1]
+    # 线中点离接点很远，不该被判成接点
+    mid = view._edge_mid_point(src, dst).toPoint()
+    assert view._port_hit(QPoint(int(mid.x()), int(mid.y()))) == ("", ""), \
+        "线中点被误判成接点"
+    assert view._edge_at(mid) == (src, dst)
+
+
+def test_graph_relink_by_dragging_input_port() -> None:
+    """拖节点**入点** = 重连：把这个节点改接到别的地方。
+
+    用户问"重连"——之前只能从出点拖出新线，改不了已有的连接。
+    """
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+
+    _game, flow, view = _graph_fixture()
+    ids = _order(flow)
+    assert len(ids) >= 3, ids
+    moving = ids[1]          # 要重连的节点
+    new_after = ids[2]       # 接到它后面
+
+    def send(kind, pos, btn=Qt.LeftButton):
+        ev = QMouseEvent(
+            {"press": QMouseEvent.MouseButtonPress,
+             "move": QMouseEvent.MouseMove,
+             "release": QMouseEvent.MouseButtonRelease}[kind],
+            QPointF(pos), QPointF(view.mapToGlobal(pos)), btn,
+            btn if kind != "move" else Qt.NoButton, Qt.NoModifier)
+        getattr(view, {"press": "mousePressEvent", "move": "mouseMoveEvent",
+                       "release": "mouseReleaseEvent"}[kind])(ev)
+
+    # 按住 moving 的入点
+    in_port = view._port_in(moving).toPoint()
+    send("press", in_port)
+    assert view._relink_to == moving, "拖入点应该进入重连模式"
+
+    # 拖到 new_after 上松手
+    target = view._rect_of(new_after).center().toPoint()
+    send("move", target)
+    send("release", target)
+
+    order = _order(flow)
+    assert order.index(moving) == order.index(new_after) + 1, \
+        f"没重连到 {new_after} 后面：{order}"
+    assert view._relink_to == "", "重连状态没清掉"
+
+
 def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
