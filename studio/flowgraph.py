@@ -61,6 +61,8 @@ class FlowGraphView(QWidget):
     selectionChanged = Signal(list)       # 选中的 item id 列表
     nodeDoubleClicked = Signal(str)       # 编辑这块积木
     requestAddBlock = Signal(object)      # 请求插入积木（参数：插入位置 {x,y}）
+    #: 图里要告诉用户一句话：``(文本, 级别)``，级别 ok/warn/info
+    message = Signal(str, str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1581,39 +1583,37 @@ class FlowGraphView(QWidget):
             self.update()
             return
         if self._link_from:
+            # 目标判定要宽容：用户常常在节点**边缘**、或者刚出边界一点点
+            # 就松手，_node_at 用的是"点在矩形内"，这时候命不中，于是
+            # 拖出来的线看着画了却什么都没发生。
             target = self._node_at(pos)
+            if not target:
+                port_id, _side = self._port_hit(pos)
+                if port_id:
+                    target = port_id
+            if not target:
+                target = self._node_near(pos)
             source = self._link_from
             self._link_from = ""
             self._link_to = None
-            if target and target != source and self.flow is not None:
-                floating = self.is_floating(source)
-                target_ok = not self.is_floating(target)
-                if floating and target_ok:
-                    # 游离积木拖线到流程节点 → 接进流程，排在那个节点后面。
-                    # 这是最自然的一条路径：拖出线就说明"我要它接在这儿"。
-                    target_item = self._by_id(target)
-                    if target_item is not None and target_item in self.flow.items:
-                        self._push_undo()
-                        item = self._by_id(source)
-                        if item is not None:
-                            self._drop_floating(source)
-                            self.flow.items.insert(
-                                self.flow.items.index(target_item) + 1, item)
-                            self.changed.emit()
-                elif not floating and not target_ok:
-                    # 流程节点连到游离积木上：把它接到这个位置之后
-                    self.move_before(source, self._items()[0].get("id")
-                                     if self._items() else "")
-                elif not floating and target_ok:
-                    # 从 A 的出点拖到 B 的入点 = **加一条 A→B 的连线**。
-                    # 照 G6 的模型，连线是独立数据：加一条就是加一条，
-                    # 节点位置和列表顺序都不动。
-                    self._push_undo()
-                    added = self.flow.add_edge(source, target)
+            if not target:
+                self.message.emit("没连上：松手的位置不在任何积木上", "warn")
+            elif target == source:
+                self.message.emit("没连上：起点和终点是同一块积木", "warn")
+            elif self.flow is not None:
+                # **统一：拖出点 → 入点 = 加一条连线。**
+                # 流程项、游离积木一视同仁——连线是独立数据（G6 模型），
+                # 加一条就是加一条，不改位置、不改顺序、不改流程成员。
+                self._push_undo()
+                if not self.flow.add_edge(source, target):
+                    self._undo.pop()
+                    self.message.emit("这两块积木已经连着", "info")
+                else:
                     self.update()
                     self.changed.emit()
-                    if not added:
-                        self._undo.pop()
+                    src_name = self._label_of(self._by_id(source) or {})[0]
+                    dst_name = self._label_of(self._by_id(target) or {})[0]
+                    self.message.emit(f"已连接「{src_name}」→「{dst_name}」", "ok")
             self.update()
             return
         if self._drag_id:

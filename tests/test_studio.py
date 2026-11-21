@@ -3464,6 +3464,77 @@ def test_graph_delete_edge_keeps_nodes_and_can_relink() -> None:
     assert (src, dst) in view._edges(), "连不回去"
 
 
+def test_floating_blocks_can_be_connected() -> None:
+    """游离积木也能连线：流程↔游离、游离↔游离都行。
+
+    用户："有顺序的积木可以连了，但是游离的积木还是不可以连"。
+
+    原因：《Flow.link_edges() 的"存活节点"只算 flow.items，游离积木不在
+    里面，于是它的连线被当成"端点不存在"过滤掉了。修法是把 floating
+    也算进存活集合；拖线松手也统一成"加一条连线"，不再对游离积木特殊处理。
+    """
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+
+    _game, flow, view = _graph_fixture()
+    spare = [b.key for b in _game.blocks
+             if not any(i.get("block") == b.key for i in flow.items)][:2]
+    assert spare
+    free1 = view.add_block(spare[0], QPoint(450, 60))
+    free2 = view.add_block(spare[1], QPoint(450, 260))
+    assert view.is_floating(free1) and view.is_floating(free2)
+    ids = _order(flow)
+
+    def drag(src: str, dst: str) -> None:
+        start = view._port_out(src).toPoint()
+        end = view._port_in(dst).toPoint()
+        for kind, pos in (("press", start),
+                          ("move", QPoint((start.x() + end.x()) // 2,
+                                          (start.y() + end.y()) // 2)),
+                          ("release", end)):
+            ev = QMouseEvent(
+                {"press": QMouseEvent.MouseButtonPress,
+                 "move": QMouseEvent.MouseMove,
+                 "release": QMouseEvent.MouseButtonRelease}[kind],
+                QPointF(pos), QPointF(view.mapToGlobal(pos)), Qt.LeftButton,
+                Qt.LeftButton if kind != "move" else Qt.NoButton, Qt.NoModifier)
+            getattr(view, {"press": "mousePressEvent", "move": "mouseMoveEvent",
+                           "release": "mouseReleaseEvent"}[kind])(ev)
+
+    # 游离 → 流程
+    drag(free1, ids[0])
+    assert (free1, ids[0]) in view._edges(), f"游离→流程没连上：{view._edges()}"
+    # 连线不该改变它是不是游离的
+    assert view.is_floating(free1), "连线不该把游离积木接进流程"
+
+    # 流程 → 游离
+    drag(ids[-1], free2)
+    assert (ids[-1], free2) in view._edges(), f"流程→游离没连上：{view._edges()}"
+
+    # 游离 → 游离
+    drag(free1, free2)
+    assert (free1, free2) in view._edges()
+
+
+def test_floating_links_survive_attach() -> None:
+    """游离积木接进流程后，它原有的连线要保留。"""
+    from PySide6.QtCore import QPoint
+
+    _game, flow, view = _graph_fixture()
+    ids = _order(flow)
+    spare = next((b.key for b in _game.blocks
+                  if not any(i.get("block") == b.key for i in flow.items)), None)
+    assert spare
+    free = view.add_block(spare, QPoint(450, 60))
+    assert view.is_floating(free)
+    assert flow.add_edge(free, ids[0]) is True
+
+    view.selection = [free]
+    assert view._attach_floating(free) is True
+    assert view.is_floating(free) is False
+    assert (free, ids[0]) in view._edges(), "接进流程后线丢了"
+
+
 def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication

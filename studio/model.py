@@ -671,8 +671,14 @@ class Flow:
 
     # --- 连线（照 G6 的数据模型：连线是独立对象） ---------------------
     def link_edges(self) -> list[list[str]]:
-        """当前有效的连线（两端节点都还在流程里）。"""
+        """当前有效的连线（两端节点都还在，流程项和游离积木都算）。
+
+        游离积木也要算进来：用户可以先画好 "游离积木 → 流程节点" 的线，
+        再把游离积木接进流程。要是这里把游离子过滤掉，那条线就会消失，
+        用户看到的是"游离积木连不上"。
+        """
         alive = {str(i.get("id") or "") for i in self.items}
+        alive |= {str(i.get("id") or "") for i in self.floating}
         out: list[list[str]] = []
         for pair in self.edges:
             if not isinstance(pair, (list, tuple)) or len(pair) != 2:
