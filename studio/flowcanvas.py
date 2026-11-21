@@ -1314,8 +1314,11 @@ class BlockLibrary(QWidget):
         needle = self.search.text().strip().lower()
         preset_keys = {p.key for p in PRESETS}
         counts = preset_counts(self.game)
-        total_have = sum(counts.get(g.key, 0) for g in PRESET_GROUPS)
-        total_all = sum(counts.get(f"{g.key}_total", 0) for g in PRESET_GROUPS)
+        # 两边口径要一致：只数「一键全装会装的那些」，否则装了条件分支之后
+        # have(20) > total(19)，按钮永远显示可点，用户以为一直没装完。
+        bulk_keys = {p.key for p in PRESETS if not p.needs_engine}
+        total_have = sum(1 for b in self.game.blocks if b.key in bulk_keys)
+        total_all = len(bulk_keys)
         self.lbl_presets.setText(f"{total_have}/{total_all}")
         # 有装过但定义过时的（预设升级过）→ 按钮改成「更新」，否则用户永远不知道
         stale = outdated_presets(self.game)
@@ -1328,11 +1331,10 @@ class BlockLibrary(QWidget):
             self.btn_presets.setProperty("stale", True)
         else:
             self.btn_presets.setText("装通用积木")
-            # 数量别写死：加预设的时候老是忘记同步文案
-            from .presets import PRESETS as _ALL_PRESETS
             self.btn_presets.setToolTip(
-                f"一键加入 {len(_ALL_PRESETS)} 块通用积木：等待 / OCR 识别点击 / 点图形 / "
-                "输文字 / 勾选复选框 / 条件分支…")
+                f"一键加入 {total_all} 块通用积木：等待 / OCR 识别点击 / 点图形 / "
+                "输文字 / 勾选复选框…\n"
+                "「条件分支」不在这儿——它需要新版采集端，请用分组下面的「补装」。")
             self.btn_presets.setVisible(total_have < total_all)
             self.btn_presets.setProperty("stale", False)
 
@@ -1353,20 +1355,24 @@ class BlockLibrary(QWidget):
             have, total = counts.get(group.key, 0), counts.get(f"{group.key}_total", 0)
             # 一块都没装、也没搜到 → 不占地方。但「条件分支」这种
             # 引擎还不支持的组要露出来，否则用户根本不知道有这个能力。
-            needs_engine_only = all(
-                p.needs_engine for p in PRESETS if p.group == group.key)
-            if not items and not (needs_engine_only and total and not needle):
+            # 注意这里不能用 total 判断：total 只数一键全装会装的，
+            # 纯 needs_engine 的组 total 是 0。
+            all_presets = [p for p in PRESETS if p.group == group.key]
+            needs_engine_only = bool(all_presets) and all(p.needs_engine for p in all_presets)
+            if not items and not (needs_engine_only and not needle):
                 continue
-            label = _GroupLabel(group.label, f"{have}/{total}", group.color, self.host)
+            caption = f"{have}/手动装" if needs_engine_only and not total else f"{have}/{total}"
+            label = _GroupLabel(group.label, caption, group.color, self.host)
             label.setToolTip(group.hint)
             self.host_layout.addWidget(label)
             if needs_engine_only:
-                note = QLabel("需要新版采集端才跑得动，暂不自动安装")
+                note = QLabel("需要新版采集端才跑得动，不会被「装通用积木」自动装上")
                 note.setObjectName("Dim")
                 note.setWordWrap(True)
                 self.host_layout.addWidget(note)
-            if have < total and not needle:
-                more = QPushButton(f"＋ 补装「{group.label}」剩余 {total - have} 块")
+            if have < len(all_presets) and not needle:
+                more = QPushButton(
+                    f"＋ 补装「{group.label}」剩余 {len(all_presets) - have} 块")
                 more.setObjectName("Chip")
                 more.setCursor(Qt.PointingHandCursor)
                 more.clicked.connect(lambda _c=False, g=group.key: self.presetsRequested.emit(g))

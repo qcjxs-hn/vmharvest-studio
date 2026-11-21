@@ -506,6 +506,10 @@ def install_presets(game: Game, groups: Iterable[str] | None = None,
     """
     want_groups = set(groups) if groups else None
     want_keys = set(keys) if keys else None
+    #: 只有「一键全装」（两个参数都没给）才叫批量。按分组补装、按名字点装
+    #: 都是用户明确要的，必须照装——之前这里写成 ``want_keys is None``，
+    #: 结果按分组补装全被跳过，「＋ 补装」按钮点了没反应。
+    bulk = want_groups is None and want_keys is None
     added: list[str] = []
     skipped: list[str] = []
     for preset in PRESETS:
@@ -513,9 +517,9 @@ def install_presets(game: Game, groups: Iterable[str] | None = None,
             continue
         if want_keys is None and want_groups is not None and preset.group not in want_groups:
             continue
-        # 明确点名要装的才装 needs_engine 的那些。批量安装（keys/groups 都为 None）
-        # 一律跳过——装了会让采集端 RuleError，整份脚本都用不了。
-        if preset.needs_engine and want_keys is None:
+        # 一键全装时跳过 needs_engine 的：装了会让采集端 RuleError，
+        # 整份脚本都用不了。用户自己点补装 / 点名要，就照装。
+        if preset.needs_engine and bulk:
             skipped.append(preset.key)
             continue
         existing = game.block_by_key(preset.key)
@@ -536,11 +540,17 @@ def ensure_preset_keys(game: Game) -> list[str]:
 
 
 def preset_counts(game: Game) -> dict[str, int]:
-    """按分组统计「已安装 / 总数」，给积木库标题做进度提示。"""
+    """按分组统计「已安装 / 总数」，给积木库标题做进度提示。
+
+    ``*_total`` 只数**一键全装会装的那些**。``needs_engine`` 的预设不算进去，
+    否则按钮永远停在 "19/20"，用户会一直以为还有一块没装上、反复去点。
+    想装它们的入口单独在分组下面（「＋ 补装」）。
+    """
     counts: dict[str, int] = {}
     for group in PRESET_GROUPS:
         items = [p for p in PRESETS if p.group == group.key]
         have = sum(1 for p in items if game.block_by_key(p.key) is not None)
+        bulk = [p for p in items if not p.needs_engine]
         counts[group.key] = have
-        counts[f"{group.key}_total"] = len(items)
+        counts[f"{group.key}_total"] = len(bulk)
     return counts

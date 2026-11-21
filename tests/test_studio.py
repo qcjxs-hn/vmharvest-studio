@@ -1021,6 +1021,57 @@ def test_presets_only_use_actions_the_engine_supports() -> None:
                 f"{preset.key} 用了引擎不支持的动作，不该被批量安装"
 
 
+def test_preset_counters_ignore_needs_engine() -> None:
+    """「装通用积木」的进度不能把 needs_engine 的预设算进分母。
+
+    回归：装完 19 块之后显示 19/20，按钮一直可点——用户以为还有一块没装上，
+    反复去点却没反应（因为它根本不会被一键全装）。
+    """
+    from studio import presets as pre
+
+    game = demo_workspace().games[0]
+    game.blocks = []
+    pre.install_presets(game)          # 一键全装（会跳过 needs_engine）
+
+    bulk = {p.key for p in pre.PRESETS if not p.needs_engine}
+    have = sum(1 for b in game.blocks if b.key in bulk)
+    assert have == len(bulk), (have, len(bulk))
+
+    counts = pre.preset_counts(game)
+    total = sum(counts[f"{g.key}_total"] for g in pre.PRESET_GROUPS)
+    assert total == len(bulk), "分母不能把 needs_engine 的算进去"
+    # 分支组自己的 total 是 0，但补装入口靠"组里有预设"判断，不能因此消失
+    assert counts["branch_total"] == 0
+    assert any(p.group == "branch" for p in pre.PRESETS)
+
+
+def test_install_by_group_still_works() -> None:
+    """按分组补装（「＋ 补装」按钮）必须照装，包括 needs_engine 的组。
+
+    回归：曾把保护条件写成 ``want_keys is None``，而按分组补装传的是
+    ``groups=[...]``（want_keys 仍是 None），于是**所有按分组补装都被跳过**，
+    「＋ 补装」按钮点了完全没反应。只有一键全装才该跳过 needs_engine。
+    """
+    from studio import presets as pre
+
+    game = demo_workspace().games[0]
+    # 先清空，确保是真空
+    game.blocks = []
+    result = pre.install_presets(game, groups=["branch"])
+    assert "branch_if_text" in result["added"], result
+    assert pre.preset_counts(game).get("branch") == 1
+
+    # 普通分组也要能补装
+    result = pre.install_presets(game, groups=["base"])
+    assert "wait_seconds" in result["added"], result
+
+    # 一键全装（两个参数都不给）才跳过 needs_engine
+    game.blocks = []
+    result = pre.install_presets(game)
+    assert "branch_if_text" in result["skipped"]
+    assert "wait_seconds" not in result["skipped"]
+
+
 def test_branch_preset_is_in_library_but_guarded() -> None:
     """分支积木要出现在积木库里，但标成"需要新引擎"，默认不装。"""
     from studio import presets as pre
