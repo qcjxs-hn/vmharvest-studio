@@ -185,6 +185,10 @@ class FlowPage(QWidget):
         self.graph.nodeDoubleClicked.connect(self._edit_graph_node)
         # 图视图里双击空白 / 右键「在此插入积木」→ 打开积木库挑一块
         self.graph.requestAddBlock.connect(self._insert_block_at)
+        # 图里的操作结果（"已接到 X 后面" / "没连上：..."）用页面底部通知显示，
+        # 不然连没连上完全看不出来
+        self.graph.message.connect(
+            lambda text, level: self.notify.emit(text, level))
         self.graph_scroll.setWidget(self.graph)
         self.center_stack.addWidget(self.graph_scroll)
 

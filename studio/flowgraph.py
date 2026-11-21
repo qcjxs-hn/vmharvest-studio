@@ -42,8 +42,11 @@ MARGIN_Y = 30
 #: 拖拽吸附网格
 GRID = 8
 #: 连线的接点半径 / 命中半径
-PORT_R = 5.0
-PORT_HIT = 11.0
+PORT_R = 6.5
+#: 接点命中半径。出点长在节点边缘上，判定圈必须够大，否则用户"明明点中
+#: 了出点"却落进"拖动整个节点"的分支——积木会被整块拖走。
+#: 16px 对应端口半径 5 + 两层边距，肉眼看就是"点在圆点上就算"。
+PORT_HIT = 16.0
 #: 悬停小按钮尺寸
 MINI = 20
 #: 便签节点尺寸
@@ -61,6 +64,8 @@ class FlowGraphView(QWidget):
     selectionChanged = Signal(list)       # 选中的 item id 列表
     nodeDoubleClicked = Signal(str)       # 编辑这块积木
     requestAddBlock = Signal(object)      # 请求插入积木（参数：插入位置 {x,y}）
+    #: 图里要告诉用户一句话：``(文本, 级别)``，级别 ok/warn/info
+    message = Signal(str, str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -236,9 +241,6 @@ class FlowGraphView(QWidget):
 
         # 3) 再补顺序线；分支自己有两根出线，不再画它的普通顺序线
         for a, b in zip(items, items[1:]):
-            # 断点：两项之间不画线（这就是用户"删掉这条线"留下的痕迹）
-            if b.get("_cut_before"):
-                continue
             src = str(a.get("id") or "")
             dst = str(b.get("id") or "")
             if self._jump_edges_of(src):
@@ -858,11 +860,6 @@ class FlowGraphView(QWidget):
             else:
                 self._paint_node(painter, item, rect, index)
 
-        # 断点：在这里画一道"剪刀线"，并说明下面不跑了
-        for index, (item, rect) in enumerate(rects):
-            if item.get("_cut_before") and index > 0:
-                self._paint_cut_marker(painter, rect)
-
         # 游离积木：虚线框 + 「未接入」角标，一眼看出它还没进流程
         for item in floating:
             self._paint_floating(painter, item,
@@ -925,30 +922,6 @@ class FlowGraphView(QWidget):
             c2 = QPointF(end.x(), end.y() - drop)
         path.cubicTo(c1, c2, end)
         return path
-
-    def _paint_cut_marker(self, painter: QPainter, rect: QRectF) -> None:
-        """断点标记：节点上方一道红色虚线 + 「断点 · 下面不跑」。"""
-        y = rect.top() - 24
-        pen = QPen(QColor("#EF4444"))
-        pen.setWidthF(1.8)
-        pen.setDashPattern([5, 4])
-        painter.setPen(pen)
-        painter.setBrush(Qt.NoBrush)
-        painter.drawLine(QPointF(rect.left() - 8, y), QPointF(rect.right() + 8, y))
-        # 两端的小圆点，像一个"剪开"的接头
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QBrush(QColor("#EF4444")))
-        painter.drawEllipse(QPointF(rect.left() - 8, y), 3, 3)
-        painter.drawEllipse(QPointF(rect.right() + 8, y), 3, 3)
-        painter.setBrush(Qt.NoBrush)
-
-        font = QFont()
-        font.setPixelSize(10)
-        font.setBold(True)
-        painter.setFont(font)
-        painter.setPen(QColor("#EF4444"))
-        painter.drawText(QRectF(rect.left(), y - 16, rect.width(), 14),
-                         Qt.AlignLeft | Qt.AlignVCenter, "断点 · 下面不跑")
 
     def _paint_edge(self, painter: QPainter, src: str, dst: str) -> None:
         """画 src→dst 这条线。
@@ -1372,20 +1345,26 @@ class FlowGraphView(QWidget):
     def _port_hit(self, pos: QPoint) -> tuple[str, str]:
         """命中了哪个接点。返回 ``(节点id, in|out)``。
 
-        判定半径不能太大：以前是 ``PORT_HIT * 2`` = 22px，把节点上下各
-        22px 都算成接点，用户想点连线中间时老是先命中接点，变成"拖新线"
-        而不是"选中这根线"。
+        距离用**欧氏**距离，不用曼哈顿：曼哈顿的判定区是菱形，斜着点
+        （比如右下 14px）算出来是 28 > 16 就判不中，用户觉得"明明点在
+        圆点上"。欧氏距离对应一个正圆，和眼睛看到的一致。
+
+        半径取 ``PORT_HIT``（16px，比端口半径 6.5 大一圈）：出点长在节点
+        边缘，判定圈太小会让"拖出点连线"落进"拖动整个积木"分支，积木
+        就被整块拖走了。
         """
         best = ("", "")
         best_dist = PORT_HIT
-        # 游离积木也要能拖线：它只有出点（还没接进流程，无所谓入点）
+        point = QPointF(pos)
         for item in self._items() + self._floating():
             if item.get("kind") == "note":
                 continue
             item_id = str(item.get("id") or "")
             for side, port in (("out", self._port_out(item_id)),
                                ("in", self._port_in(item_id))):
-                dist = (QPointF(pos) - port).manhattanLength()
+                dx = point.x() - port.x()
+                dy = point.y() - port.y()
+                dist = (dx * dx + dy * dy) ** 0.5
                 if dist < best_dist:
                     best, best_dist = (item_id, side), dist
         return best
@@ -1473,17 +1452,17 @@ class FlowGraphView(QWidget):
             self._selected_edge = None
             self.update()
             return False
-        if dst_item.get("_cut_before"):
-            # 已经是断点了，再删一次等于取消
-            self._push_undo()
-            dst_item.pop("_cut_before", None)
-        else:
-            self._push_undo()
-            dst_item["_cut_before"] = True
+        # 顺序线删不掉：两项相邻就一定有这条线。与其打"断点"标记（那会让
+        # 线凭空消失、让人以为功能坏了），不如说清楚该怎么办。
         self._selected_edge = None
         self.update()
-        self.changed.emit()
-        return True
+        src_item = self._by_id(src) or {}
+        dst_item2 = self._by_id(dst) or {}
+        self.message.emit(
+            f"「{self._label_of(src_item)[0]}」和「{self._label_of(dst_item2)[0]}」"
+            "是相邻的两步，这条线删不掉——把其中一个拖开，或者用右键菜单"
+            "「移出流程」", "info")
+        return False
 
     def detach_after(self, item_id: str) -> None:
         """断开这个节点**之后**的连线：把它挪到列表末尾，后面就没邻居了。
@@ -1735,12 +1714,21 @@ class FlowGraphView(QWidget):
             source = self._link_from
             self._link_from = ""
             self._link_to = None
-            if target and target != source and self.flow is not None:
+            before_order = [str(i.get("id") or "") for i in self._items()]
+
+            def name_of(x: str) -> str:
+                item = self._by_id(x)
+                return self._label_of(item)[0] if item is not None else x
+
+            if not target:
+                self.message.emit("没连上：松手的位置不在任何积木上", "warn")
+            elif target == source:
+                self.message.emit("没连上：起点和终点是同一块积木", "warn")
+            elif self.flow is not None:
                 floating = self.is_floating(source)
                 target_ok = not self.is_floating(target)
                 if floating and target_ok:
                     # 游离积木拖线到流程节点 → 接进流程，排在那个节点后面。
-                    # 这是最自然的一条路径：拖出线就说明"我要它接在这儿"。
                     target_item = self._by_id(target)
                     if target_item is not None and target_item in self.flow.items:
                         self._push_undo()
@@ -1750,15 +1738,21 @@ class FlowGraphView(QWidget):
                             self.flow.items.insert(
                                 self.flow.items.index(target_item) + 1, item)
                             self.changed.emit()
-                elif not floating and not target_ok:
-                    # 流程节点连到游离积木上：把它接到这个位置之后
-                    self.move_before(source, self._items()[0].get("id")
-                                     if self._items() else "")
+                            self.message.emit(
+                                f"已把「{name_of(source)}」接到「{name_of(target)}」后面", "ok")
                 elif not floating and target_ok:
-                    # 从出点拖到别人的入点 = "我接在它后面"：source 挪到 target 之后。
-                    # 不能调 move_before（那是"移到我前面"），否则线会反过来从
-                    # target 连到 source。
+                    # 从出点拖到别人的入点 = "我接在它后面"
                     self.move_after(source, target)
+                    after_order = [str(i.get("id") or "") for i in self._items()]
+                    if before_order == after_order:
+                        self.message.emit(
+                            f"「{name_of(source)}」本来就在「{name_of(target)}」后面，"
+                            "没有变化", "info")
+                    else:
+                        self.message.emit(
+                            f"已把「{name_of(source)}」接到「{name_of(target)}」后面", "ok")
+                else:
+                    self.message.emit("没连上：游离积木之间不能直接连线", "warn")
             self.update()
             return
         if self._drag_id:

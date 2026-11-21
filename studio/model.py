@@ -661,21 +661,12 @@ class Flow:
         return [str(i.get("block")) for i in self.items if i.get("kind") == "block"]
 
     def run_items(self) -> list[dict[str, Any]]:
-        """真正会被执行的流程项：**到第一个断点为止**。
+        """真正会被执行的流程项（就是全部 items）。
 
-        ``_cut_before`` 是 studio 本地的断点标记（在图里删掉一条线留下的）：
-        这一项和它上面那项之间不再有连线，而且**下面的一概不跑**。
-
-        为什么是"截断"而不是"跳过这一条线"：流程是一条链，断了就该停在
-        断口处。如果只把这一条线去掉、后面照跑，那"断开"就没有任何实际
-        意义了。
+        "断点"那套机制已经撤掉了——它让线凭空消失，用户以为连线功能
+        坏了。现在没有"半路截断"，流程就是列表里的全部。
         """
-        out: list[dict[str, Any]] = []
-        for item in self.items:
-            if item.get("_cut_before"):
-                break
-            out.append(item)
-        return out
+        return list(self.items)
 
     def as_dict(self) -> dict[str, Any]:
         data = {"key": self.key, "label": self.label or self.key,
@@ -700,6 +691,9 @@ class Flow:
             entry = dict(item)
             entry.setdefault("id", new_id())
             entry.setdefault("kind", "block")
+            # 老数据里可能存着已废弃的断点标记：它会吞掉那条线，
+            # 用户根本不知道线为什么没了。读进来直接清掉。
+            entry.pop("_cut_before", None)
             items.append(entry)
         # 读盘时清掉一类脏数据：同一个 id 既在 items 又在 floating。
         # 那种节点会一边拿到执行序号、一边被画成虚线"未接入"，自相矛盾。
