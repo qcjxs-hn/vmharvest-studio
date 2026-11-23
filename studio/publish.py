@@ -206,6 +206,29 @@ def flow_json_text(game: Game) -> str:
     return json.dumps(game_to_flow_json(game), ensure_ascii=False, indent=2) + "\n"
 
 
+# ---------------------------------------------------------------------------
+# keymap.<game>.json —— 模拟器键位表（动作名 → 键盘键）
+# ---------------------------------------------------------------------------
+def keymap_file_name(game: Game) -> str:
+    """引擎用 ``find_keymap(directory, game)`` 找 ``keymap.<game>.json``。"""
+    return f"keymap.{game.key}.json"
+
+
+def has_press_keys(game: Game) -> bool:
+    """配过"按模拟器键位"的键吗？没配就不写文件。"""
+    return bool(game.press_keys())
+
+
+def keymap_json_text(game: Game) -> str:
+    """``keymap.<game>.json``：跟引擎 ``vmharvest/keymap.py`` 的格式一模一样。
+
+    引擎那边的读法是 ``Keymap.load(path)`` → ``keys`` 必须是
+    ``{动作名: 单字符键}``，所以这里**不加 schema 版本**之类引擎不认的字段，
+    原样就是它能吃的格式。格式不对引擎会直接报错，宁可少写也不能写歪。
+    """
+    return json.dumps(game.keymap_payload(), ensure_ascii=False, indent=2) + "\n"
+
+
 #: failure.json 的协议版本。跟 flow.json 分开升，互不影响。
 FAILURE_SCHEMA = 1
 
@@ -507,6 +530,17 @@ def publish_release(game: Game, releases_root: Path, version: str = "",
             "sha256": hashlib.sha256(ldata).hexdigest(),
             "required": False,
         })
+    # 模拟器键位表：keymap.<game>.json。引擎 find_keymap() 按这个名字找，
+    # 所以文件名不能用 keymap.json。required=False，没有键位的游戏不生成。
+    if has_press_keys(game):
+        kdata = keymap_json_text(game).encode("utf-8")
+        write_atomic(work / keymap_file_name(game), kdata)
+        files.append({
+            "path": keymap_file_name(game),
+            "size": len(kdata),
+            "sha256": hashlib.sha256(kdata).hexdigest(),
+            "required": False,
+        })
     latest = {
         "schema": SYNC_SCHEMA,
         "version": version,
@@ -652,11 +686,14 @@ def build_export(ws: Workspace, game: Game, target: Target) -> ExportPackage:
         f"# {game.name}\n\n"
         f"由 vmharvest-studio 于 {now_iso()} 导出。\n\n"
         f"* `{game.key}.flow.json` —— 脚本本体（协议 §5，与推给 app 的**完全同一份**）\n"
+        f"* `{keymap_file_name(game)}` —— 模拟器键位表（动作名 → 键盘键），有键位时才生成\n"
         "* `config.local.json` —— vmharvest 运行参数\n"
         "* `run.bat` —— 双击启动\n\n"
         "**桌面 exe 不联网、不能热更**：把整个文件夹拷到目标机器，双击 `run.bat` 即可。\n"
         f"想并入现有 vmharvest 的规则库，把 `{game.key}.flow.json` 放进它的 `local/rules/` 里\n"
         "（名字已经是它认的格式，不用改名）。本应用默认不往 vmharvest 目录里写东西。\n"
+        f"键位表 `{keymap_file_name(game)}` 也放进同一个 `local/rules/` 目录，\n"
+        "引擎用 `find_keymap()` 按 `keymap.<游戏>.json` 这个名字找它。\n"
     )
     flow_text = flow_json_text(game)
     # 只放一份脚本本体：vmharvest 的 local/rules/ 认 `<游戏>.flow.json`，
@@ -667,6 +704,9 @@ def build_export(ws: Workspace, game: Game, target: Target) -> ExportPackage:
         "run.bat": launcher,
         "README.md": instructions,
     }
+    # 键位表跟脚本本体放同一目录：引擎在 local/rules/ 里找 keymap.<游戏>.json
+    if has_press_keys(game):
+        files[keymap_file_name(game)] = keymap_json_text(game)
     return ExportPackage(files=files)
 
 
@@ -764,71 +804,48 @@ def emulator_root(kind: str) -> Path | None:
     return None
 
 
-def find_emulator_keymaps(kind: str) -> list[Path]:
-    profile = EMULATOR_PROFILES.get(kind) or EMULATOR_PROFILES["mumu"]
+def deploy_keymap(kind: str, game: Game, log: LogFn, dry_run: bool = False) -> tuple[bool, str]:
+    """把键位表交给模拟器那边用。
+
+    **不再往 MuMu 自己的键位文件里塞字段**：以前写的是
+    ``{"studio_bindings": [...]}``，那是我们自己编的字段名，MuMu 不认，
+    实际等于什么都没做。
+
+    MuMu 的虚拟按键是「屏幕坐标 ↔ 键盘键」的绑定，配在它自己的界面里
+    （把 B 拖到背包按钮上）。studio 这边能做、而且引擎真正认的，是导出
+    ``keymap.<game>.json``——脚本按它知道 ``bag`` 这个动作该按 B。
+
+    所以这里改成：导出标准键位表到模拟器数据目录旁边，并明确告诉用户
+    还需要在 MuMu 界面里把键位拖好（那一步没法用文件代替）。
+    """
+    if not has_press_keys(game):
+        return False, "这个游戏没有配键盘键（键位页 → ＋ 键盘键）"
+
+    name = keymap_file_name(game)
+    text = keymap_json_text(game)
+    rows = "、".join(f"{action}→{key.upper()}"
+                     for action, key in game.press_keys().items())
+
     root = emulator_root(kind)
     if root is None:
-        return []
-    found: list[Path] = []
-    for pattern in profile["glob"]:
-        for path in root.glob(pattern):
-            if path.is_file() and path not in found:
-                found.append(path)
-    return sorted(found)[:50]
+        log(f"  没找到 {kind} 的数据目录，键位表随发布包一起导出（{name}）")
+        return False, f"没有找到模拟器数据目录；{name} 会随发布包导出"
 
-
-def keymap_payload(game: Game, kind: str) -> dict[str, Any]:
-    rows = [{"name": name, "action": name, "x": value[0], "y": value[1],
-             "label": game.key_labels().get(name, name)}
-            for name, value in game.keymap_coords().items()]
-    payload: dict[str, Any] = {
-        "emulator": kind,
-        "game": game.key,
-        "game_name": game.name,
-        "package": game.package,
-        "resolution": [game.width, game.height],
-        "generated": now_iso(),
-        "bindings": rows,
-    }
-    if kind == "mumu":
-        payload["version"] = 1
-    return payload
-
-
-def deploy_keymap(kind: str, game: Game, log: LogFn, dry_run: bool = False) -> tuple[bool, str]:
-    payload = keymap_payload(game, kind)
-    targets = find_emulator_keymaps(kind)
-    if not targets:
-        root = emulator_root(kind)
-        detail = "没有找到按键映射文件" if root else "没有找到模拟器数据目录"
-        log(f"  {detail}，改为导出标准键位表")
-        return False, detail
-    written = 0
-    for path in targets[:5]:
-        backup = path.with_suffix(path.suffix + ".studio-bak")
-        try:
-            if dry_run:
-                log(f"  [预演] 将写入 {path}")
-                continue
-            if not backup.exists():
-                shutil.copy2(path, backup)
-            existing: dict[str, Any] = {}
-            try:
-                existing = json.loads(path.read_text(encoding="utf-8-sig") or "{}")
-            except (OSError, ValueError):
-                existing = {}
-            if not isinstance(existing, dict):
-                log(f"  跳过 {path.name}：不是可识别的键位对象")
-                continue
-            merged = dict(existing)
-            merged["studio_bindings"] = payload["bindings"]
-            merged["studio_generated"] = payload["generated"]
-            path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
-            written += 1
-            log(f"  已写入 {path}（备份 {backup.name}）")
-        except OSError as error:
-            log(f"  写入失败 {path}：{error}")
-    return written > 0, f"写入 {written} 个键位文件"
+    target = root / name
+    if dry_run:
+        log(f"  [预演] 将写入 {target}")
+        return True, f"将写入 {target}"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(target, text.encode("utf-8"))
+    except OSError as error:
+        log(f"  写入失败 {target}：{error}")
+        return False, f"写入失败：{error}"
+    log(f"  已导出 {target}")
+    log(f"  键位：{rows}")
+    log("  提示：还要在模拟器界面里把这些键拖到对应按钮上（MuMu 按键映射），"
+        "文件只能告诉脚本按哪个键")
+    return True, f"已导出 {name}（{len(game.press_keys())} 个键）"
 
 
 # ---------------------------------------------------------------------------

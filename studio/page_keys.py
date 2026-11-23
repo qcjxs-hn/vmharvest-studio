@@ -13,6 +13,8 @@ app / 采集引擎完全按这份 keymap 解析，所以这一页只改坐标、
 
 from __future__ import annotations
 
+import json
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QFormLayout,
@@ -150,8 +152,16 @@ class KeysPage(QWidget):
         outer.setSpacing(16)
         self.header = PageHeader(
             "键位映射",
-            "键位就是 flow.json 里的 keymap：名字 → 屏幕坐标。流程写 by:key 就点这个点")
-        self.btn_add = QPushButton("＋ 添加键位")
+            "两种键位：坐标（进 flow.json 的 keymap）和键盘键（导出 keymap.<游戏>.json，"
+            "流程写 by:press）")
+        self.btn_add_key = QPushButton("＋ 键盘键")
+        self.btn_add_key.setObjectName("Ghost")
+        self.btn_add_key.setCursor(Qt.PointingHandCursor)
+        self.btn_add_key.setToolTip(
+            "像 MuMu 里按 B 开背包：动作名 → 键盘键。导出成 keymap.<游戏>.json")
+        self.btn_add_key.clicked.connect(self.add_key_binding)
+        self.header.add(self.btn_add_key)
+        self.btn_add = QPushButton("＋ 坐标键位")
         self.btn_add.setObjectName("Primary")
         self.btn_add.setCursor(Qt.PointingHandCursor)
         self.btn_add.clicked.connect(self.add_binding)
@@ -219,7 +229,7 @@ class KeysPage(QWidget):
         coord_card.add_layout(coord_bar)
         side.addWidget(coord_card)
 
-        preview_card = Card("推送出去的 keymap", "└ flow.json")
+        preview_card = Card("导出预览", "坐标 → flow.json ｜ 键盘键 → keymap.<游戏>.json")
         self.preview = QLabel("")
         self.preview.setObjectName("LogView")
         self.preview.setWordWrap(True)
@@ -305,15 +315,82 @@ class KeysPage(QWidget):
         sub.setObjectName("Dim")
         column.addWidget(sub)
         line.addLayout(column, 1)
+        edit = QPushButton("改键")
+        edit.setObjectName("Ghost")
+        edit.setFixedHeight(26)
+        edit.setToolTip("改这个键位按哪个键盘键，以及它在 flow.json 里的名字")
+        edit.clicked.connect(lambda: self._edit_key(binding))
+        line.addWidget(edit)
         remove = QPushButton("×")
         remove.setObjectName("Ghost")
         remove.setFixedSize(26, 26)
         remove.setToolTip("删除这个键盘键")
         remove.clicked.connect(lambda: self._delete_binding(binding.id))
         line.addWidget(remove)
-        for child in (badge, title, sub, remove):
+        for child in (badge, title, sub, edit, remove):
             child.show()
         return row
+
+    def _edit_key(self, binding: KeyBinding) -> None:
+        """改一个键盘键：按哪个键、叫什么名、显示什么。
+
+        ``action`` 是流程里 ``{"by":"press","key":"bag"}`` 引用的名字，
+        改它会让已有的按键步骤找不到键位，所以要挡重复名。
+        """
+        if self.game is None:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"键盘键 · {binding.label}")
+        dialog.setMinimumWidth(420)
+        form = QFormLayout(dialog)
+        f_label = QLineEdit(binding.label)
+        f_action = QLineEdit(binding.action)
+        f_action.setToolTip("流程里写 {\"by\":\"press\",\"key\":\"这里\"}")
+        f_key = QLineEdit(binding.key)
+        f_key.setMaxLength(8)
+        f_key.setPlaceholderText("单个字符如 b，或 back/home/enter/del/esc")
+        f_note = QLineEdit(binding.note)
+        f_note.setPlaceholderText("备注，如「MuMu 里把 B 拖到背包按钮上」")
+        form.addRow("显示名", f_label)
+        form.addRow("流程里引用名", f_action)
+        form.addRow("键盘键", f_key)
+        form.addRow("备注", f_note)
+        hint = QLabel(
+            "模拟器那边要先把这个键拖到对应按钮上（MuMu 的按键映射），"
+            "脚本才能在游戏里按出效果。")
+        hint.setObjectName("Dim")
+        hint.setWordWrap(True)
+        form.addRow("", hint)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("保存")
+        buttons.button(QDialogButtonBox.Ok).setObjectName("Primary")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        action = slugify(f_action.text(), binding.action or "key")
+        others = [k.action for k in self.game.keys if k is not binding]
+        if action in others:
+            self.notify.emit(f"「{action}」已经被别的键位用了，名字没改", "warn")
+            action = binding.action
+        raw_key = f_key.text().strip()
+        # 引擎 Keymap.parse 只认单字符或这几个功能键名，这里先挡掉，
+        # 免得导出一份引擎读不了的文件。
+        if len(raw_key) == 1 or raw_key.lower() in ("back", "home", "enter", "del", "esc"):
+            binding.key = raw_key
+        else:
+            self.notify.emit(
+                f"键盘键「{raw_key}」不合法，保留了原来的「{binding.key}」\n"
+                "写单个字符（b/V/x）或 back/home/enter/del/esc", "warn")
+        binding.action = action
+        binding.label = f_label.text().strip() or binding.action
+        binding.note = f_note.text().strip()
+        self._rebuild_rows()
+        self._refresh_preview()
+        self.changed.emit()
+        self.notify.emit(f"已更新「{binding.label}」：按 {binding.key.upper()} 键", "ok")
 
     def _refresh_coords(self) -> None:
         self.coord_table.blockSignals(True)
@@ -331,11 +408,22 @@ class KeysPage(QWidget):
         self.coord_table.blockSignals(False)
 
     def _refresh_preview(self) -> None:
-        if self.game is None or not self.game.keymap_coords():
+        """右侧预览：坐标进 flow.json、键盘键导出成独立文件，分开显示。"""
+        if self.game is None:
             self.preview.setText("（没有键位）")
             return
-        rows = [f'  "{name}": {value}' for name, value in self.game.keymap_coords().items()]
-        self.preview.setText("\"keymap\": {\n" + ",\n".join(rows) + "\n}")
+        parts: list[str] = []
+        if self.game.press_keys():
+            payload = self.game.keymap_payload()
+            parts.append(
+                f"keymap.{self.game.key}.json（模拟器键位表）\n"
+                + json.dumps({"keys": payload["keys"]}, ensure_ascii=False, indent=2))
+        coords = self.game.keymap_coords()
+        if coords:
+            parts.append(
+                "flow.json 的 keymap（坐标）\n"
+                + json.dumps(coords, ensure_ascii=False, indent=2))
+        self.preview.setText("\n\n".join(parts) if parts else "（没有键位）")
 
     # ------------------------------------------------------------------
     def add_binding(self) -> None:
@@ -351,6 +439,23 @@ class KeysPage(QWidget):
         self.changed.emit()
         self.notify.emit(f"已添加键位「{binding.label}」", "ok")
         self._edit_binding(binding.id)
+
+    def add_key_binding(self) -> None:
+        """新建一个键盘键（kind=key）：导出到 keymap.<游戏>.json。"""
+        if self.game is None:
+            return
+        used = [k.action for k in self.game.keys]
+        base = unique_key("key_action", used)
+        binding = KeyBinding(
+            action=base, label=f"键盘键 {len(self.game.keys) + 1}",
+            kind="key", key="b",
+            note="在模拟器里把这个键拖到对应按钮上",
+            color=themes.ACCENTS[len(self.game.keys) % len(themes.ACCENTS)])
+        self.game.keys.append(binding)
+        self._rebuild_rows()
+        self._refresh_preview()
+        self.changed.emit()
+        self._edit_key(binding)
 
     def _binding(self, ident: str) -> KeyBinding | None:
         if self.game is None:

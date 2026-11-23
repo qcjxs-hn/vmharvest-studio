@@ -1485,6 +1485,35 @@ class Game:
         """能当键盘键用的（kind=key）。"""
         return {k.action: k.key for k in self.keys if k.kind == "key"}
 
+    def keymap_payload(self) -> dict[str, Any]:
+        """导出成独立的 ``keymap.<game>.json``（引擎 ``vmharvest/keymap.py`` 的格式）。
+
+        ::
+
+            {
+              "game": "mhxzx",
+              "name": "梦幻新诛仙：轻享",
+              "keys":   {"bag": "b", "inlay": "v", "shop": "x"},
+              "labels": {"bag": "背包", "inlay": "镶嵌", "shop": "商行"}
+            }
+
+        为什么单独一个文件而不是塞进 flow.json：引擎里 ``Keymap.load()``
+        读的就是这个格式，一套键位跟**模拟器 + 游戏**绑定。流程里只写
+        ``{"by": "press", "key": "bag"}``，换游戏只换这份配置。
+        ``keys`` 为空时返回空字典——调用方据此决定不写这个文件，
+        免得导出个空壳把引擎报"键位文件里 keys 不能为空"。
+        """
+        keys = self.press_keys()
+        if not keys:
+            return {}
+        labels = {name: self.key_labels().get(name, name) for name in keys}
+        return {
+            "game": self.key,
+            "name": self.name,
+            "keys": keys,
+            "labels": labels,
+        }
+
     def keymap_coords(self) -> dict[str, list[int]]:
         """写进 flow.json 的 ``keymap``：键位名 → 坐标。"""
         coords = {k.action: [int(k.x), int(k.y)] for k in self.keys if k.kind == "coords"}

@@ -358,7 +358,8 @@ def test_failure_json_ships_beside_flow_json(tmp_path: Path) -> None:
     # latest.json 要把这份列进去，但 required=false —— 老采集端不认它
     latest = json.loads((root / "latest.json").read_text(encoding="utf-8"))
     entries = {f["path"]: f for f in latest["files"]}
-    assert set(entries) == {"flow.json", "failure.json"}
+    # 演示数据带键盘键，所以还会有 keymap.<game>.json
+    assert set(entries) == {"flow.json", "failure.json", f"keymap.{game.key}.json"}
     assert entries["failure.json"]["required"] is False
     assert entries["failure.json"]["required"] is not True
     data = failure_path.read_bytes()
@@ -385,7 +386,10 @@ def test_failure_json_skipped_when_nothing_configured(tmp_path: Path) -> None:
     root = _game_release_root(tmp_path, game.key)
     assert not (root / result.version / "failure.json").exists()
     latest = json.loads((root / "latest.json").read_text(encoding="utf-8"))
-    assert [f["path"] for f in latest["files"]] == ["flow.json"]
+    names = [f["path"] for f in latest["files"]]
+    assert "failure.json" not in names
+    # 演示数据本身带键盘键，所以会有 keymap，但它不是因为 failure 才出现的
+    assert names[0] == "flow.json"
 
 
 def test_failure_setting_roundtrips_through_flow_json() -> None:
@@ -4053,6 +4057,75 @@ def test_branch_edges_survive_save_and_reload() -> None:
     assert ["b", "c", "then"] in rt.link_edges(), f"读盘后线没了: {rt.link_edges()}"
     assert rt.edge_side("b", "c") == "then"
     assert rt.edge_side("a", "b") == ""
+
+
+def test_keymap_exports_in_engine_format() -> None:
+    """键盘键导出成 ``keymap.<game>.json``，格式**要和引擎解析器对得上**。
+
+    引擎 `vmharvest/keymap.py::Keymap.parse` 认的是
+    ``{"game":…, "name":…, "keys":{动作: 键}, "labels":{…}}``。
+    这里按同样规则导出，能过引擎的解析才算数。
+    """
+    from studio.model import Game, KeyBinding
+    from studio.publish import has_press_keys, keymap_file_name, keymap_json_text
+
+    game = Game(name="梦幻新诛仙", key="mhxzx")
+    game.keys = [
+        KeyBinding(action="bag", label="背包", key="b", kind="key"),
+        KeyBinding(action="pet", label="宠物", key="p", kind="key"),
+        # 坐标型不该进 keys
+        KeyBinding(action="back", label="返回", kind="coords", x=64, y=1203),
+    ]
+
+    assert keymap_file_name(game) == "keymap.mhxzx.json"
+    assert has_press_keys(game)
+    data = json.loads(keymap_json_text(game))
+    assert data["keys"] == {"bag": "b", "pet": "p"}
+    assert data["labels"]["bag"] == "背包"
+    assert data["game"] == "mhxzx"
+
+    # 引擎的解析规则：keys 只能是非空 dict、值必须是单字符或功能键名
+    assert all(len(v) == 1 or v.lower() in ("back", "home", "enter", "del", "esc")
+               for v in data["keys"].values())
+
+    # 没配键盘键 → 不生成文件（否则引擎会报「keys 不能为空」）
+    bare = Game(name="空", key="empty")
+    assert not has_press_keys(bare)
+    assert bare.keymap_payload() == {}
+
+
+def test_publish_writes_keymap_file() -> None:
+    """推送发布包时要写出 keymap.<game>.json 并登记进 latest.json。"""
+    import tempfile
+    from pathlib import Path
+
+    from studio.model import Block, Flow, Game, KeyBinding, Match, Step
+    from studio.publish import publish_release
+
+    game = Game(name="梦幻新诛仙", key="mhxzx")
+    game.keys = [KeyBinding(action="bag", label="背包", key="b", kind="key")]
+    game.blocks = [Block(key="pb", label="背包",
+                         steps=[Step(name="按B", action="tap",
+                                     match=Match.from_dict({"by": "press", "key": "bag"}))])]
+    flow = Flow(key="full", label="全量")
+    flow.items = [{"id": "a", "kind": "block", "block": "pb"}]
+    flow.edges = []
+    game.flows = [flow]
+    game.active_flow = "full"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        result = publish_release(game, Path(tmp))
+        assert result.ok, result.message
+        found = list(Path(tmp).rglob("keymap.mhxzx.json"))
+        assert found, f"没生成键位表，目录里只有：{list(Path(tmp).rglob('*'))}"
+        data = json.loads(found[0].read_text(encoding="utf-8"))
+        assert data["keys"] == {"bag": "b"}
+
+        latest = json.loads((found[0].parent.parent / "latest.json").read_text(encoding="utf-8"))
+        names = [f["path"] for f in latest["files"]]
+        assert "keymap.mhxzx.json" in names
+        entry = next(f for f in latest["files"] if f["path"] == "keymap.mhxzx.json")
+        assert entry["required"] is False, "键位表缺了不该拦下载"
 
 
 def test_flow_page_has_both_views() -> None:
