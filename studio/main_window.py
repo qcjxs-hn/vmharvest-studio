@@ -264,7 +264,9 @@ class MainWindow(QMainWindow):
         return self.ws.games[0] if self.ws.games else None
 
     def _refresh_all(self) -> None:
-        game = self._current_game()
+        # 优先用记下来的那个游戏。不能只靠 _current_game()：combo 是这一轮
+        # 才重建的，清空后它只会回落到第一个游戏，等于每次启动都从头选。
+        game = self.ws.game(self.ws.active_game) or self._current_game()
         self.game_combo.blockSignals(True)
         self.game_combo.clear()
         for item in self.ws.games:
@@ -273,6 +275,9 @@ class MainWindow(QMainWindow):
             index = self.game_combo.findData(game.id)
             self.game_combo.setCurrentIndex(max(0, index))
         self.game_combo.blockSignals(False)
+        # 选中项写回工作区：下次开软件直接回到这个游戏
+        if game is not None:
+            self.ws.active_game = game.id
         self.overview.bind(self.ws, game)
         self.games_page.bind(self.ws.games)
         if game is not None:
@@ -316,6 +321,10 @@ class MainWindow(QMainWindow):
 
     def _on_game_combo(self, _index: int) -> None:
         game = self._current_game()
+        # 记下用户选的游戏，重启后回到这里（存 id 而不是索引：游戏增删后
+        # 索引会错位，id 不会）
+        if game is not None:
+            self.ws.active_game = game.id
         self.keys_page.bind(game)
         self.flows_page.bind(game)
         self.publish_page.bind(self.ws, game)

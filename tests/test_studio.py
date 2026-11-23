@@ -4154,6 +4154,61 @@ def test_key_binding_keeps_coords_as_fallback() -> None:
     assert "esc" not in coords, "没坐标的键盘键不该导出 (0,0) 这种假坐标"
 
 
+def test_new_key_binding_cancelled_adds_nothing() -> None:
+    """点「＋ 键盘键」后弹窗，点取消不能留下一条空键位。
+
+    以前是先 `game.keys.append()` 再弹对话框，用户取消那条空键位照样留着，
+    看着就是「点开没点保存也添加了」。
+    """
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication, QDialog
+
+    QApplication.instance() or QApplication([])
+    from studio.model import Game
+    from studio.page_keys import KeysPage
+
+    game = Game(name="测试", key="t")
+    page = KeysPage()
+    page.bind(game)
+
+    def reject() -> None:
+        dialog = QApplication.activeModalWidget()
+        if isinstance(dialog, QDialog):
+            dialog.reject()
+
+    for action in (page.add_key_binding, page.add_binding):
+        before = len(game.keys)
+        QTimer.singleShot(0, reject)
+        action()
+        assert len(game.keys) == before, \
+            f"{action.__name__} 取消后仍加了键位：{len(game.keys)} 个"
+
+
+def test_workspace_remembers_active_game() -> None:
+    """上次选的是哪个游戏要记住，重开软件直接回到它。
+
+    以前只看下拉框当前项，重启时下拉框刚重建、索引是 0，于是每次都
+    回到第一个游戏。
+    """
+    from studio.model import Game, Workspace
+
+    ws = Workspace()
+    first = Game(name="游戏一", key="g1")
+    second = Game(name="游戏二", key="g2")
+    ws.games = [first, second]
+    ws.active_game = second.id
+
+    raw = json.loads(json.dumps(ws.as_dict()))
+    assert raw["active_game"] == second.id
+
+    loaded = Workspace.from_dict(raw)
+    assert loaded.active_game == second.id
+    found = loaded.game(loaded.active_game)
+    assert found is not None and found.key == "g2"
+    # 存 id 不存索引：游戏删掉/重排后 id 仍然指得对
+    assert loaded.game("") is None
+
+
 def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication

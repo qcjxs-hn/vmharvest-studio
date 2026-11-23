@@ -2227,6 +2227,9 @@ class Workspace:
     settings: Settings = field(default_factory=Settings)
     path: Path | None = None
     version: int = SCHEMA
+    #: 上次选的是哪个游戏（存的是 game.id）。重开软件时恢复选择，
+    #: 不用每次都从头点一遍——以前靠下拉框当前项，重启就是第一个游戏。
+    active_game: str = ""
 
     @property
     def name(self) -> str:
@@ -2239,6 +2242,7 @@ class Workspace:
         return {
             "schema": SCHEMA,
             "saved": now_iso(),
+            "active_game": self.active_game,
             "games": [g.as_dict() for g in self.games],
             "targets": [t.as_dict() for t in self.targets],
             "settings": self.settings.as_dict(),
@@ -2252,6 +2256,7 @@ class Workspace:
             settings=Settings.from_dict(raw.get("settings") or {}),
             path=path,
             version=int(raw.get("schema") or SCHEMA),
+            active_game=str(raw.get("active_game") or ""),
         )
 
     # --- 文件读写（原子写：先写临时文件再替换，断电不会写坏） ---------

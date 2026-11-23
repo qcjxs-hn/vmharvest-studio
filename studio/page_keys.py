@@ -19,8 +19,9 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QFormLayout,
                                QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-                               QMessageBox, QPushButton, QScrollArea, QSpinBox,
-                               QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+                               QMessageBox, QPushButton, QScrollArea, QSpinBox, QStyle,
+                               QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout,
+                               QWidget)
 
 from . import themes
 from .model import Game, KeyBinding, new_id, slugify, unique_key
@@ -102,7 +103,9 @@ class KeyRow(QFrame):
         self.btn_capture.setToolTip("弹出坐标输入，改 X/Y")
         self.btn_capture.clicked.connect(lambda: self.editRequested.emit(self.binding.id))
         layout.addWidget(self.btn_capture)
-        self.btn_del = QPushButton("×")
+        self.btn_del = QToolButton()
+        self.btn_del.setIcon(self.style().standardIcon(QStyle.SP_DialogDiscardButton))
+        self.btn_del.setToolTip("删除选中的键位")
         self.btn_del.setObjectName("Ghost")
         self.btn_del.setFixedSize(28, 28)
         self.btn_del.clicked.connect(lambda: self.deleteRequested.emit(self.binding.id))
@@ -321,8 +324,11 @@ class KeysPage(QWidget):
         edit.setToolTip("改这个键位按哪个键盘键，以及它在 flow.json 里的名字")
         edit.clicked.connect(lambda: self._edit_key(binding))
         line.addWidget(edit)
-        remove = QPushButton("×")
+        remove = QToolButton()
         remove.setObjectName("Ghost")
+        # 用 Qt 自带的"清除"图标，不靠字体里的 × 字符——那个字符在部分
+        # 字体里会渲染成空白方块，看着像"删除按钮没有图标"。
+        remove.setIcon(self.style().standardIcon(QStyle.SP_DialogDiscardButton))
         remove.setFixedSize(26, 26)
         remove.setToolTip("删除这个键盘键")
         remove.clicked.connect(lambda: self._delete_binding(binding.id))
@@ -331,16 +337,19 @@ class KeysPage(QWidget):
             child.show()
         return row
 
-    def _edit_key(self, binding: KeyBinding) -> None:
-        """改一个键盘键：按哪个键、叫什么名、显示什么。
+    def _edit_key(self, binding: KeyBinding, is_new: bool = False) -> bool:
+        """改一个键盘键：按哪个键、叫什么名、显示什么。返回是否保存了。
+
+        ``is_new=True`` 时 ``binding`` 还**没进** ``game.keys``，只是草稿：
+        点了保存才由调用方加进去，取消就丢掉——不然点开没保存也算添加了。
 
         ``action`` 是流程里 ``{"by":"press","key":"bag"}`` 引用的名字，
         改它会让已有的按键步骤找不到键位，所以要挡重复名。
         """
         if self.game is None:
-            return
+            return False
         dialog = QDialog(self)
-        dialog.setWindowTitle(f"键盘键 · {binding.label}")
+        dialog.setWindowTitle(("新建键盘键" if is_new else f"键盘键 · {binding.label}"))
         dialog.setMinimumWidth(420)
         form = QFormLayout(dialog)
         f_label = QLineEdit(binding.label)
@@ -369,7 +378,7 @@ class KeysPage(QWidget):
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
         if dialog.exec() != QDialog.Accepted:
-            return
+            return False
         action = slugify(f_action.text(), binding.action or "key")
         others = [k.action for k in self.game.keys if k is not binding]
         if action in others:
@@ -387,6 +396,9 @@ class KeysPage(QWidget):
         binding.action = action
         binding.label = f_label.text().strip() or binding.action
         binding.note = f_note.text().strip()
+        if is_new:
+            # 草稿还没进数据，由调用方决定加不加；这里只回“保存了”
+            return True
         self._rebuild_rows()
         self._refresh_preview()
         self.changed.emit()
@@ -427,35 +439,45 @@ class KeysPage(QWidget):
 
     # ------------------------------------------------------------------
     def add_binding(self) -> None:
+        # 同 add_key_binding：先弹对话框，点了保存才进数据。
+        # 用宽度/高度当默认坐标、再判断是否被改过，太绕——直接拿一个
+        # 明显是"还没填"的草稿，让用户填完坐标再保存。
         if self.game is None:
             return
         base = unique_key("panel_entry", [k.action for k in self.game.keys])
-        binding = KeyBinding(action=base, label=f"新键位 {len(self.game.keys) + 1}",
-                             kind="coords", x=self.game.width // 2, y=self.game.height // 2,
-                             color=themes.ACCENTS[len(self.game.keys) % len(themes.ACCENTS)])
-        self.game.keys.append(binding)
+        draft = KeyBinding(action=base, label=f"新键位 {len(self.game.keys) + 1}",
+                           kind="coords", x=self.game.width // 2, y=self.game.height // 2,
+                           color=themes.ACCENTS[len(self.game.keys) % len(themes.ACCENTS)])
+        if not self._edit_binding_by_id(None, draft):
+            return
+        self.game.keys.append(draft)
         self._rebuild_rows()
         self._refresh_preview()
         self.changed.emit()
-        self.notify.emit(f"已添加键位「{binding.label}」", "ok")
-        self._edit_binding(binding.id)
+        self.notify.emit(f"已添加键位「{draft.label}」：({draft.x},{draft.y})", "ok")
 
     def add_key_binding(self) -> None:
-        """新建一个键盘键（kind=key）：导出到 keymap.<游戏>.json。"""
+        """新建一个键盘键（kind=key）：导出到 keymap.<游戏>.json。
+
+        **先弹对话框、点了保存才加进数据**。以前是先 append 再弹窗，
+        用户点取消那条空键位仍然留在列表里——"点开没点保存也添加了"。
+        """
         if self.game is None:
             return
         used = [k.action for k in self.game.keys]
         base = unique_key("key_action", used)
-        binding = KeyBinding(
+        draft = KeyBinding(
             action=base, label=f"键盘键 {len(self.game.keys) + 1}",
             kind="key", key="b",
-            note="在模拟器里把这个键拖到对应按钮上",
+            note="",
             color=themes.ACCENTS[len(self.game.keys) % len(themes.ACCENTS)])
-        self.game.keys.append(binding)
+        if not self._edit_key(draft, is_new=True):
+            return
+        self.game.keys.append(draft)
         self._rebuild_rows()
         self._refresh_preview()
         self.changed.emit()
-        self._edit_key(binding)
+        self.notify.emit(f"已添加键盘键「{draft.label}」：按 {draft.key.upper()} 键", "ok")
 
     def _binding(self, ident: str) -> KeyBinding | None:
         if self.game is None:
@@ -464,10 +486,22 @@ class KeysPage(QWidget):
 
     def _edit_binding(self, ident: str) -> None:
         binding = self._binding(ident)
-        if binding is None or self.game is None:
+        if binding is None:
             return
+        self._edit_binding_by_id(ident, binding)
+
+    def _edit_binding_by_id(self, ident: str | None, binding: KeyBinding) -> bool:
+        """编辑坐标键位。``ident=None`` 表示 ``binding`` 还是草稿（没进数据）。
+
+        返回是否保存了。草稿模式下调用方负责把它加进 ``game.keys``——
+        用户点取消时不能留下一条空键位。
+        """
+        if self.game is None:
+            return False
+        is_new = ident is None
         dialog = QDialog(self)
-        dialog.setWindowTitle(f"键位坐标 · {binding.label}")
+        dialog.setWindowTitle(("新建坐标键位" if is_new
+                               else f"键位坐标 · {binding.label}"))
         dialog.setMinimumWidth(400)
         form = QFormLayout(dialog)
         f_label = QLineEdit(binding.label)
@@ -491,7 +525,7 @@ class KeysPage(QWidget):
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
         if dialog.exec() != QDialog.Accepted:
-            return
+            return False
         others = [k.action for k in self.game.keys if k is not binding]
         action = slugify(f_action.text(), "entry")
         binding.action = action if action not in others else binding.action
@@ -499,10 +533,13 @@ class KeysPage(QWidget):
         binding.x = f_x.value()
         binding.y = f_y.value()
         binding.note = f_note.text().strip()
+        if is_new:
+            return True
         self._rebuild_rows()
         self._refresh_preview()
         self.changed.emit()
         self.notify.emit(f"已更新「{binding.label}」：({binding.x},{binding.y})", "ok")
+        return True
 
     def _delete_binding(self, ident: str) -> None:
         if self.game is None:
