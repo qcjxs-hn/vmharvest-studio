@@ -1356,18 +1356,26 @@ class OcrSetting:
 
 @dataclass
 class KeyBinding:
-    """按键映射的一行：屏幕坐标（写进 flow.json 的 ``keymap``），或纯键盘键。
+    """一个键位的**两种操作手段**，可以同时都配。
 
-    协议（script-sync-protocol v1 / handoff）规定键位就是 ``keymap``：
-    ``{"bag_entry": [672, 474]}``——坐标。所以这里的一行默认是坐标；
-    ``kind="key"`` 只是给人看的备注，推送时**不会**写进 keymap（它没有坐标）。
+    * ``kind="key"`` —— **按模拟器的键**。脚本真的往模拟器窗口发 B 键，
+      MuMu 的按键映射把这个键变成"点某个屏幕坐标"。走
+      ``keymap.<game>.json``。
+    * ``kind="coords"`` —— **直接点坐标**。脚本用 adb/鼠标点屏幕上那个
+      位置，不经过模拟器的按键映射。走 ``flow.json`` 的 ``keymap``。
+
+    这是两件不同的事，不是同一件事的两种写法：按 B 键依赖 MuMu 里配好的
+    映射，点坐标不需要配任何东西。
+
+    一行可以**同时**留着 ``key`` 和 ``x/y``：``kind`` 决定默认用哪种，
+    另一种留着当备份（MuMu 没配键位时可以退回点坐标）。
     """
 
     id: str = field(default_factory=lambda: new_id())
     action: str = "bag_entry"
     label: str = "背包入口"
-    key: str = "b"             # 模拟器里绑的键盘键（备注用）
-    kind: str = "coords"       # coords（进 keymap）| key（仅备注）
+    key: str = "b"             # 模拟器里绑的键盘键（kind=key 时生效）
+    kind: str = "coords"       # coords（点坐标）| key（按模拟器的键）
     x: int = 0
     y: int = 0
     note: str = ""
@@ -1515,8 +1523,18 @@ class Game:
         }
 
     def keymap_coords(self) -> dict[str, list[int]]:
-        """写进 flow.json 的 ``keymap``：键位名 → 坐标。"""
-        coords = {k.action: [int(k.x), int(k.y)] for k in self.keys if k.kind == "coords"}
+        """写进 flow.json 的 ``keymap``：键位名 → 坐标。
+
+        坐标型键位照旧写。**键盘键如果也填了坐标，同样写进来当兜底**——
+        万一 MuMu 里没把这套键位配好，采集端还能退回点坐标，不至于整步失败。
+        没填坐标（0,0）的键盘键不写，免得导出个点到屏幕左上角的假坐标。
+        """
+        coords: dict[str, list[int]] = {}
+        for k in self.keys:
+            if k.kind == "coords":
+                coords[k.action] = [int(k.x), int(k.y)]
+            elif k.kind == "key" and (k.x or k.y):
+                coords[k.action] = [int(k.x), int(k.y)]
         # 坐标表里手动加的也算，但不覆盖同名键位
         for name, value in self.coord_keys.items():
             coords.setdefault(name, [int(value[0]), int(value[1])])

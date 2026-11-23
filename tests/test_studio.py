@@ -4128,6 +4128,32 @@ def test_publish_writes_keymap_file() -> None:
         assert entry["required"] is False, "键位表缺了不该拦下载"
 
 
+def test_key_binding_keeps_coords_as_fallback() -> None:
+    """键盘键也填了坐标时，坐标照样进 flow.json 当兜底。
+
+    「按 B 键」和「点 (672,474)」是两种手段，不是同一件事的两种写法：
+    按键依赖 MuMu 里配好的映射，点坐标不需要配任何东西。一行同时留着
+    两者时，MuMu 没配好还能退回点坐标，不会整步失败。
+    """
+    from studio.model import Game, KeyBinding
+
+    game = Game(name="梦幻新诛仙", key="mhxzx")
+    game.keys = [
+        # 键盘键，带坐标 → 两种都导出
+        KeyBinding(action="bag_entry", label="背包", key="b", kind="key", x=672, y=474),
+        # 纯键盘键，没坐标 → 只导出键，不导出假坐标
+        KeyBinding(action="esc", label="关闭", key="esc", kind="key"),
+        # 坐标型 → 只导出坐标
+        KeyBinding(action="back", label="返回", kind="coords", x=60, y=1230),
+    ]
+
+    assert game.press_keys() == {"bag_entry": "b", "esc": "esc"}
+    coords = game.keymap_coords()
+    assert coords["bag_entry"] == [672, 474], "键盘键的坐标要留作兜底"
+    assert coords["back"] == [60, 1230]
+    assert "esc" not in coords, "没坐标的键盘键不该导出 (0,0) 这种假坐标"
+
+
 def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
