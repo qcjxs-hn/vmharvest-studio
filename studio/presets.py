@@ -460,6 +460,30 @@ OVERRIDABLE_BY_ACTION: dict[str, set[str]] = {
     "key": {"key", "after_wait"},
 }
 
+#: 只有 OCR 定位才说得通的覆盖参数。
+#:
+#: 上表是按**动作**列的（tap 可能有 text），但「坐标点击」这种 tap 的
+#: match 是 ``by=coords``，根本没有"识别文字"这回事——列出来就是让人
+#: 填一个填了也没用的框（用户报过："坐标点击下面的填入项对吗？有这么多？"）。
+#: 所以再按**定位方式**过一遍。
+OCR_ONLY_PARAMS: frozenset[str] = frozenset({"text", "contains", "score_min"})
+
+#: 依赖 match 的覆盖参数：match 为 None 的动作（wait/swipe）一个都不该有。
+MATCH_PARAMS: frozenset[str] = frozenset(
+    {"text", "contains", "score_min", "region", "offset"})
+
+
+def _step_overridable(step) -> set[str]:
+    """这一步**实际**能覆盖哪些参数（动作 + 定位方式一起看）。"""
+    allowed = set(OVERRIDABLE_BY_ACTION.get(step.action, set()))
+    match = getattr(step, "match", None)
+    if match is None:
+        return allowed - MATCH_PARAMS
+    by = str(getattr(match, "by", "") or "")
+    if by != "ocr":
+        allowed -= OCR_ONLY_PARAMS
+    return allowed
+
 
 def overridable_params(block: Block | None) -> dict[str, list[str]]:
     """统计这块积木里**实际能覆盖**的参数。
@@ -474,7 +498,7 @@ def overridable_params(block: Block | None) -> dict[str, list[str]]:
     if block is None:
         return found
     for step in block.steps:
-        for name in OVERRIDABLE_BY_ACTION.get(step.action, set()):
+        for name in _step_overridable(step):
             found.setdefault(name, [])
             if step.action not in found[name]:
                 found[name].append(step.action)

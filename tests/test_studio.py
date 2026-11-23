@@ -4606,6 +4606,40 @@ def test_coord_and_region_click_presets() -> None:
     assert Match(by="press", key="bag").as_dict() == {"by": "press", "key": "bag"}
 
 
+def test_overridable_params_respect_locator_kind() -> None:
+    """弹窗只列这块积木**真能覆盖**的项，还要看定位方式。
+
+    `OVERRIDABLE_BY_ACTION` 是按动作列的（tap 可能有 text），但
+    「坐标点击」是 tap + `by=coords`，没有"识别文字"这回事。
+    以前 `overridable_params` 只看动作，于是坐标点击弹窗里也摆着
+    「本次识别文字」「本次置信度」「匹配方式」——填了引擎也不认。
+    """
+    from studio.model import Game
+    from studio.presets import PRESETS, describe_overridable
+
+    game = Game(name="t", key="t", width=720, height=1280)
+    for preset in PRESETS:
+        game.blocks.append(preset.to_block(game))
+
+    # 坐标类：不该有 OCR 专属参数
+    for key in ("coord_click", "region_random_click"):
+        params = set(describe_overridable(game, key))
+        assert "text" not in params, f"{key} 不该能覆盖 text：{sorted(params)}"
+        assert "score_min" not in params, f"{key} 不该能覆盖 score_min"
+        assert "contains" not in params, f"{key} 不该能覆盖 contains"
+        # 但坐标准位相关的还在
+        assert "region" in params and "offset" in params
+
+    # OCR 积木：该有的都在
+    ocr = set(describe_overridable(game, "ocr_click"))
+    for name in ("text", "region", "score_min", "contains", "timeout"):
+        assert name in ocr, f"OCR 积木应该能覆盖 {name}：{sorted(ocr)}"
+
+    # 等待积木：只有秒数，没有任何 match 参数
+    wait = set(describe_overridable(game, "wait_seconds"))
+    assert wait == {"seconds"}, f"等待积木只该有 seconds：{sorted(wait)}"
+
+
 def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
