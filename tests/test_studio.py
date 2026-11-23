@@ -2338,8 +2338,11 @@ def test_graph_hover_mini_buttons_clickable() -> None:
     assert view._mini_at(center) == (node, "edit"), view._mini_at(center)
     assert view._hover_target_at(center) == node, "鼠标在按钮上时 hover 断了"
 
+    # "编辑"按钮发的是**积木 key**（打开积木编辑器），不是 item id。
+    # 以前发 nodeDoubleClicked(item id)，游离积木的 id 在流程项里找不到，
+    # 下游直接 return，用户看到的就是"点不动"。
     got = []
-    view.nodeDoubleClicked.connect(got.append)
+    view.editBlockRequested.connect(got.append)
     from PySide6.QtCore import QPointF, Qt
     from PySide6.QtGui import QMouseEvent
 
@@ -2350,7 +2353,10 @@ def test_graph_hover_mini_buttons_clickable() -> None:
             view.mousePressEvent(ev)
         else:
             view.mouseReleaseEvent(ev)
-    assert got == [node], got
+    assert len(got) == 1, f"点编辑按钮应该发出一次 editBlockRequested，实际 {got}"
+    # 参数是**积木 key**（不是 item id）：要在积木库里找得到
+    assert view.game.block_by_key(got[0]) is not None, \
+        f"应该发积木 key，实际 {got[0]!r} 在积木库里找不到"
 
 
 def test_graph_drop_from_library_uses_shared_mime() -> None:
@@ -4312,6 +4318,9 @@ def test_floating_chain_at_tail_joins_and_edit_opens() -> None:
     view.editBlockRequested.connect(captured.append)
     flow.floating = [{"id": "fc", "kind": "block", "block": "fl5"}]
     view.bind(game, flow)
+    # 放远一点：fa/fb 已经接进流程，别让新积木和它们坐标重叠
+    view._positions["fc"] = view._positions["fc"].__class__(700, 600)
+    flow.floating[0]["_x"], flow.floating[0]["_y"] = 700, 600
     view._request_edit_block("fc")
     assert captured == ["fl5"], f"应该发积木 key fl5，实际 {captured}"
 
@@ -4324,6 +4333,63 @@ def test_floating_chain_at_tail_joins_and_edit_opens() -> None:
     assert view._mini_at(center) == ("fc", "delete")
     outside = center.__class__(int(boxes["delete"].right()) + 4, center.y())
     assert view._mini_at(outside) == ("fc", "delete"), "按钮外侧点不中"
+
+
+def test_delete_edge_keeps_nodes_in_flow() -> None:
+    """删线只删线：节点留在流程列表里，不因为少了一根线就变游离积木。
+
+    规则（用户明确）：**入点和出点都没连**才是游离积木。删一条线之后
+    另一端通常还连着，它就不是游离，仍然属于流程——只是从起点走不到、
+    导出时会被 run_order 跳过而已。
+    """
+    from studio.model import Block, Flow, Game, Match, Step
+
+    def tap(name, text):
+        return Step(name=name, action="tap",
+                    match=Match.from_dict({"by": "ocr", "text": text}))
+
+    blocks = [Block(key=f"de{i}", label=f"第{i}步", steps=[tap(f"点{i}", f"{i}")])
+              for i in range(1, 5)]
+    flow = Flow(key="f", label="t")
+    flow.items = [{"id": "a", "kind": "block", "block": "de1"},
+                  {"id": "b", "kind": "block", "block": "de2"},
+                  {"id": "c", "kind": "block", "block": "de3"},
+                  {"id": "d", "kind": "block", "block": "de4"}]
+    flow.edges = [["a", "b"], ["b", "c"], ["c", "d"]]
+    game = Game(name="t", key="t")
+    game.blocks = blocks
+    game.flows = [flow]
+    game.active_flow = "f"
+
+    from studio.flowgraph import FlowGraphView
+
+    view = FlowGraphView()
+    view.resize(900, 800)
+    view.bind(game, flow)
+    view.tidy_layout()
+    before = {i: (view._positions[i].x(), view._positions[i].y()) for i in "abcd"}
+
+    view._selected_edge = ("a", "b")
+    assert view.delete_selected_edge()
+
+    # 成员一个都不能少
+    assert [str(i.get("id")) for i in flow.items] == ["a", "b", "c", "d"], \
+        f"删线后节点不该离开流程：{[i.get('id') for i in flow.items]}"
+    assert not flow.floating, f"删线不该产生游离积木：{flow.floating}"
+    # 位置也不能动
+    after = {i: (view._positions[i].x(), view._positions[i].y()) for i in "abcd"}
+    assert before == after, f"删线把节点挪走了：{before} -> {after}"
+    # 线确实只少了那一根
+    assert ["a", "b"] not in flow.edges
+    assert ["b", "c"] in flow.edges and ["c", "d"] in flow.edges
+
+    # b 还有出边、有入边 → 不是"两口都没连"，所以不算游离
+    assert not view._is_isolated("b")
+    assert view.is_floating("b") is False
+
+    # 完全不连的才叫孤立
+    flow.items.append({"id": "solo", "kind": "block", "block": "de4"})
+    assert view._is_isolated("solo")
 
 
 def test_flow_page_has_both_views() -> None:

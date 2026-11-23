@@ -41,7 +41,9 @@ NODE_COL_GAP = 70
 #: 节点左边距。要比 MARGIN_X 大得多：跳转线要从节点左侧绕一条走廊过去
 #: （未命中直接跳过好几步时，直线会压在中间节点上）。留 110px 让走廊有地方走。
 MARGIN_X = 110
-MARGIN_Y = 30
+#: 顶部留白。要装得下节点右上角那两个悬停小按钮（MINI + MINI_GAP = 34px），
+#: 否则第一个节点的按钮会跑到画布外，看得见却点不到。
+MARGIN_Y = 30 + 26 + 8
 #: 拖拽吸附网格
 GRID = 8
 #: 连线的接点半径 / 命中半径
@@ -177,16 +179,29 @@ class FlowGraphView(QWidget):
         return [i for i in self.flow.items if i.get("kind") == "note"]
 
     def _floating(self) -> list[dict]:
-        """还没接进流程的积木（只画、不执行、不连线上）。
+        """还没接进流程的积木（画成虚线框，不执行）。
 
-        和 ``_items()`` 一样挡脏数据：已经在 ``flow.items`` 里出现的 id
-        不算游离，否则会画出"有编号的虚线框"这种矛盾状态。
+        和 ``_items()`` 一样挡脏数据：已经在 ``flow.items`` 里出现的不算游离，
+        否则会画出"有编号的虚线框"这种自相矛盾的状态。
+
+        游离积木**可以先连一根线**（用户常先画好"游离积木 → 流程节点"再把它
+        接进去）。真正接进流程的条件见 ``_floating_ready_to_join()``：
+        入点能摸到流程、出点有下文。
         """
         if self.flow is None:
             return []
         in_flow = {str(i.get("id") or "") for i in self.flow.items}
         return [i for i in self.flow.floating
                 if str(i.get("id") or "") not in in_flow]
+
+    def _is_isolated(self, item_id: str) -> bool:
+        """入点和出点**都没连**吗？（真正孤零零的一块积木）"""
+        if self.flow is None:
+            return False
+        for edge in self.flow.link_edges():
+            if edge[0] == item_id or edge[1] == item_id:
+                return False
+        return True
 
     def _all_nodes(self) -> list[dict]:
         return self._items() + self._notes() + self._floating()
@@ -485,6 +500,16 @@ class FlowGraphView(QWidget):
         return item_id
 
     def is_floating(self, item_id: str) -> bool:
+        """这个节点是不是还在**游离区**（没接进流程）。
+
+        注意别和"两个口都没连"混在一起：
+        * 这里问的是**归属**——它还在 ``flow.floating`` 里，没进 ``flow.items``。
+        * "两个口都没连"是**接入判定**，见 ``_is_isolated()`` / 
+          ``_floating_ready_to_join()``：决定它够不够格接进流程。
+
+        游离积木可以先连一根线（比如"游离积木 → 流程节点"），这时它仍然
+        是游离的，只是有了一个待接的位置。
+        """
         if self.flow is None:
             return False
         return any(str(i.get("id") or "") == item_id for i in self.flow.floating)
@@ -1605,8 +1630,14 @@ class FlowGraphView(QWidget):
                     self.changed.emit()
                     return True
 
-        # 2) 普通连线：从连线数据里删掉它。**节点原地不动。**
+        # 2) 普通连线：从连线数据里删掉它。**节点原地不动、成员不变。**
+        #
         #    连线是独立数据（照 G6 的模型），删一条就是删一条。
+        #    这里**不要**顺手把下游变成游离积木——"游离"的定义是
+        #    **入点和出点都没连**（用户明确的规则）。删一条线之后另一端
+        #    通常还连着，它就不算游离，留在流程列表里。
+        #    删线导致"从起点走不到"的节点，导出时会按 run_order 跳过，
+        #    不需要在数据上把它挪出去。
         self._push_undo()
         if not self.flow.remove_edge(src, dst):
             self._undo.pop()          # 没删成就别留空快照
@@ -1659,7 +1690,11 @@ class FlowGraphView(QWidget):
             node_id, btn = self._mini_at(pos)
             if node_id:
                 if btn == "edit":
-                    self.nodeDoubleClicked.emit(node_id)
+                    # 小按钮的"编辑"就是**编辑积木**（关掉的是积木本身，不是
+                    # 这一项的流程参数）。以前这里发 nodeDoubleClicked(item id)，
+                    # 游离积木的 id 在流程项里找不到 → 下游直接 return，
+                    # 用户看到的就是"点不动"。
+                    self._request_edit_block(node_id)
                 elif btn == "delete":
                     self.selection = [node_id]
                     self.delete_selection()
@@ -1875,18 +1910,16 @@ class FlowGraphView(QWidget):
         self._push_undo()
         insert_after = anchor
         names: list[str] = []
-        pos_y = int(self._rect_of(str(anchor.get("id") or "")).bottom())
         for node_id in chain:
             node = self._by_id(node_id)
             if node is None or node in self.flow.items:
                 continue
+            # **不动位置**：接入流程只改"它在流程里的位置（顺序）"，
+            # 用户在图上把它摆在哪就是哪。以前这里顺手把它挪到锚点下方，
+            # 用户看到的是"连上线积木就被拉走了"。
             self._drop_floating(node_id)
             index = self.flow.items.index(insert_after)
             self.flow.items.insert(index + 1, node)
-            pos_y += NODE_GAP + NODE_H
-            pos = QPoint(int(self._rect_of(str(insert_after.get("id") or "")).left()), pos_y)
-            self._positions[node_id] = pos
-            node["_x"], node["_y"] = pos.x(), pos.y()
             names.append(self._label_of(node)[0])
             insert_after = node
         if not names:
