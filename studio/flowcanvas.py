@@ -742,7 +742,13 @@ class FlowCanvas(QWidget):
         self._on_card_clicked(item_id)
         if self.flow is None or self.game is None:
             return
+        # 流程项和游离积木都能编辑：游离积木只是还没接进流程，
+        # 它的"这一项在本流程里的参数"照样有意义（产出图、等待、名字…）。
+        # 以前只查 _items()，游离积木查不到就 return，弹窗不出现。
         item = next((i for i in self._items() if str(i.get("id")) == item_id), None)
+        if item is None:
+            item = next((i for i in self.flow.floating
+                         if str(i.get("id")) == item_id), None)
         if item is None:
             return
         if _is_fragment(item):

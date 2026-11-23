@@ -1690,11 +1690,10 @@ class FlowGraphView(QWidget):
             node_id, btn = self._mini_at(pos)
             if node_id:
                 if btn == "edit":
-                    # 小按钮的"编辑"就是**编辑积木**（关掉的是积木本身，不是
-                    # 这一项的流程参数）。以前这里发 nodeDoubleClicked(item id)，
-                    # 游离积木的 id 在流程项里找不到 → 下游直接 return，
-                    # 用户看到的就是"点不动"。
-                    self._request_edit_block(node_id)
+                    # 铅笔 = **流程项参数**（改这一项在本流程里的名字/产出图/
+                    # 等待/找不到策略…），和"编辑积木"（改积木本身）不是一回事。
+                    # 流程里的积木和游离积木都走这个弹窗。
+                    self.nodeDoubleClicked.emit(node_id)
                 elif btn == "delete":
                     self.selection = [node_id]
                     self.delete_selection()
@@ -2332,10 +2331,9 @@ class FlowGraphView(QWidget):
                 head = menu.addAction("游离积木 · 还没接进流程")
                 head.setEnabled(False)
                 menu.addSeparator()
-                # "编辑积木…"打开的是**积木编辑器**（改积木本身：加步骤、改动作），
-                # 和双击节点弹出的"这一项的流程参数"不是一回事。以前这里发的
-                # 是 nodeDoubleClicked（item id），下游拿到游离积木的 id 在流程项里
-                # 找不到，直接 return，弹窗就不出现了。
+                # "编辑积木…"打开的是**积木编辑器**（改积木本身：加步骤、改动作）。
+                # 注意和节点右上角的铅笔按钮区分开——那个弹的是"这一项的
+                # 流程参数"（见 mousePressEvent 里的 nodeDoubleClicked）。
                 menu.addAction("编辑积木…",
                                lambda: self._request_edit_block(self.selection[0]))
                 menu.addAction("接到流程末尾", lambda: self._attach_floating(

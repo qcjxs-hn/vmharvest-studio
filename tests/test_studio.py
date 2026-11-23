@@ -2338,11 +2338,10 @@ def test_graph_hover_mini_buttons_clickable() -> None:
     assert view._mini_at(center) == (node, "edit"), view._mini_at(center)
     assert view._hover_target_at(center) == node, "鼠标在按钮上时 hover 断了"
 
-    # "编辑"按钮发的是**积木 key**（打开积木编辑器），不是 item id。
-    # 以前发 nodeDoubleClicked(item id)，游离积木的 id 在流程项里找不到，
-    # 下游直接 return，用户看到的就是"点不动"。
+    # 铅笔按钮 = **流程项参数**弹窗（nodeDoubleClicked 发 item id），
+    # 不是"编辑积木"。流程里的和游离积木都走这个。
     got = []
-    view.editBlockRequested.connect(got.append)
+    view.nodeDoubleClicked.connect(got.append)
     from PySide6.QtCore import QPointF, Qt
     from PySide6.QtGui import QMouseEvent
 
@@ -2353,10 +2352,7 @@ def test_graph_hover_mini_buttons_clickable() -> None:
             view.mousePressEvent(ev)
         else:
             view.mouseReleaseEvent(ev)
-    assert len(got) == 1, f"点编辑按钮应该发出一次 editBlockRequested，实际 {got}"
-    # 参数是**积木 key**（不是 item id）：要在积木库里找得到
-    assert view.game.block_by_key(got[0]) is not None, \
-        f"应该发积木 key，实际 {got[0]!r} 在积木库里找不到"
+    assert got == [node], f"铅笔按钮应该发出 item id，实际 {got}"
 
 
 def test_graph_drop_from_library_uses_shared_mime() -> None:
@@ -4390,6 +4386,64 @@ def test_delete_edge_keeps_nodes_in_flow() -> None:
     # 完全不连的才叫孤立
     flow.items.append({"id": "solo", "kind": "block", "block": "de4"})
     assert view._is_isolated("solo")
+
+
+def test_pencil_button_opens_flow_item_dialog() -> None:
+    """节点右上角的铅笔 = **流程项参数**弹窗，流程里的和游离积木都弹同一个。
+
+    这不是"编辑积木"（改积木本身）；那个走右键菜单。游离积木本来不在
+    `_items()` 里，`_on_edit_request` 只查 `_items()` 时弹窗不出现，
+    用户看到的就是"点不动"。
+    """
+    from PySide6.QtCore import QPointF, Qt, QTimer
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtWidgets import QApplication, QDialog
+
+    QApplication.instance() or QApplication([])
+    from studio.model import Block, Flow, Game, Match, Step
+
+    def tap(name, text):
+        return Step(name=name, action="tap",
+                    match=Match.from_dict({"by": "ocr", "text": text}))
+
+    game = Game(name="t", key="t")
+    game.blocks = [Block(key="pd1", label="第一步", steps=[tap("点1", "一")]),
+                   Block(key="pd2", label="游离的那块", steps=[tap("点2", "二")])]
+    flow = Flow(key="f", label="t")
+    flow.items = [{"id": "a", "kind": "block", "block": "pd1"}]
+    flow.floating = [{"id": "fc", "kind": "block", "block": "pd2"}]
+    flow.edges = []
+    game.flows = [flow]
+    game.active_flow = "f"
+
+    from studio.page_flows import FlowPage
+
+    page = FlowPage()
+    page.bind(game)
+    app = QApplication.instance()
+    view = page.graph
+    view.bind(game, flow)
+    view.tidy_layout()
+
+    opened: list[str] = []
+
+    def close_dialog() -> None:
+        dialog = app.activeModalWidget()
+        if isinstance(dialog, QDialog):
+            opened.append(type(dialog).__name__)
+            dialog.reject()
+
+    for node_id in ("a", "fc"):
+        opened.clear()
+        box = view._mini_rects(view._rect_of(node_id))["edit"]
+        QTimer.singleShot(0, close_dialog)
+        ev = QMouseEvent(QMouseEvent.MouseButtonPress, QPointF(box.center()),
+                         Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+        view.mousePressEvent(ev)
+        app.processEvents()
+        assert opened, f"节点 {node_id} 的铅笔按钮没弹出窗口"
+        assert opened[0] == "FlowItemDialog", \
+            f"节点 {node_id} 应该弹流程项参数，实际 {opened[0]}"
 
 
 def test_flow_page_has_both_views() -> None:
