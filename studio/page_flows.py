@@ -64,7 +64,7 @@ class FlowPage(QWidget):
         self.btn_dup = _icon_button("复制当前流程", "copy")
         self.btn_dup.setObjectName("Ghost")
         self.btn_dup.setCursor(Qt.PointingHandCursor)
-        self.btn_dup.clicked.connect(lambda: self.duplicate_flow(self.game.active_flow if self.game else ""))
+        self.btn_dup.clicked.connect(lambda: self.duplicate_flow(self._editing_flow))
         self.header.add(self.btn_dup)
         self.header.add(self.btn_new_flow)
         outer.addWidget(self.header)
@@ -392,7 +392,7 @@ class FlowPage(QWidget):
     def _set_flow_label(self, flow: Flow, text: str) -> None:
         if text.strip() and text.strip() != flow.label:
             flow.label = text.strip()
-            self.tabs.bind(self.game, self.game.active_flow if self.game else "")
+            self.tabs.bind(self.game, self._editing_flow)
             self.flow_title.setText(flow.label)
             self.flowChanged.emit()
 
@@ -545,15 +545,20 @@ class FlowPage(QWidget):
         source = self.game.flow_by_key(key) or self.current_flow()
         if source is None:
             return
-        import copy
         clone = Flow.from_dict(source.as_dict())
         clone.id = new_id()
         clone.key = unique_key(f"{source.key}_copy", [f.key for f in self.game.flows])
         clone.label = f"{source.label} 副本"
-        for item in clone.items:
+        # 画布连线按节点 ID 引用，副本里的流程项、游离节点和连线要一起换号。
+        node_ids = {}
+        for item in (*clone.items, *clone.floating):
+            previous_id = str(item.get("id") or "")
             item["id"] = new_id()
-        # 深拷贝一份，避免和源流程共享条目
-        clone.items = copy.deepcopy(clone.items)
+            if previous_id:
+                node_ids[previous_id] = item["id"]
+        for edge in clone.edges:
+            edge[0] = node_ids.get(edge[0], edge[0])
+            edge[1] = node_ids.get(edge[1], edge[1])
         self.game.flows.append(clone)
         self._editing_flow = clone.key
         self.tabs.bind(self.game, clone.key)
