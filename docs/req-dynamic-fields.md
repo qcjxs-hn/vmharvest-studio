@@ -120,7 +120,10 @@ session.fields = {"server": "云岚区", "role_id": "1000231"}
 
 ## 7. studio 侧现状（已完成）
 
-* 流程项参数弹窗新增「调度器字段」一行：key 输入框 + 「用在哪里」下拉
+* **只有分支积木**的流程项参数弹窗里有「调度器字段」一行（key 输入框 +
+  「用在哪里」下拉）。普通积木暂时不需要，整行不出现。
+  分支可以嵌套，`then_steps`/`else_steps` 里再套分支也认。
 * 存进 `studio.json` 的流程项上，字段名 `dynamic`
 * 推送时写进 `flow.json`；反向导入同样读回
 * 解析函数 `studio/model.py::_parse_dynamic`，形状非法就当没填
+* 没填的流程项**完全不写** `dynamic` 键，老脚本行为不变

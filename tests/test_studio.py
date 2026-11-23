@@ -4500,6 +4500,65 @@ def test_dynamic_field_roundtrips_to_flow_json() -> None:
     assert "dynamic" not in plain
 
 
+def test_dynamic_field_only_shows_on_branch_blocks() -> None:
+    """「调度器字段」只给分支积木显示，普通积木的弹窗里整行都不出现。
+
+    分支的判据文字常要按区服换，普通积木暂时不需要——每个流程项都摆一副
+    这个输入框会让人以为都得填。
+    """
+    from PySide6.QtWidgets import QApplication, QLabel
+
+    QApplication.instance() or QApplication([])
+    from studio.dialogs import FlowItemDialog
+    from studio.model import Block, Flow, Game, Match, Step
+
+    def tap(name, text):
+        return Step(name=name, action="tap",
+                    match=Match.from_dict({"by": "ocr", "text": text}))
+
+    plain = Block(key="db-plain", label="OCR 识别点击", steps=[tap("点背包", "背包")])
+    branch = Step(name="如果有某段字", action="branch",
+                  match=Match.from_dict({"by": "ocr", "text": "某某"}))
+    branch.then_steps = [tap("点确定", "确定")]
+    branch.else_steps = []
+    br_block = Block(key="db-branch", label="如果画面有某段字", steps=[branch])
+
+    game = Game(name="t", key="t")
+    game.blocks = [plain, br_block]
+
+    def build(block_key: str):
+        flow = Flow(key="f", label="t")
+        flow.items = [{"id": "a", "kind": "block", "block": block_key}]
+        flow.edges = []
+        game.flows = [flow]
+        game.active_flow = "f"
+        return FlowItemDialog(game, flow.items[0], None, flow=flow)
+
+    # 普通积木：没有这一行，也绝不写出 dynamic
+    d1 = build("db-plain")
+    try:
+        assert d1.edit_dyn_field is None, "普通积木不该有调度器字段"
+        assert d1._dyn_row is None, "普通积木不该加这一行"
+        assert "dynamic" not in d1.result_patch()
+        assert "调度器字段" not in [w.text()
+                                    for w in d1.findChildren(QLabel)]
+    finally:
+        d1.close()
+
+    # 分支积木：有这一行，填了就能写回
+    d2 = build("db-branch")
+    try:
+        assert d2.edit_dyn_field is not None, "分支积木应该有调度器字段"
+        assert d2._dyn_row is not None
+        assert "调度器字段" in [w.text() for w in d2.findChildren(QLabel)]
+        assert d2.edit_dyn_field.text() == ""
+        d2.edit_dyn_field.setText("server")
+        assert d2.result_patch()["dynamic"] == \
+            {"field": "server", "target": "text"}
+    finally:
+        d2.close()
+
+
 def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication

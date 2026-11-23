@@ -1057,22 +1057,26 @@ class FlowItemDialog(QDialog):
         self.edit_when.setPlaceholderText(
             "OCR:主界面　或　coords:x,y　或　用右边按钮拾取（推荐）")
 
-        # --- 调度器字段：这一步要看下发的哪个 key -----------------------
-        # 典型场景：不同区服的登录界面上写着不同的字，脚本写死就对不上。
-        # 这里填 key（比如 server），引擎在运行时去调度器下发的那份数据里
-        # 取 server 的值，再按「用在哪里」替换掉识别文字 / 传给引擎。
-        dyn = item.get("dynamic") if isinstance(item.get("dynamic"), dict) else {}
-        self.edit_dyn_field = QLineEdit(str(dyn.get("field") or ""))
-        self.edit_dyn_field.setPlaceholderText(
-            "调度器下发的 key，如 server / role_id —— 留空 = 不用调度器字段")
-        self.box_dyn_target = SafeComboBox()
-        self.box_dyn_target.addItem("替换识别文字（OCR text）", "text")
-        self.box_dyn_target.addItem("只传值给引擎（value）", "value")
-        _t = str(dyn.get("target") or "text")
-        self.box_dyn_target.setCurrentIndex(
-            max(0, self.box_dyn_target.findData(_t)))
-        self.box_dyn_target.setToolTip(
-            "替换识别文字：把这块积木要识别/输入的文字换成下发的值。\n"
+        # --- 调度器字段：只给**分支积木**用 ---------------------------------
+        # 分支的判据文字常常要按区服换（不同区服登录界面上写的字不一样）。
+        # 普通积木暂时不需要，所以这一行只对分支积木显示——别的积木弹窗里
+        # 整行都不出现，免得让人以为每个流程项都得填。
+        self.edit_dyn_field: QLineEdit | None = None
+        self.box_dyn_target: SafeComboBox | None = None
+        self._dyn_row: QWidget | None = None
+        if _block_has_branch(self.block):
+            dyn = item.get("dynamic") if isinstance(item.get("dynamic"), dict) else {}
+            self.edit_dyn_field = QLineEdit(str(dyn.get("field") or ""))
+            self.edit_dyn_field.setPlaceholderText(
+                "调度器下发的 key，如 server / role_id —— 留空 = 不用调度器字段")
+            self.box_dyn_target = SafeComboBox()
+            self.box_dyn_target.addItem("替换识别文字（OCR text）", "text")
+            self.box_dyn_target.addItem("只传值给引擎（value）", "value")
+            _t = str(dyn.get("target") or "text")
+            self.box_dyn_target.setCurrentIndex(
+                max(0, self.box_dyn_target.findData(_t)))
+            self.box_dyn_target.setToolTip(
+                "替换识别文字：把这块积木要识别/输入的文字换成下发的值。\n"
             "只传值给引擎：引擎自己决定怎么用（按 by 的不同而不同）。")
 
         # --- 本次真正要覆盖的参数（engine 的 BlockCall.overrides） -----------
@@ -1210,14 +1214,16 @@ class FlowItemDialog(QDialog):
             form.addRow("遮罩区域", self.edit_masks)
             rows_added += 1
         form.addRow("前置条件", _when_row(self, self.edit_when))
-        # 调度器字段：一行放 key 输入框 + 「用在哪里」下拉
-        dyn_row = QWidget()
-        dyn_line = QHBoxLayout(dyn_row)
-        dyn_line.setContentsMargins(0, 0, 0, 0)
-        dyn_line.setSpacing(8)
-        dyn_line.addWidget(self.edit_dyn_field, 1)
-        dyn_line.addWidget(self.box_dyn_target)
-        form.addRow("调度器字段", dyn_row)
+        # 调度器字段：只有分支积木才加这一行（key 输入框 + 「用在哪里」下拉）
+        if self.edit_dyn_field is not None and self.box_dyn_target is not None:
+            dyn_row = QWidget()
+            dyn_line = QHBoxLayout(dyn_row)
+            dyn_line.setContentsMargins(0, 0, 0, 0)
+            dyn_line.setSpacing(8)
+            dyn_line.addWidget(self.edit_dyn_field, 1)
+            dyn_line.addWidget(self.box_dyn_target)
+            form.addRow("调度器字段", dyn_row)
+            self._dyn_row = dyn_row
         form.addRow("", self.chk_disabled)
         layout.addWidget(form_widget)
 
@@ -1434,13 +1440,14 @@ class FlowItemDialog(QDialog):
         when = _parse_match(self.edit_when.text())
         if when:
             patch["when"] = when
-        # 调度器字段：留空就删掉（回落到"不看调度器"），填了就带上
-        dynamic = _parse_dynamic({
-            "field": self.edit_dyn_field.text().strip(),
-            "target": self.box_dyn_target.currentData() or "text",
-        })
-        if dynamic:
-            patch["dynamic"] = dynamic
+        # 调度器字段：只有分支积木才有这一行；留空就删掉（回落到"不看调度器"）
+        if self.edit_dyn_field is not None and self.box_dyn_target is not None:
+            dynamic = _parse_dynamic({
+                "field": self.edit_dyn_field.text().strip(),
+                "target": self.box_dyn_target.currentData() or "text",
+            })
+            if dynamic:
+                patch["dynamic"] = dynamic
         ovr = self.overrides_patch()
         if ovr:
             patch["overrides"] = ovr
@@ -1860,6 +1867,25 @@ def _pick_position(dialog: QWidget, game_title: str = "") -> "QPoint | None":
         return best
     except Exception:  # noqa: BLE001 —— 算不出来就原地不动，不要因此出错
         return None
+
+
+def _block_has_branch(block: Block | None) -> bool:
+    """这块积木里有没有条件分支（``action == "branch"``）？
+
+    "调度器字段"只给分支积木显示：分支的判据文字常常要按**区服**换
+    （不同区服登录界面上写的字不一样），别的积木暂时不需要这个。
+    """
+    if block is None:
+        return False
+    stack = list(block.steps)
+    while stack:
+        step = stack.pop()
+        if getattr(step, "action", "") == "branch":
+            return True
+        # 分支可以嵌套，往里一层层找
+        stack.extend(getattr(step, "then_steps", []) or [])
+        stack.extend(getattr(step, "else_steps", []) or [])
+    return False
 
 
 def _form_separator() -> QWidget:
