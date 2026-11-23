@@ -4647,6 +4647,79 @@ def test_overridable_params_respect_locator_kind() -> None:
     assert wait == {"seconds"}, f"等待积木只该有 seconds：{sorted(wait)}"
 
 
+def test_click_coords_field_editable_and_pickable() -> None:
+    """坐标点击要能在流程项里改「点在哪」，而且能拾取。
+
+    以前只能去积木库改积木定义（会波及所有用这块积木的流程），
+    流程项弹窗里根本没有改坐标的地方。
+
+    引擎没开放 x/y 覆盖，但 `offset` 对 coords 是绝对的 `point + offset`，
+    所以这里填的坐标存成"相对积木原点的差值"，不用改引擎就能生效。
+    """
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio.dialogs import FlowItemDialog
+    from studio.model import Flow, Game
+    from studio.presets import PRESETS
+
+    game = Game(name="t", key="t", width=720, height=1280)
+    for preset in PRESETS:
+        game.blocks.append(preset.to_block(game))
+
+    def build(block_key: str, overrides: dict | None = None):
+        flow = Flow(key="f", label="t")
+        item = {"id": "a", "kind": "block", "block": block_key}
+        if overrides:
+            item["overrides"] = overrides
+        flow.items = [item]
+        flow.edges = []
+        game.flows = [flow]
+        game.active_flow = "f"
+        return FlowItemDialog(game, flow.items[0], None, flow=flow)
+
+    # 坐标点击：有两个输入框，默认显示积木原点
+    d = build("coord_click")
+    try:
+        assert d.spin_ovr_x is not None and d.spin_ovr_y is not None
+        assert (d.spin_ovr_x.value(), d.spin_ovr_y.value()) == d._base_xy
+
+        # 填新坐标 → 换算成 offset
+        base_x, base_y = d._base_xy
+        d.spin_ovr_x.setValue(100)
+        d.spin_ovr_y.setValue(200)
+        patch = d.overrides_patch()
+        assert patch["offset"] == [100 - base_x, 200 - base_y], patch
+
+        # 有拾取方法
+        assert hasattr(d, "_pick_click_point")
+    finally:
+        d.close()
+
+    # 打开已有 offset 的项：坐标框显示的是**最终落点**
+    d2 = build("coord_click", {"offset": [-20, 15]})
+    try:
+        base_x, base_y = d2._base_xy
+        assert d2.spin_ovr_x.value() == base_x - 20
+        assert d2.spin_ovr_y.value() == base_y + 15
+    finally:
+        d2.close()
+
+    # 框选区域随机点也有坐标框（区域是独立的一行）
+    d3 = build("region_random_click")
+    try:
+        assert d3.spin_ovr_x is not None
+    finally:
+        d3.close()
+
+    # OCR 积木不该有
+    d4 = build("ocr_click")
+    try:
+        assert d4.spin_ovr_x is None, "OCR 积木不该有点击坐标框"
+    finally:
+        d4.close()
+
+
 def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication

@@ -1093,6 +1093,24 @@ class FlowItemDialog(QDialog):
         contains = ovr.get("contains")
         self.chk_ovr_contains.setCurrentIndex(0 if contains is None else (1 if contains else 2))
 
+        # --- 本次点击坐标（只对 by=coords）--------------------------------
+        # 坐标点击点哪里，在流程项里就该能改。以前只能去积木库改积木定义，
+        # 而那会波及所有用这块积木的流程。
+        #
+        # 引擎**没有**开放 x/y 覆盖（blocks.OVERRIDABLE 里没有），但有
+        # `offset`：对 coords 是绝对的 ``point + offset``。所以这里填的坐标
+        # 存成 "相对积木里那个原点的差值"，不用改引擎就能生效。
+        self.spin_ovr_x: SafeSpinBox | None = None
+        self.spin_ovr_y: SafeSpinBox | None = None
+        self._base_xy: tuple[int, int] | None = None
+        cur_match = None
+        for step in (self.block.steps if self.block else []):
+            if step.match is not None and step.match.by == "coords":
+                cur_match = step.match
+                break
+        if cur_match is not None:
+            self._base_xy = (int(cur_match.x or 0), int(cur_match.y or 0))
+
         # 「本次相对位移」：识别到文字后往旁边挪多少。
         # 典型用法是"识别『我已详细阅读并同意』这段字，再往左挪到复选框上"——
         # 换分辨率或弹窗挪位置时，往往只需要在这里微调，不必去改积木定义
@@ -1123,6 +1141,24 @@ class FlowItemDialog(QDialog):
             "相对识别到的文字框中心，往右为正、往左为负。\n"
             "例：文字在复选框右边 58 像素 → 填 -58")
         self.spin_ovr_off_y.setToolTip("相对文字框中心，往下为正、往上为负。")
+
+        # 坐标点击的「本次点击坐标」：显示的是**最终落点**，
+        # 内部换算成相对积木原点的 offset。
+        if self._base_xy is not None:
+            base_x, base_y = self._base_xy
+            self.spin_ovr_x = SafeSpinBox()
+            self.spin_ovr_x.setRange(0, max(1, int(getattr(self.game, "width", 720) or 720)))
+            self.spin_ovr_x.setSingleStep(1)
+            self.spin_ovr_x.setKeyboardTracking(False)
+            self.spin_ovr_x.setValue(base_x + off_x)
+            self.spin_ovr_x.setToolTip(
+                f"积木里的原点是 ({base_x}, {base_y})。\n"
+                "这里填的是这次实际要点的位置，保存后按「相对位移」记下来。")
+            self.spin_ovr_y = SafeSpinBox()
+            self.spin_ovr_y.setRange(0, max(1, int(getattr(self.game, "height", 1280) or 1280)))
+            self.spin_ovr_y.setSingleStep(1)
+            self.spin_ovr_y.setKeyboardTracking(False)
+            self.spin_ovr_y.setValue(base_y + off_y)
 
         cur_text = ""
         cur_region = ""
@@ -1169,6 +1205,27 @@ class FlowItemDialog(QDialog):
             rows_added += 1
         if "contains" in caps:
             form.addRow("匹配方式", self.chk_ovr_contains)
+            rows_added += 1
+        # 本次点击坐标：只有 by=coords 才有。既能手填，也能截图拾取。
+        if self.spin_ovr_x is not None and self.spin_ovr_y is not None:
+            coord_row = QWidget()
+            coord_line = QHBoxLayout(coord_row)
+            coord_line.setContentsMargins(0, 0, 0, 0)
+            coord_line.setSpacing(6)
+            coord_line.addWidget(QLabel("X"))
+            coord_line.addWidget(self.spin_ovr_x)
+            coord_line.addWidget(QLabel("Y"))
+            coord_line.addWidget(self.spin_ovr_y)
+            btn_pick_coord = QPushButton("拾取点")
+            btn_pick_coord.setObjectName("Ghost")
+            btn_pick_coord.setCursor(Qt.PointingHandCursor)
+            btn_pick_coord.setToolTip(
+                "截图 → 在画面上点一下要点的位置 → 自动填好 X / Y。\n\n"
+                "也可以直接在上面填数字。")
+            btn_pick_coord.clicked.connect(self._pick_click_point)
+            coord_line.addWidget(btn_pick_coord)
+            coord_line.addStretch(1)
+            form.addRow("<b>本次点击坐标</b>", coord_row)
             rows_added += 1
         if "offset" in caps:
             offset_row = QWidget()
@@ -1280,6 +1337,39 @@ class FlowItemDialog(QDialog):
                 bad.append("本次等待秒数")
         return bad
 
+    def _pick_click_point(self) -> None:
+        """拾取「本次点击坐标」：截图 → 点一下 → 填好 X / Y。
+
+        和「相对位移」的拾取不同：那个要减去文字框中心算差值，
+        这个点哪就是哪，直接用。
+        """
+        from .picker import _alive, pick_point
+
+        if self.spin_ovr_x is None or self.spin_ovr_y is None:
+            return
+        top = self.window()
+        original_pos = None
+        try:
+            if top is not None and _alive(top):
+                original_pos = top.pos()
+                target = _pick_position(top, self.game.name)
+                if target is not None:
+                    top.move(target)
+                from PySide6.QtWidgets import QApplication
+                QApplication.processEvents()
+            point = pick_point(int(self.game.width), int(self.game.height),
+                               window_title=self.game.name)
+        finally:
+            if original_pos is not None and _alive(top):
+                try:
+                    top.move(original_pos)
+                except RuntimeError:
+                    pass
+        if point is None:
+            return
+        self.spin_ovr_x.setValue(int(point[0]))
+        self.spin_ovr_y.setValue(int(point[1]))
+
     def _pick_offset_point(self) -> None:
         """点取「相对位移」：截一张游戏画面，让用户直接点要点的位置。
 
@@ -1387,11 +1477,22 @@ class FlowItemDialog(QDialog):
         contains_index = self.chk_ovr_contains.currentIndex()
         if contains_index:
             ovr["contains"] = contains_index == 1
-        # 相对位移：两个都是 0 就当没填（回落到积木默认），避免写一堆无意义的 0
-        off_x = int(self.spin_ovr_off_x.value())
-        off_y = int(self.spin_ovr_off_y.value())
-        if off_x or off_y:
-            ovr["offset"] = [off_x, off_y]
+        # 本次点击坐标（by=coords）：引擎没有 x/y 覆盖，换算成 offset。
+        #
+        # **有坐标框时就以坐标为准**：屏幕上明明填着 X/Y，却因为下面
+        # 「相对位移」还是 0 而被覆盖成原值，那才叫怪。相对位移此时只做
+        # 展示（打开时已按 offset 算好落点），不再参与计算。
+        if self._base_xy is not None and self.spin_ovr_x is not None \
+                and self.spin_ovr_y is not None:
+            base_x, base_y = self._base_xy
+            off = [int(self.spin_ovr_x.value()) - base_x,
+                   int(self.spin_ovr_y.value()) - base_y]
+        else:
+            off = [int(self.spin_ovr_off_x.value()),
+                   int(self.spin_ovr_off_y.value())]
+        # 两个都是 0 就当没填（回落到积木默认），避免写一堆无意义的 0
+        if off[0] or off[1]:
+            ovr["offset"] = off
         seconds_text = self.edit_ovr_seconds.text().strip()
         if seconds_text:
             try:
