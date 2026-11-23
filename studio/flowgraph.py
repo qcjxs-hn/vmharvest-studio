@@ -73,7 +73,6 @@ class FlowGraphView(QWidget):
     changed = Signal()
     selectionChanged = Signal(list)       # 选中的 item id 列表
     nodeDoubleClicked = Signal(str)       # 编辑这一项在本流程里的参数（item id）
-    editBlockRequested = Signal(str)      # 打开积木编辑器（参数是**积木 key**）
     requestAddBlock = Signal(object)      # 请求插入积木（参数：插入位置 {x,y}）
     #: 图里要告诉用户一句话：``(文本, 级别)``，级别 ok/warn/info
     message = Signal(str, str)
@@ -2264,28 +2263,6 @@ class FlowGraphView(QWidget):
             self.update()
         self._build_node_menu(pos).exec(event.globalPos())
 
-    def _request_edit_block(self, item_id: str) -> None:
-        """右键「编辑积木…」→ 打开积木编辑器（不是"这一项的流程参数"）。
-
-        发出的参数是**积木 key**：下游 `editBlock` 信号要的就是它。
-        游离积木同样适用——它本来就不在流程里，按 item id 去找流程项必然
-        找不到，弹窗就永远不出来。
-        """
-        item = self._by_id(item_id)
-        if item is None:
-            return
-        if item.get("kind") == "fragment":
-            self.editBlockRequested.emit(f"@{item.get('block') or ''}")
-            return
-        block_key = str(item.get("block") or "")
-        if not block_key:
-            self.message.emit("这块积木没有对应的积木定义，没法编辑", "warn")
-            return
-        if self.game is not None and self.game.block_by_key(block_key) is None:
-            self.message.emit(f"积木库里找不到「{block_key}」，可能已被删除", "warn")
-            return
-        self.editBlockRequested.emit(block_key)
-
     def _first_item_id(self) -> str:
         items = self._items()
         return str(items[0].get("id") or "") if items else ""
@@ -2331,11 +2308,11 @@ class FlowGraphView(QWidget):
                 head = menu.addAction("游离积木 · 还没接进流程")
                 head.setEnabled(False)
                 menu.addSeparator()
-                # "编辑积木…"打开的是**积木编辑器**（改积木本身：加步骤、改动作）。
-                # 注意和节点右上角的铅笔按钮区分开——那个弹的是"这一项的
-                # 流程参数"（见 mousePressEvent 里的 nodeDoubleClicked）。
-                menu.addAction("编辑积木…",
-                               lambda: self._request_edit_block(self.selection[0]))
+                # 图里所有"编辑"都是**编辑这一项在本流程里的参数**，
+                # 和节点右上角的铅笔按钮同一个弹窗。要改积木本身（加步骤、
+                # 改动作）请去左边的积木库——那里才是积木库的事。
+                menu.addAction("编辑流程项…",
+                               lambda: self.nodeDoubleClicked.emit(self.selection[0]))
                 menu.addAction("接到流程末尾", lambda: self._attach_floating(
                     self.selection[0]))
                 menu.addAction("挪到第一个", lambda: self._attach_floating(
@@ -2343,8 +2320,8 @@ class FlowGraphView(QWidget):
                 menu.addAction("重命名…", lambda: self._ask_rename(self.selection[0]))
                 menu.addSeparator()
             else:
-                menu.addAction("编辑积木…",
-                               lambda: self._request_edit_block(self.selection[0]))
+                menu.addAction("编辑流程项…",
+                               lambda: self.nodeDoubleClicked.emit(self.selection[0]))
                 menu.addAction("重命名…", lambda: self._ask_rename(self.selection[0]))
                 label = "启用" if item.get("disabled") else "停用"
                 menu.addAction(label, self.toggle_disabled)

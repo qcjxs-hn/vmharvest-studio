@@ -183,9 +183,6 @@ class FlowPage(QWidget):
         # 两个视图，把选中状态、平移、刚摆好的位置全清掉。
         self.graph.changed.connect(self._on_graph_changed)
         self.graph.nodeDoubleClicked.connect(self._edit_graph_node)
-        # 右键「编辑积木…」→ 真正的积木编辑器（改积木本身），跟双击节点
-        # 打开的"这一项的流程参数"是两回事
-        self.graph.editBlockRequested.connect(self.editBlock.emit)
         # 图视图里双击空白 / 右键「在此插入积木」→ 打开积木库挑一块
         self.graph.requestAddBlock.connect(self._insert_block_at)
         # 图里的操作结果（"已连接 A → B" / "没连上：..."）用页面通知显示，

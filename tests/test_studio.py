@@ -4309,16 +4309,25 @@ def test_floating_chain_at_tail_joins_and_edit_opens() -> None:
     assert "fa" in ids and "fb" in ids, f"游离链没接进流程：{ids}"
     assert not flow.floating, f"还剩游离积木：{flow.floating}"
 
-    # 右键编辑：发出的是积木 key
+    # 图里的"编辑"都是**流程项参数**（item id），不打开积木编辑器。
+    # 改积木本身只能在左边积木库里做。
     captured: list[str] = []
-    view.editBlockRequested.connect(captured.append)
+    view.nodeDoubleClicked.connect(captured.append)
     flow.floating = [{"id": "fc", "kind": "block", "block": "fl5"}]
     view.bind(game, flow)
     # 放远一点：fa/fb 已经接进流程，别让新积木和它们坐标重叠
     view._positions["fc"] = view._positions["fc"].__class__(700, 600)
     flow.floating[0]["_x"], flow.floating[0]["_y"] = 700, 600
-    view._request_edit_block("fc")
-    assert captured == ["fl5"], f"应该发积木 key fl5，实际 {captured}"
+    # 右键菜单里"编辑流程项…"发的是 item id
+    from PySide6.QtCore import QPoint
+    spot = QPoint(760, 640)
+    view.selection = ["fc"]
+    menu = view._build_node_menu(spot)
+    labels = [a.text() for a in menu.actions()]
+    assert "编辑流程项…" in labels, f"右键菜单应该有「编辑流程项…」，实际 {labels}"
+    action = next(a for a in menu.actions() if a.text() == "编辑流程项…")
+    action.trigger()
+    assert captured == ["fc"], f"应该发 item id fc，实际 {captured}"
 
     # 小按钮：够大，且外侧也能点中
     rect = view._rect_of("fc")
