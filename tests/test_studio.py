@@ -4248,6 +4248,84 @@ def test_icon_buttons_actually_draw_something() -> None:
     assert hovered > 10, "悬停时图标也不能消失"
 
 
+def test_floating_chain_at_tail_joins_and_edit_opens() -> None:
+    """末端挂着游离积木链（后面没有流程节点），再拉一下要能接进去。
+
+    用户报："出点和入点都连了没有识别进流程"。真实数据是
+    ``流程最后一步 → 游离A → 游离B``——两头都连着，只是**后面没有流程
+    节点**，于是旧逻辑认为"下游不确定"拒绝接入；更糟的是线早就在了，
+    `add_edge` 返回 False，代码直接报"已经连着"就返回，连判断都没跑。
+
+    这里一次覆盖三件事：
+    1. 入点摸到流程 + 出点有连线 → 整串接进流程
+    2. 游离积木右键「编辑积木…」要发出积木 key（不是 item id）
+    3. 右上角小按钮要够大、外侧也能点中
+    """
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio.flowgraph import MINI
+    from studio.model import Block, Flow, Game, Match, Step
+
+    def tap(name, text):
+        return Step(name=name, action="tap",
+                    match=Match.from_dict({"by": "ocr", "text": text}))
+
+    blocks = [Block(key=f"fl{i}", label=f"第{i}步", steps=[tap(f"点{i}", f"{i}")])
+              for i in range(1, 6)]
+    flow = Flow(key="f", label="t")
+    flow.items = [{"id": "a", "kind": "block", "block": "fl1"},
+                  {"id": "b", "kind": "block", "block": "fl2"}]
+    flow.floating = [{"id": "fa", "kind": "block", "block": "fl3"},
+                     {"id": "fb", "kind": "block", "block": "fl4"}]
+    # 线早就画好了：a→b→fa→fb，但 fa/fb 还没进流程
+    flow.edges = [["a", "b"], ["b", "fa"], ["fa", "fb"]]
+    game = Game(name="t", key="t")
+    game.blocks = blocks
+    game.flows = [flow]
+    game.active_flow = "f"
+
+    from studio.flowgraph import FlowGraphView
+
+    view = FlowGraphView()
+    view.resize(900, 800)
+    view.bind(game, flow)
+    view.tidy_layout()
+
+    up, _down = view._floating_ready_to_join("fa")
+    assert up == "b", f"游离A 的上游应该摸到 b，实际 {up!r}"
+
+    # 已经连着的线再拉一次 → 也要触发接入
+    view._link_from = "b"
+    event = QMouseEvent(QMouseEvent.MouseButtonRelease, QPointF(view._port_in("fa")),
+                        Qt.NoButton, Qt.LeftButton, Qt.NoModifier)
+    view.mouseReleaseEvent(event)
+
+    ids = [str(i.get("id")) for i in flow.items]
+    assert "fa" in ids and "fb" in ids, f"游离链没接进流程：{ids}"
+    assert not flow.floating, f"还剩游离积木：{flow.floating}"
+
+    # 右键编辑：发出的是积木 key
+    captured: list[str] = []
+    view.editBlockRequested.connect(captured.append)
+    flow.floating = [{"id": "fc", "kind": "block", "block": "fl5"}]
+    view.bind(game, flow)
+    view._request_edit_block("fc")
+    assert captured == ["fl5"], f"应该发积木 key fl5，实际 {captured}"
+
+    # 小按钮：够大，且外侧也能点中
+    rect = view._rect_of("fc")
+    boxes = view._mini_rects(rect)
+    for name, box in boxes.items():
+        assert box.width() >= MINI and box.width() >= 24, f"{name} 按钮太小"
+    center = boxes["delete"].center().toPoint()
+    assert view._mini_at(center) == ("fc", "delete")
+    outside = center.__class__(int(boxes["delete"].right()) + 4, center.y())
+    assert view._mini_at(outside) == ("fc", "delete"), "按钮外侧点不中"
+
+
 def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication

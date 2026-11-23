@@ -50,8 +50,13 @@ PORT_R = 6.5
 PORT_HIT = 16.0
 #: 入点命中半径。入点周围通常空着，放大一些，用户拖线过来才容易对上。
 IN_HIT = 26.0
-#: 悬停小按钮尺寸
-MINI = 20
+#: 悬停小按钮尺寸。以前 20px，用户反馈"很难点到"——太小了。
+#: 26px 接近常见工具栏按钮大小，眼睛看着舒服，鼠标也好落。
+MINI = 26
+#: 小按钮的命中容差：在按钮矩形外再放宽这么多像素也算点中。
+MINI_SLOP = 6.0
+#: 小按钮离开节点顶边的距离
+MINI_GAP = 8
 #: 便签节点尺寸
 NOTE_W = 180
 NOTE_H = 56
@@ -65,7 +70,8 @@ class FlowGraphView(QWidget):
 
     changed = Signal()
     selectionChanged = Signal(list)       # 选中的 item id 列表
-    nodeDoubleClicked = Signal(str)       # 编辑这块积木
+    nodeDoubleClicked = Signal(str)       # 编辑这一项在本流程里的参数（item id）
+    editBlockRequested = Signal(str)      # 打开积木编辑器（参数是**积木 key**）
     requestAddBlock = Signal(object)      # 请求插入积木（参数：插入位置 {x,y}）
     #: 图里要告诉用户一句话：``(文本, 级别)``，级别 ok/warn/info
     message = Signal(str, str)
@@ -1368,24 +1374,39 @@ class FlowGraphView(QWidget):
             self._paint_mini_buttons(painter, rect, False)
 
     def _mini_rects(self, rect: QRectF) -> dict[str, QRectF]:
-        top = rect.top() - MINI - 6
+        """两个悬停小按钮的位置：编辑在左、删除在右，贴在节点顶边上方。
+
+        按钮之间留 6px，别连成一片——不然想点编辑容易点到删除。
+        """
+        top = rect.top() - MINI - MINI_GAP
         return {
             "edit": QRectF(rect.right() - MINI * 2 - 6, top, MINI, MINI),
             "delete": QRectF(rect.right() - MINI, top, MINI, MINI),
         }
 
     def _paint_mini_buttons(self, painter: QPainter, rect: QRectF, disabled: bool) -> None:
-        font = QFont()
-        font.setPixelSize(11)
-        font.setBold(True)
-        painter.setFont(font)
+        """画两个小按钮：图标用笔画出来，不依赖字体（`✎`/`✕` 缺字形会变空白）。"""
         for name, box in self._mini_rects(rect).items():
             painter.setPen(Qt.NoPen)
             painter.setBrush(QBrush(QColor("#7B61FF") if name == "edit"
                                     else QColor("#EF4444")))
-            painter.drawRoundedRect(box, 5, 5)
-            painter.setPen(QColor("#FFFFFF"))
-            painter.drawText(box, Qt.AlignCenter, "✎" if name == "edit" else "✕")
+            painter.drawRoundedRect(box, 6, 6)
+            pen = QPen(QColor("#FFFFFF"))
+            pen.setWidthF(1.8)
+            pen.setCapStyle(Qt.RoundCap)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            inner = box.adjusted(8, 8, -8, -8)
+            x1, y1 = inner.left(), inner.top()
+            x2, y2 = inner.right(), inner.bottom()
+            if name == "edit":
+                # 铅笔：一条斜线 + 笔尖
+                painter.drawLine(x1, y2, x2 - 2, y1 + 2)
+                painter.drawLine(x1, y2, x1 + 3, y2)
+                painter.drawLine(x1 + 3, y2, x2 - 2, y1 + 2)
+            else:
+                painter.drawLine(x1, y1, x2, y2)
+                painter.drawLine(x2, y1, x1, y2)
 
     def _paint_note(self, painter: QPainter, item: dict, rect: QRectF) -> None:
         item_id = str(item.get("id") or "")
@@ -1464,11 +1485,20 @@ class FlowGraphView(QWidget):
 
         不能只查 ``_hover_id``：鼠标第一次进到按钮上时 hover 状态可能还没更新，
         直接按坐标把所有节点的小按钮区域扫一遍更可靠。
+
+        要扫 ``_all_nodes()`` 而不是 ``_items()``：游离积木不参与执行，但它的
+        编辑/删除按钮照样要能点（用户报"游离积木右上角两个小按钮很难点到"，
+        其中一个原因就是这里压根没把它算进去）。
+
+        命中用**外扩后**的矩形：按钮本身只有 22px，还能再宽容一圈，
+        点到按钮边缘外面 5px 也算。
         """
-        for item in self._items():
+        point = QPointF(pos)
+        for item in self._all_nodes():
             node_id = str(item.get("id") or "")
             for name, box in self._mini_rects(self._rect_of(node_id)).items():
-                if box.contains(QPointF(pos)):
+                if box.adjusted(-MINI_SLOP, -MINI_SLOP,
+                                MINI_SLOP, MINI_SLOP).contains(point):
                     return node_id, name
         return "", ""
 
@@ -1774,33 +1804,57 @@ class FlowGraphView(QWidget):
         return "出点：从这里拖线连到别的积木"
 
     def _floating_ready_to_join(self, floating_id: str) -> tuple[str, str]:
-        """游离积木是否**两个口都连上了**。返回 ``(上游id, 下游id)``。
+        """游离积木是否**可以接进流程**。返回 ``(上游流程节点, 下游流程节点)``。
 
-        为什么要求两个口都连：只有一个口连上，它在流程里的位置是没法确定的
-        （不知道接在哪一步后面、也不知道下一步是谁）。两头都连上，位置
-        就唯一确定了——插到"上游"后面正好。
+        规则（用户要的）：
+        * **入点**必须能摸到流程——顺着入边往上走，穿过别的游离积木，
+          找到的流程节点就是"上游"。没有上游，就不知道该插在哪。
+        * **出点**必须有连线——连到流程节点最好（下游确定），连到别的
+          游离积木也算（那是"下面还有东西"，整串一起接）。
+          出点空着 = 断头，说明用户还没画完，先不接。
 
-        命中的"上游"指：流程里连到它的那一块（它的入边来源）；
-        "下游"指：它连到的流程节点（出边目标）。
+        下游能摸到流程节点时返回它，摸不到（接在末端）返回空串，
+        由调用方把整串接到流程末尾。
         """
         if self.flow is None:
             return "", ""
-        up = ""
-        down = ""
         items = {str(i.get("id") or "") for i in self.flow.items}
-        for edge in self.flow.link_edges():
+        edges = self.flow.link_edges()
+        upstream: dict[str, list[str]] = {}
+        downstream: dict[str, list[str]] = {}
+        for edge in edges:
             src, dst = edge[0], edge[1]
-            if dst == floating_id and src in items:
-                up = src
-            elif src == floating_id and dst in items:
-                down = dst
+            downstream.setdefault(src, []).append(dst)
+            upstream.setdefault(dst, []).append(src)
+
+        def walk(start: str, table: dict[str, list[str]]) -> str:
+            seen = {start}
+            queue = list(table.get(start) or [])
+            while queue:
+                node = queue.pop(0)
+                if node in seen:
+                    continue
+                seen.add(node)
+                if node in items:
+                    return node
+                queue.extend(table.get(node) or [])
+            return ""
+
+        up = walk(floating_id, upstream)
+        down = walk(floating_id, downstream)
+        # 出点一条线都没有 = 断头，还不该接
+        if not (downstream.get(floating_id) or []):
+            return up, ""
         return up, down
 
     def _join_floating(self, floating_id: str, prefer_after: str = "") -> str:
-        """把游离积木接进流程。**要求入点和出点都连上**。
+        """把游离积木接进流程。要求**入点能摸到流程**、**出点有连线**。
 
         ``prefer_after`` 是刚连上的那个锚点，两头都连上时优先插在它后面；
         没给就用入边的来源。
+
+        和流程之间还**夹着别的游离积木**时（``4 → A → B``），会把整串按
+        连线顺序一起接进来——不然只接了这一块，另一块仍孤零零挂在外面。
         """
         if self.flow is None:
             return ""
@@ -1808,29 +1862,88 @@ class FlowGraphView(QWidget):
         if item is None:
             return ""
         up, down = self._floating_ready_to_join(floating_id)
-        if not up or not down:
-            missing = []
-            if not up:
-                missing.append("入点")
-            if not down:
-                missing.append("出点")
-            return ""      # 没连全就不接，外面会给提示
-        anchor_id = prefer_after if prefer_after in (up, down) else up
-        anchor = self._by_id(anchor_id)
-        if anchor is None or anchor not in self.flow.items:
-            anchor = self._by_id(up)
+        if not up:
+            return ""      # 入点没接上流程，外面会给提示
+        if not down and not (self.flow.link_edges() and self._has_outgoing(floating_id)):
+            return ""      # 出点空着（断头）
+        chain = self._floating_chain(floating_id, up)
+        if floating_id not in chain:
+            chain.append(floating_id)
+        anchor = self._by_id(up)
         if anchor is None or anchor not in self.flow.items:
             return ""
-        self._drop_floating(floating_id)
-        index = self.flow.items.index(anchor)
-        self.flow.items.insert(index + 1, item)
-        name = self._label_of(item)[0]
+        self._push_undo()
+        insert_after = anchor
+        names: list[str] = []
+        pos_y = int(self._rect_of(str(anchor.get("id") or "")).bottom())
+        for node_id in chain:
+            node = self._by_id(node_id)
+            if node is None or node in self.flow.items:
+                continue
+            self._drop_floating(node_id)
+            index = self.flow.items.index(insert_after)
+            self.flow.items.insert(index + 1, node)
+            pos_y += NODE_GAP + NODE_H
+            pos = QPoint(int(self._rect_of(str(insert_after.get("id") or "")).left()), pos_y)
+            self._positions[node_id] = pos
+            node["_x"], node["_y"] = pos.x(), pos.y()
+            names.append(self._label_of(node)[0])
+            insert_after = node
+        if not names:
+            return ""
         anchor_name = self._label_of(anchor)[0]
-        rect = self._rect_of(anchor_id)
-        pos = QPoint(int(rect.left()), int(rect.bottom()) + NODE_GAP)
-        self._positions[floating_id] = pos
-        item["_x"], item["_y"] = pos.x(), pos.y()
-        return f"「{name}」两个口都连上了，已接入流程，排在「{anchor_name}」后面"
+        joined = "、".join(f"「{n}」" for n in names)
+        return f"{joined}已接入流程，排在「{anchor_name}」后面"
+
+    def _has_outgoing(self, node_id: str) -> bool:
+        """这个节点有没有出边（不管通向哪）。"""
+        if self.flow is None:
+            return False
+        return any(edge[0] == node_id for edge in self.flow.link_edges())
+
+    def _floating_chain(self, start: str, up: str) -> list[str]:
+        """从流程节点 ``up`` 顺着连线走，返回中间那串**游离积木**的 id。
+
+        走到流程节点或断头就停。``start`` 所在那条支路优先。
+        """
+        if self.flow is None:
+            return []
+        items = {str(i.get("id") or "") for i in self.flow.items}
+        downstream: dict[str, list[str]] = {}
+        for edge in self.flow.link_edges():
+            downstream.setdefault(edge[0], []).append(edge[1])
+
+        chain: list[str] = []
+        seen: set[str] = {up}
+        node = up
+        while True:
+            nxt = [d for d in (downstream.get(node) or []) if d not in seen]
+            if not nxt:
+                break
+            # 有多条岔路时，优先走含 start 的那条
+            pick = next((d for d in nxt if d == start or self._reaches(d, start, downstream)),
+                        nxt[0])
+            if pick in items:
+                break
+            chain.append(pick)
+            seen.add(pick)
+            node = pick
+        return chain
+
+    @staticmethod
+    def _reaches(node: str, target: str, downstream: dict[str, list[str]]) -> bool:
+        """从 ``node`` 沿着出边能不能走到 ``target``。"""
+        seen = {node}
+        queue = list(downstream.get(node) or [])
+        while queue:
+            cur = queue.pop(0)
+            if cur == target:
+                return True
+            if cur in seen:
+                continue
+            seen.add(cur)
+            queue.extend(downstream.get(cur) or [])
+        return False
 
     def _node_near(self, pos: QPoint, margin: int = 18) -> str:
         """点到节点**外面一点点**也算命中。
@@ -1864,10 +1977,12 @@ class FlowGraphView(QWidget):
         item_id = self._node_at(pos)
         if item_id:
             return item_id
-        for item in self._items():
+        # 游离积木也算：它的编辑/删除按钮同样要能悬停出来
+        for item in self._all_nodes():
             node_id = str(item.get("id") or "")
             rect = self._rect_of(node_id)
-            zone = QRectF(rect.left(), rect.top() - MINI - 8, rect.width(), MINI + 10)
+            zone = QRectF(rect.left(), rect.top() - MINI - MINI_GAP - MINI_SLOP,
+                          rect.width(), MINI + MINI_GAP + MINI_SLOP)
             if zone.contains(QPointF(pos)):
                 return node_id
         return ""
@@ -1940,30 +2055,60 @@ class FlowGraphView(QWidget):
                                            side=source_side if source_side else "")
                 src_name = self._label_of(self._by_id(source) or {})[0]
                 dst_name = self._label_of(self._by_id(target) or {})[0]
-                if not added and not self.is_floating(source):
-                    self._undo.pop()
-                    self.message.emit("这两块积木已经连着", "info")
+                if not added:
+                    # 这条线本来就在。**仍然要试着接游离积木**：用户常见的
+                    # 情形是两根线早都画好了、只是当时不满足条件没接入，
+                    # 现在条件够了再拉一下应该能接进去。以前这里直接
+                    # 报"已经连着"就返回，于是游离积木永远接不进去。
+                    joined = ""
+                    free = next((f for f in (source, target) if self.is_floating(f)), "")
+                    if free:
+                        joined = self._join_floating(free)
+                    self.update()
+                    self.changed.emit()
+                    if joined:
+                        self.message.emit(joined, "ok")
+                    elif not free:
+                        self._undo.pop()
+                        self.message.emit("这两块积木已经连着", "info")
+                    else:
+                        up, _down = self._floating_ready_to_join(free)
+                        missing = []
+                        if not up:
+                            missing.append("入点（接上流程的那根）")
+                        if not self._has_outgoing(free):
+                            missing.append("出点（下一块积木）")
+                        if missing:
+                            fname = self._label_of(self._by_id(free) or {})[0]
+                            self.message.emit(
+                                f"「{fname}」还差{' 和 '.join(missing)}没连上，"
+                                "两头都连上才会接进流程", "info")
+                        else:
+                            self._undo.pop()
+                            self.message.emit("这两块积木已经连着", "info")
                 else:
-                    # 游离积木：**两个口（入点、出点）都连上才接进流程**。
-                    # 只连一个口时位置没法确定——不知道接在哪一步后面。
+                    # 游离积木：**入点接上流程、出点有下文**才接进去。
+                    # 以前还要求锚点本身是流程节点，于是"流程 → 游离A → 游离B"
+                    # 这种从流程拉到游离积木的操作永远不触发接入。
+                    # 现在只要这一头是游离的就试，锚点是不是流程由
+                    # `_floating_ready_to_join` 统一判断（它会穿过别的游离积木）。
                     joined = ""
                     pending = ""
-                    for free_id, anchor in ((source, target), (target, source)):
+                    for free_id in (source, target):
                         if not self.is_floating(free_id):
                             continue
-                        if self.is_floating(anchor):
-                            continue
-                        joined = self._join_floating(free_id, anchor)
+                        joined = self._join_floating(free_id)
                         if not joined:
                             up, down = self._floating_ready_to_join(free_id)
+                            has_out = self._has_outgoing(free_id)
                             missing = []
                             if not up:
-                                missing.append("入点")
-                            if not down:
-                                missing.append("出点")
+                                missing.append("入点（接上流程的那根）")
+                            if not has_out:
+                                missing.append("出点（下一块积木）")
                             fname = self._label_of(self._by_id(free_id) or {})[0]
                             pending = (f"「{fname}」还差{' 和 '.join(missing)}没连上，"
-                                       "两个口都连上才会接进流程")
+                                       "两头都连上才会接进流程")
                         break
                     self.update()
                     self.changed.emit()
@@ -2087,6 +2232,28 @@ class FlowGraphView(QWidget):
             self.update()
         self._build_node_menu(pos).exec(event.globalPos())
 
+    def _request_edit_block(self, item_id: str) -> None:
+        """右键「编辑积木…」→ 打开积木编辑器（不是"这一项的流程参数"）。
+
+        发出的参数是**积木 key**：下游 `editBlock` 信号要的就是它。
+        游离积木同样适用——它本来就不在流程里，按 item id 去找流程项必然
+        找不到，弹窗就永远不出来。
+        """
+        item = self._by_id(item_id)
+        if item is None:
+            return
+        if item.get("kind") == "fragment":
+            self.editBlockRequested.emit(f"@{item.get('block') or ''}")
+            return
+        block_key = str(item.get("block") or "")
+        if not block_key:
+            self.message.emit("这块积木没有对应的积木定义，没法编辑", "warn")
+            return
+        if self.game is not None and self.game.block_by_key(block_key) is None:
+            self.message.emit(f"积木库里找不到「{block_key}」，可能已被删除", "warn")
+            return
+        self.editBlockRequested.emit(block_key)
+
     def _first_item_id(self) -> str:
         items = self._items()
         return str(items[0].get("id") or "") if items else ""
@@ -2132,8 +2299,12 @@ class FlowGraphView(QWidget):
                 head = menu.addAction("游离积木 · 还没接进流程")
                 head.setEnabled(False)
                 menu.addSeparator()
+                # "编辑积木…"打开的是**积木编辑器**（改积木本身：加步骤、改动作），
+                # 和双击节点弹出的"这一项的流程参数"不是一回事。以前这里发的
+                # 是 nodeDoubleClicked（item id），下游拿到游离积木的 id 在流程项里
+                # 找不到，直接 return，弹窗就不出现了。
                 menu.addAction("编辑积木…",
-                               lambda: self.nodeDoubleClicked.emit(self.selection[0]))
+                               lambda: self._request_edit_block(self.selection[0]))
                 menu.addAction("接到流程末尾", lambda: self._attach_floating(
                     self.selection[0]))
                 menu.addAction("挪到第一个", lambda: self._attach_floating(
@@ -2141,7 +2312,8 @@ class FlowGraphView(QWidget):
                 menu.addAction("重命名…", lambda: self._ask_rename(self.selection[0]))
                 menu.addSeparator()
             else:
-                menu.addAction("编辑积木…", lambda: self.nodeDoubleClicked.emit(self.selection[0]))
+                menu.addAction("编辑积木…",
+                               lambda: self._request_edit_block(self.selection[0]))
                 menu.addAction("重命名…", lambda: self._ask_rename(self.selection[0]))
                 label = "启用" if item.get("disabled") else "停用"
                 menu.addAction(label, self.toggle_disabled)
