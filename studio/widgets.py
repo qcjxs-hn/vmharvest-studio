@@ -6,7 +6,7 @@ from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QWheelEvent
 from PySide6.QtWidgets import (QComboBox, QDoubleSpinBox, QFrame, QHBoxLayout, QLabel,
                                QLineEdit, QPushButton, QSizePolicy, QSpinBox,
-                               QTextEdit, QVBoxLayout, QWidget)
+                               QTextEdit, QToolButton, QVBoxLayout, QWidget)
 
 from . import themes
 
@@ -380,4 +380,101 @@ class Dot(QWidget):
         painter.drawEllipse(self.rect())
         painter.setBrush(self._color)
         painter.drawEllipse(self.rect().adjusted(2, 2, -2, -2))
+        painter.end()
+
+
+# ---------------------------------------------------------------------------
+# 图标按钮：图形自己画，不依赖字体
+# ---------------------------------------------------------------------------
+class IconButton(QToolButton):
+    """小方块图标按钮，图标是**画出来的**，不是字体字符。
+
+    为什么要自己画：按钮上写 ``×`` 这类字符，字体里缺那个字形时就显示成
+    空白方块——用户看到的是"删除按钮没有图标"，而且换个字体又可能变样。
+    自己画线就没有这个问题，各处风格也统一。
+
+    支持的图标：``close``（×）、``check``（✓）、``up``（↑）、``down``（↓）、
+    ``trash``（垃圾桶）。
+    """
+
+    def __init__(self, icon: str, tip: str = "", size: int = 22,
+                 danger: bool = False, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._icon = icon
+        self._danger = danger
+        self._hover = False
+        self.setFixedSize(size, size)
+        self.setCursor(Qt.PointingHandCursor)
+        if tip:
+            self.setToolTip(tip)
+        self.setAttribute(Qt.WA_Hover, True)
+
+    def set_icon(self, icon: str) -> None:
+        if icon != self._icon:
+            self._icon = icon
+            self.update()
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        rect = self.rect()
+        # 底色：悬停时提亮
+        base = QColor("#EF4444" if self._danger else "#FFFFFF")
+        alpha = 0.22 if self._hover else 0.06
+        base.setAlphaF(alpha)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(base)
+        painter.drawRoundedRect(rect, 6, 6)
+
+        color = QColor("#FFFFFF" if self._hover else "#B9C4D8")
+        if self._danger and self._hover:
+            color = QColor("#FF6B6B")
+        pen = QPen(color)
+        pen.setWidthF(1.7)
+        pen.setCapStyle(Qt.RoundCap)
+        painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
+
+        # 图标画在中间，四周留 7px
+        box = rect.adjusted(7, 7, -7, -7)
+        x1, y1 = box.left(), box.top()
+        x2, y2 = box.right(), box.bottom()
+        cx, cy = box.center().x(), box.center().y()
+
+        if self._icon == "close":
+            painter.drawLine(x1, y1, x2, y2)
+            painter.drawLine(x2, y1, x1, y2)
+        elif self._icon == "check":
+            path = QPainterPath()
+            path.moveTo(x1, cy)
+            path.lineTo(cx - 1, y2)
+            path.lineTo(x2, y1)
+            painter.drawPath(path)
+        elif self._icon == "up":
+            painter.drawLine(cx, y2, cx, y1)
+            painter.drawLine(x1, y1 + 3, cx, y1)
+            painter.drawLine(x2, y1 + 3, cx, y1)
+        elif self._icon == "down":
+            painter.drawLine(cx, y1, cx, y2)
+            painter.drawLine(x1, y2 - 3, cx, y2)
+            painter.drawLine(x2, y2 - 3, cx, y2)
+        elif self._icon == "trash":
+            painter.drawLine(x1, y1, x2, y1)              # 盖子
+            painter.drawLine(cx - 2, y1, cx - 2, y1 - 3)  # 提手
+            painter.drawLine(cx + 2, y1, cx + 2, y1 - 3)
+            painter.drawLine(cx - 2, y1 - 3, cx + 2, y1 - 3)
+            body = box.adjusted(1, 4, -1, 0)
+            painter.drawRoundedRect(body, 1.5, 1.5)
+            painter.drawLine(cx - 2, body.top() + 3, cx - 2, body.bottom() - 3)
+            painter.drawLine(cx + 2, body.top() + 3, cx + 2, body.bottom() - 3)
         painter.end()

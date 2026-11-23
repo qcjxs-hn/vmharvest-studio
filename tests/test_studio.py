@@ -4209,6 +4209,45 @@ def test_workspace_remembers_active_game() -> None:
     assert loaded.game("") is None
 
 
+def test_icon_buttons_actually_draw_something() -> None:
+    """图标按钮必须是**画出来的**，不能靠字体字符。
+
+    以前按钮上写 `×`(U+00D7)，字体里缺这个字形就显示成空白方块——
+    用户看到的是"删除按钮没有图标"。改成自绘后，每个图标都必须画到
+    实际像素上；这条测试数线条像素，画不出来就是 0。
+    """
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QColor, QPixmap, QRegion
+    from PySide6.QtWidgets import QApplication, QWidget
+
+    QApplication.instance() or QApplication([])
+    from studio.widgets import IconButton
+
+    size = 30
+
+    def line_pixels(button) -> int:
+        button.resize(size, size)
+        target = QPixmap(size, size)
+        target.fill(QColor(0, 0, 0, 0))
+        # 必须关掉窗口背景，否则整张图都是浅灰、永远数满
+        button.render(target, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)
+        image = target.toImage()
+        return sum(1 for y in range(size) for x in range(size)
+                   if image.pixelColor(x, y).alpha() > 200
+                   and image.pixelColor(x, y).red() >= 170)
+
+    for icon in ("close", "check", "up", "down", "trash"):
+        button = IconButton(icon, f"测试{icon}", size=size)
+        count = line_pixels(button)
+        assert count > 10, f"{icon} 图标一个像素都没画出来（{count}）"
+
+    # 悬停时颜色要变（用户能看出点在哪个按钮上）
+    button = IconButton("close", "关闭", size=size)
+    button._hover = True
+    hovered = line_pixels(button)
+    assert hovered > 10, "悬停时图标也不能消失"
+
+
 def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication

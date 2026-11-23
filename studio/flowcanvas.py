@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QLineE
 from . import themes
 from .model import Block, Flow, Game, Step, new_id
 from .themes import KIND_COLORS
-from .widgets import clear_layout
+from .widgets import IconButton, clear_layout
 
 MIME_BLOCK = "application/x-studio-block"
 CARD_HEIGHT = 74
@@ -159,29 +159,17 @@ class BlockCard(QFrame):
 
     # --- 子控件 -------------------------------------------------------
     def _build_buttons(self) -> None:
-        font = QFont()
-        font.setPixelSize(11)
-        font.setBold(True)
-
-        def small(text: str, tip: str) -> QToolButton:
-            button = QToolButton(self)
-            button.setText(text)
-            button.setToolTip(tip)
-            button.setFont(font)
-            button.setCursor(Qt.PointingHandCursor)
-            button.setFixedSize(22, 22)
-            button.setStyleSheet(
-                "QToolButton{background: rgba(255,255,255,0.06); border:none;"
-                " border-radius:6px; color:#B9C4D8;}"
-                "QToolButton:hover{background: rgba(255,255,255,0.18); color:#FFFFFF;}"
-            )
-            return button
-
-        self.btn_up = small("↑", "上移一位")
-        self.btn_down = small("↓", "下移一位")
-        self.btn_toggle = small("×" if not self._disabled else "✓",
-                                "启用这一步" if self._disabled else "临时禁用这一步")
-        self.btn_del = small("×", "删除这一步")
+        # 图标自己画，不用字体字符：`×` 在某些字体里缺字形会显示成空白方块，
+        # 用户看到的就是"删除按钮没有图标"。四个按钮风格也就此统一。
+        #
+        # parent 必须传 self：不传就成了顶层窗口，卡片回收时按钮留在外面，
+        # 每重建一次泄漏 4 个控件（见 test_rebuild_does_not_leak_widgets）。
+        self.btn_up = IconButton("up", "上移一位", parent=self)
+        self.btn_down = IconButton("down", "下移一位", parent=self)
+        self.btn_toggle = IconButton("check" if self._disabled else "close",
+                                     "启用这一步" if self._disabled else "临时禁用这一步",
+                                     parent=self)
+        self.btn_del = IconButton("trash", "删除这一步", danger=True, parent=self)
         self.btn_up.clicked.connect(lambda: self.request_move.emit(str(self.item.get("id")), -1))
         self.btn_down.clicked.connect(lambda: self.request_move.emit(str(self.item.get("id")), 1))
         self.btn_toggle.clicked.connect(lambda: self.request_toggle.emit(str(self.item.get("id"))))

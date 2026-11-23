@@ -19,14 +19,14 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QFormLayout,
                                QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-                               QMessageBox, QPushButton, QScrollArea, QSpinBox, QStyle,
-                               QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout,
+                               QMessageBox, QPushButton, QScrollArea, QSpinBox,
+                               QTableWidget, QTableWidgetItem, QVBoxLayout,
                                QWidget)
 
 from . import themes
 from .model import Game, KeyBinding, new_id, slugify, unique_key
-from .widgets import (Card, clear_layout, EmptyState, hbox, PageHeader, Pill,
-                      SafeSpinBox, Separator)
+from .widgets import (Card, clear_layout, EmptyState, hbox, IconButton, PageHeader,
+                      Pill, SafeSpinBox, Separator)
 
 
 class KeyBadge(QFrame):
@@ -103,9 +103,7 @@ class KeyRow(QFrame):
         self.btn_capture.setToolTip("弹出坐标输入，改 X/Y")
         self.btn_capture.clicked.connect(lambda: self.editRequested.emit(self.binding.id))
         layout.addWidget(self.btn_capture)
-        self.btn_del = QToolButton()
-        self.btn_del.setIcon(self.style().standardIcon(QStyle.SP_DialogDiscardButton))
-        self.btn_del.setToolTip("删除选中的键位")
+        self.btn_del = IconButton("trash", "删除选中的键位", danger=True, parent=self)
         self.btn_del.setObjectName("Ghost")
         self.btn_del.setFixedSize(28, 28)
         self.btn_del.clicked.connect(lambda: self.deleteRequested.emit(self.binding.id))
@@ -324,13 +322,7 @@ class KeysPage(QWidget):
         edit.setToolTip("改这个键位按哪个键盘键，以及它在 flow.json 里的名字")
         edit.clicked.connect(lambda: self._edit_key(binding))
         line.addWidget(edit)
-        remove = QToolButton()
-        remove.setObjectName("Ghost")
-        # 用 Qt 自带的"清除"图标，不靠字体里的 × 字符——那个字符在部分
-        # 字体里会渲染成空白方块，看着像"删除按钮没有图标"。
-        remove.setIcon(self.style().standardIcon(QStyle.SP_DialogDiscardButton))
-        remove.setFixedSize(26, 26)
-        remove.setToolTip("删除这个键盘键")
+        remove = IconButton("trash", "删除这个键盘键", danger=True, parent=row)
         remove.clicked.connect(lambda: self._delete_binding(binding.id))
         line.addWidget(remove)
         for child in (badge, title, sub, edit, remove):
