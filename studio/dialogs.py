@@ -1057,27 +1057,29 @@ class FlowItemDialog(QDialog):
         self.edit_when.setPlaceholderText(
             "OCR:主界面　或　coords:x,y　或　用右边按钮拾取（推荐）")
 
-        # --- 调度器字段：只给**分支积木**用 ---------------------------------
-        # 分支的判据文字常常要按区服换（不同区服登录界面上写的字不一样）。
-        # 普通积木暂时不需要，所以这一行只对分支积木显示——别的积木弹窗里
-        # 整行都不出现，免得让人以为每个流程项都得填。
+        # --- 调度器字段：分支 / 输入类积木才用 -----------------------------
+        # 分支的判据文字常按区服换；输入积木要填的内容本身就来自调度器
+        # （手机号、验证码…），写死在脚本里没意义。
         self.edit_dyn_field: QLineEdit | None = None
         self.box_dyn_target: SafeComboBox | None = None
         self._dyn_row: QWidget | None = None
-        if _block_has_branch(self.block):
+        if _needs_dynamic(self.block):
             dyn = item.get("dynamic") if isinstance(item.get("dynamic"), dict) else {}
             self.edit_dyn_field = QLineEdit(str(dyn.get("field") or ""))
             self.edit_dyn_field.setPlaceholderText(
-                "调度器下发的 key，如 server / role_id —— 留空 = 不用调度器字段")
+                "调度器下发的 key，如 server / account —— 留空 = 不用调度器字段")
             self.box_dyn_target = SafeComboBox()
             self.box_dyn_target.addItem("替换识别文字（OCR text）", "text")
-            self.box_dyn_target.addItem("只传值给引擎（value）", "value")
-            _t = str(dyn.get("target") or "text")
+            self.box_dyn_target.addItem("作为要输入的内容（value）", "value")
+            # 默认按积木类型来：输入积木填的是"内容"，分支积木换的是"判据文字"。
+            # 用户改过就按存下来的来。
+            _default = "value" if self._has_input_step() else "text"
+            _t = str(dyn.get("target") or _default)
             self.box_dyn_target.setCurrentIndex(
                 max(0, self.box_dyn_target.findData(_t)))
             self.box_dyn_target.setToolTip(
-                "替换识别文字：把这块积木要识别/输入的文字换成下发的值。\n"
-            "只传值给引擎：引擎自己决定怎么用（按 by 的不同而不同）。")
+                "替换识别文字：把这块积木**要识别的文字**换成下发的值。\n"
+                "作为要输入的内容：把下发的值填进输入框（手机号、验证码这类）。")
 
         # --- 本次真正要覆盖的参数（engine 的 BlockCall.overrides） -----------
         # 只列出这块积木里带 match 的步骤里能覆盖的键；动作类型永远不出现。
@@ -1336,6 +1338,22 @@ class FlowItemDialog(QDialog):
             except ValueError:
                 bad.append("本次等待秒数")
         return bad
+
+    def _has_input_step(self) -> bool:
+        """这块积木里有没有"输入文字"的步骤？
+
+        有的话默认把调度器字段当成"要输入的内容"，而不是"要识别的文字"。
+        """
+        if self.block is None:
+            return False
+        stack = list(self.block.steps)
+        while stack:
+            step = stack.pop()
+            if getattr(step, "action", "") == "input":
+                return True
+            stack.extend(getattr(step, "then_steps", []) or [])
+            stack.extend(getattr(step, "else_steps", []) or [])
+        return False
 
     def _pick_click_point(self) -> None:
         """拾取「本次点击坐标」：截图 → 点一下 → 填好 X / Y。
@@ -1970,18 +1988,24 @@ def _pick_position(dialog: QWidget, game_title: str = "") -> "QPoint | None":
         return None
 
 
-def _block_has_branch(block: Block | None) -> bool:
-    """这块积木里有没有条件分支（``action == "branch"``）？
+def _needs_dynamic(block: Block | None) -> bool:
+    """这块积木需不需要「调度器字段」？
 
-    "调度器字段"只给分支积木显示：分支的判据文字常常要按**区服**换
-    （不同区服登录界面上写的字不一样），别的积木暂时不需要这个。
+    两类需要：
+
+    * **分支**（``action == "branch"``）—— 判据文字常按区服换（不同区服
+      登录界面上写的字不一样）。
+    * **输入**（``action == "input"``）—— 要填的内容本来就来自调度器
+      （手机号、验证码、角色名…），写死在脚本里毫无意义。
+
+    其他积木暂时不需要，这一行就不出现。
     """
     if block is None:
         return False
     stack = list(block.steps)
     while stack:
         step = stack.pop()
-        if getattr(step, "action", "") == "branch":
+        if getattr(step, "action", "") in ("branch", "input"):
             return True
         # 分支可以嵌套，往里一层层找
         stack.extend(getattr(step, "then_steps", []) or [])
