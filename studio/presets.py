@@ -472,6 +472,16 @@ OCR_ONLY_PARAMS: frozenset[str] = frozenset({"text", "contains", "score_min"})
 MATCH_PARAMS: frozenset[str] = frozenset(
     {"text", "contains", "score_min", "region", "offset"})
 
+#: 按坐标点击时不该出现的参数。
+#:
+#: 用户："坐标点击不应该是点吗？"——对，它就是点一个确定的像素，
+#: "在框里找"是 OCR 的事。已经有确定的 x/y 再给一个框，只会让人以为
+#: 要在框里随机（那是「框选区域随机点」那块积木）。
+#:
+#: ``offset`` **保留**（用户明确要求）："往旁边挪一点"对点也说得通——
+#: 同一个按钮换分辨率后差几个像素，在流程项里微调比改积木定义省事。
+COORDS_EXCLUDED: frozenset[str] = frozenset({"region"})
+
 
 def _step_overridable(step) -> set[str]:
     """这一步**实际**能覆盖哪些参数（动作 + 定位方式一起看）。"""
@@ -482,6 +492,10 @@ def _step_overridable(step) -> set[str]:
     by = str(getattr(match, "by", "") or "")
     if by != "ocr":
         allowed -= OCR_ONLY_PARAMS
+    if by == "coords" and not getattr(match, "region", None):
+        # 只对**没带区域**的坐标点击去掉 region：带区域的（框选随机点）
+        # 本来就要靠这个框，去掉了那块积木就没意义了。
+        allowed -= COORDS_EXCLUDED
     return allowed
 
 

@@ -4627,8 +4627,15 @@ def test_overridable_params_respect_locator_kind() -> None:
         assert "text" not in params, f"{key} 不该能覆盖 text：{sorted(params)}"
         assert "score_min" not in params, f"{key} 不该能覆盖 score_min"
         assert "contains" not in params, f"{key} 不该能覆盖 contains"
-        # 但坐标准位相关的还在
-        assert "region" in params and "offset" in params
+        # 相对位移保留（用户要求：点也可以往旁边挪一点微调）
+        assert "offset" in params, f"{key} 应该保留 offset：{sorted(params)}"
+
+    # 「限定区域」：纯坐标点击不该有（有确定 x/y 了），
+    # 但「框选区域随机点」必须留着——那块的整个意义就是那个框
+    assert "region" not in set(describe_overridable(game, "coord_click")), \
+        "坐标点击不该能覆盖 region"
+    assert "region" in set(describe_overridable(game, "region_random_click")), \
+        "框选区域随机点必须能覆盖 region"
 
     # OCR 积木：该有的都在
     ocr = set(describe_overridable(game, "ocr_click"))
