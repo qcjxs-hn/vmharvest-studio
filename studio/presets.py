@@ -142,6 +142,38 @@ def _shape_click(_game: Game) -> list[Step]:
                   timeout=6.0, after_wait=0.8)]
 
 
+def _coord_click(_game: Game) -> list[Step]:
+    """按坐标点击：固定一个点。
+
+    和「点图形按钮」是同一件事，但名字直白——积木库里找"按坐标点"时
+    不用猜哪个才是。
+    """
+    cx = (_game.width if _game is not None else 720) // 2
+    cy = (_game.height if _game is not None else 1280) // 2
+    return [_step("按坐标点击", "tap", match=Match(by="coords", x=cx, y=cy),
+                  timeout=6.0, after_wait=0.8)]
+
+
+def _region_random_click(_game: Game) -> list[Step]:
+    """框选一块区域，每次**在区域里随机点**。
+
+    和固定坐标的区别：每次都戳同一个像素，有些界面会认出来（"同一个点
+    连点"）或者正好压在按钮边缘；在框里随机挑位置，容错高得多。
+
+    ``region`` = [左, 上, 右, 下]，``x/y`` 填区域中心（给只认单点的旧引擎
+    兜底，没有 region 支持时至少还能点对地方）。
+    """
+    width = _game.width if _game is not None else 720
+    height = _game.height if _game is not None else 1280
+    left, top = width // 2 - 60, height // 2 - 40
+    right, bottom = width // 2 + 60, height // 2 + 40
+    return [_step("框选区域随机点", "tap",
+                  match=Match(by="coords", x=(left + right) // 2,
+                              y=(top + bottom) // 2,
+                              region=[left, top, right, bottom]),
+                  timeout=6.0, after_wait=0.8)]
+
+
 def _input_text(_game: Game) -> list[Step]:
     # 往输入框里打字；先点一下输入框让它聚焦，再输入。
     # 坐标是占位值（屏幕中心），**必须改成你的输入框实际位置**；
@@ -311,6 +343,16 @@ PRESETS: tuple[Preset, ...] = (
            "只在指定矩形里找文字，速度快、不会误点别处同名按钮。\n"
            "⚠ region 是占位值，改成框住目标文字的范围（[左,上,右,下]）。",
            _ocr_click_region, ("改 match.text 和 region（[左,上,右,下]）",)),
+    Preset("coord_click", "坐标点击", "base", "◈",
+           "直接按屏幕坐标点一个固定位置，不做识别。\n"
+           "适合纯图形按钮（图标、叉号、箭头）这种 OCR 认不出的东西。\n"
+           "⚠ x/y 是占位值（屏幕中心），改成目标位置。",
+           _coord_click, ("改 match.x / match.y 成目标位置",)),
+    Preset("region_random_click", "框选区域随机点", "base", "▧",
+           "框一块区域，每次点的时候在框里**随机挑一个位置**。\n"
+           "适合「点哪都行」的大按钮：比固定坐标更耐偏差，也不会每次戳同一个像素。\n"
+           "⚠ region 是占位值，改成要点的范围（[左,上,右,下]）。",
+           _region_random_click, ("改 match.region 成框住按钮的范围",)),
     Preset("wait_text", "等画面出现文字", "base", "⏳",
            "最多等 20 秒直到出现目标文字，等不到算失败。\n"
            "比固定 sleep 可靠：快的时候立刻继续。",

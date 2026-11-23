@@ -1063,7 +1063,8 @@ def test_branch_preset_counts_toward_total() -> None:
     pre.install_presets(game)
     counts = pre.preset_counts(game)
     total = sum(counts[f"{g.key}_total"] for g in pre.PRESET_GROUPS)
-    assert total == len(pre.PRESETS) == 20
+    # 分母必须等于预设总数——加新积木时这里自动跟上，不用改测试
+    assert total == len(pre.PRESETS)
     assert counts["branch"] == 1 and counts["branch_total"] == 1
 
 
@@ -4557,6 +4558,52 @@ def test_dynamic_field_only_shows_on_branch_blocks() -> None:
             {"field": "server", "target": "text"}
     finally:
         d2.close()
+
+
+def test_coord_and_region_click_presets() -> None:
+    """通用积木要有「坐标点击」和「框选区域随机点」。
+
+    - 坐标点击：`by=coords`，钉死一个点
+    - 框选区域随机点：`by=coords` + `region`，引擎每次在框里随机挑位置
+    """
+    from studio import presets as pre
+    from studio.model import Game, Match
+
+    game = Game(name="t", key="t", width=720, height=1280)
+    keys = {p.key for p in pre.PRESETS}
+    assert "coord_click" in keys, f"没有「坐标点击」积木：{sorted(keys)}"
+    assert "region_random_click" in keys, f"没有「框选区域随机点」积木：{sorted(keys)}"
+
+    # 坐标点击：固定点，不带 region
+    steps = next(p for p in pre.PRESETS if p.key == "coord_click").build(game)
+    assert len(steps) == 1
+    match = steps[0].match
+    assert match.by == "coords"
+    data = match.as_dict()
+    assert "x" in data and "y" in data
+    assert "region" not in data, "固定坐标点击不该带 region"
+
+    # 框选区域随机点：region 是合法矩形，覆盖在屏幕内
+    steps = next(p for p in pre.PRESETS if p.key == "region_random_click").build(game)
+    assert len(steps) == 1
+    match = steps[0].match
+    data = match.as_dict()
+    assert data["by"] == "coords"
+    region = data["region"]
+    assert len(region) == 4
+    left, top, right, bottom = region
+    assert left < right and top < bottom, f"矩形不合规：{region}"
+    assert 0 <= left and 0 <= top and right <= game.width and bottom <= game.height
+    # x/y 落在框里（没 region 支持的旧采集端兜底点中心）
+    assert left <= data["x"] <= right and top <= data["y"] <= bottom
+
+    # coords 带 region 能往返，不带时序列化不冒出 region
+    back = Match.from_dict(data)
+    assert back.region == region
+    plain = Match(by="coords", x=10, y=20)
+    assert "region" not in plain.as_dict()
+    # press/key 的序列化没被 coords 分支吃掉
+    assert Match(by="press", key="bag").as_dict() == {"by": "press", "key": "bag"}
 
 
 def test_flow_page_has_both_views() -> None:

@@ -259,6 +259,9 @@ class Match:
             data["x"] = int(self.x or 0)
             data["y"] = int(self.y or 0)
             if self.region:
+                # 带 region = **框选区域内随机点**：每次点在这个矩形里随机
+                # 挑一个位置，避免每次都戳同一个像素（有些界面会识别出
+                # "同一个点连点"而弹验证）。不带 region 就是固定点。
                 data["region"] = list(self.region)
         elif self.by in ("key", "press"):
             data["key"] = self.key
