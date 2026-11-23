@@ -189,6 +189,32 @@ class Issue:
                 "message": self.message, "hint": self.hint}
 
 
+def _parse_dynamic(raw: Any) -> dict[str, Any] | None:
+    """读取流程项上的 ``dynamic``：这一步用调度器下发的哪个字段。
+
+    形状::
+
+        {"field": "server", "target": "text"}   # 识别文字取 server 的值
+        {"field": "role_id", "target": "value"} # 只把值交给引擎
+
+    ``field`` 是调度器下发数据里的 key；``target`` 说这个值**替换到哪**：
+
+    * ``text``  —— 替换 OCR 的识别文字（"识别『XX区』"，XX 来自调度器）
+    * ``value`` —— 只传值，具体怎么用由引擎决定（比如输入框里要打的字）
+
+    空/非法返回 ``None``，流程项上就不写这个键。
+    """
+    if not isinstance(raw, dict):
+        return None
+    key = str(raw.get("field") or "").strip()
+    if not key:
+        return None
+    target = str(raw.get("target") or "text").strip()
+    if target not in ("text", "value"):
+        target = "text"
+    return {"field": key, "target": target}
+
+
 # ---------------------------------------------------------------------------
 # 数据模型（统一用 dataclass + as_dict / from_dict，便于原子写入和迁移）
 # ---------------------------------------------------------------------------

@@ -761,7 +761,7 @@ class FlowCanvas(QWidget):
             return
         patch = dialog.result_patch()
         for key in ("label", "file", "after_wait", "on_missing", "crop", "masks",
-                    "when", "skip_if", "overrides"):
+                    "when", "skip_if", "overrides", "dynamic"):
             if key in patch:
                 item[key] = patch[key]
             else:

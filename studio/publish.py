@@ -126,6 +126,11 @@ def flow_to_json(flow: Flow) -> dict[str, Any]:
         ovr = item.get("overrides")
         if isinstance(ovr, dict) and ovr:
             payload["overrides"] = copy.deepcopy(ovr)
+        # 调度器字段：这一步要取下发的哪个 key（引擎运行时按它取值）。
+        # 形状 {"field": "server", "target": "text"|"value"}，见 model._parse_dynamic
+        dyn = item.get("dynamic")
+        if isinstance(dyn, dict) and dyn.get("field"):
+            payload["dynamic"] = copy.deepcopy(dyn)
         # 一个参数都没有就退回最简写法 "名字"
         items.append(payload if len(payload) > 1 else name)
     payload_out: dict[str, Any] = {"label": flow.label or flow.key, "blocks": items}
@@ -335,7 +340,8 @@ def game_from_flow_json(raw: dict[str, Any], name: str = "") -> Game:
                                         "disabled": bool(entry.get("disabled")), "id": new_id()}
                 # 流程项参数覆盖：读不出来就丢，会导致重新推送时悄悄改行为
                 for field_name in ("label", "file", "after_wait", "on_missing",
-                                   "crop", "masks", "when", "skip_if", "overrides"):
+                                   "crop", "masks", "when", "skip_if",
+                                   "overrides", "dynamic"):
                     if field_name in entry and entry[field_name] not in (None, "", {}):
                         item[field_name] = copy.deepcopy(entry[field_name])
                 items.append(item)

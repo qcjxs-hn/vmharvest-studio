@@ -4455,6 +4455,51 @@ def test_pencil_button_opens_flow_item_dialog() -> None:
             f"节点 {node_id} 应该弹流程项参数，实际 {opened[0]}"
 
 
+def test_dynamic_field_roundtrips_to_flow_json() -> None:
+    """流程项可以绑「调度器下发的 key」，要能进 flow.json 并读回来。
+
+    典型场景：不同区服的登录界面上文字不同，脚本写死就对不上。填了
+    ``dynamic`` 之后由引擎运行时按下发的值替换。
+    """
+    from studio.model import Block, Flow, Game, Match, Step, _parse_dynamic
+    from studio.publish import flow_json_text, game_from_flow_json
+
+    # 解析：空/非法一律 None（流程项上就不写这个键）
+    assert _parse_dynamic({"field": "server", "target": "text"}) == \
+        {"field": "server", "target": "text"}
+    assert _parse_dynamic({"field": "server"}) == {"field": "server", "target": "text"}
+    assert _parse_dynamic({"field": "  server  ", "target": "乱写"}) == \
+        {"field": "server", "target": "text"}
+    assert _parse_dynamic({"field": ""}) is None
+    assert _parse_dynamic({}) is None
+    assert _parse_dynamic(None) is None
+
+    block = Block(key="dyn-bk", label="登录选区",
+                  steps=[Step(name="点区服", action="tap",
+                              match=Match.from_dict({"by": "ocr", "text": "某某区"}))])
+    game = Game(name="t", key="t")
+    game.blocks = [block]
+    flow = Flow(key="f", label="t")
+    flow.items = [{"id": "a", "kind": "block", "block": "dyn-bk",
+                   "dynamic": {"field": "server", "target": "text"}}]
+    flow.edges = []
+    game.flows = [flow]
+    game.active_flow = "f"
+
+    data = json.loads(flow_json_text(game))
+    entry = data["flows"]["f"]["blocks"][0]
+    assert entry["dynamic"] == {"field": "server", "target": "text"}, entry
+
+    back = game_from_flow_json(data)
+    assert back.flows[0].items[0].get("dynamic") == \
+        {"field": "server", "target": "text"}
+
+    # 不填就不写这个键（老脚本行为不变）
+    flow.items[0].pop("dynamic")
+    plain = json.loads(flow_json_text(game))["flows"]["f"]["blocks"][0]
+    assert "dynamic" not in plain
+
+
 def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
