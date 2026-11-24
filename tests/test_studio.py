@@ -4718,6 +4718,64 @@ def test_click_coords_field_editable_and_pickable() -> None:
         d4.close()
 
 
+def test_speed_and_ocr_detect_export() -> None:
+    """`speed` 段和 `ocr.detect` 要能配、能导出、默认不写。
+
+    引擎侧已交付（vmharvest-agent-pc 的 speed.py / ocr.py）：
+    * speed 四档 slow/normal/fast/turbo，normal 等于引擎默认
+    * ocr.detect {"limit":"max","side":960} 把内置 OCR 从 3.1s 降到 1.4s
+    """
+    from studio.model import Game, OcrSetting, SpeedSetting
+    from studio.publish import flow_json_text, game_from_flow_json
+
+    game = Game(name="t", key="t")
+
+    # 默认：两个段都不写，老脚本行为完全不变
+    data = json.loads(flow_json_text(game))
+    assert "speed" not in data
+    assert "detect" not in (data.get("ocr") or {})
+
+    # speed 档位
+    game.speed = SpeedSetting(preset="fast")
+    data = json.loads(flow_json_text(game))
+    assert data["speed"] == {"preset": "fast"}, data.get("speed")
+
+    # 逐项覆盖
+    game.speed = SpeedSetting(preset="fast", after_wait=0.1, retries=1, missing_wait=0.3)
+    data = json.loads(flow_json_text(game))
+    assert data["speed"] == {"preset": "fast", "after_wait": 0.1,
+                             "retries": 1, "missing_wait": 0.3}
+
+    # 档位表必须和引擎一致（写错档位值就是两端跑不同节奏）
+    assert SpeedSetting.TABLE["normal"] == (0.5, 3, 1.0), "normal 必须等于引擎默认"
+    assert SpeedSetting.TABLE["turbo"] == (0.05, 2, 0.2)
+    assert SpeedSetting(preset="turbo").resolved()[1] == 2
+
+    # 非法档位要报错，不能静默变 normal（引擎也是直接报错）
+    bad = SpeedSetting.from_dict({"preset": "nonsense"})
+    issues: list = []
+    bad.validate(issues)
+    assert issues, "不认识的档位应该报错"
+    for name, value in (("after_wait", 99), ("retries", 99)):
+        spec = SpeedSetting.from_dict({"preset": "fast", name: value})
+        found: list = []
+        spec.validate(found)
+        assert found, f"{name}={value} 超范围应该报错"
+
+    # ocr.detect
+    game.ocr = OcrSetting(mode="builtin", detect=("max", 960))
+    data = json.loads(flow_json_text(game))
+    assert data["ocr"]["detect"] == {"limit": "max", "side": 960}
+    assert OcrSetting.from_dict(data["ocr"]).detect == ("max", 960)
+    # 简写也要认
+    assert OcrSetting.from_dict({"limit_side": 960}).detect == ("max", 960)
+
+    # 导回来不能丢
+    back = game_from_flow_json({"game": {"key": "x"}, "flows": {},
+                                "speed": {"preset": "turbo", "retries": 5}})
+    assert back.speed.preset == "turbo" and back.speed.retries == 5
+
+
 def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication

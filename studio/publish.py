@@ -51,7 +51,8 @@ from urllib import error as urlerror
 from urllib import request as urlrequest
 
 from .model import (Block, FailureSetting, Flow, Game, InputSetting, Issue, KeyBinding,
-                    Match, OcrSetting, Step, Target, Workspace, _int_or_zero, new_id,
+                    Match, OcrSetting, SpeedSetting, Step, Target, Workspace,
+                    _int_or_zero, new_id,
                     now_iso, slugify)
 
 LogFn = Callable[[str], None]
@@ -195,6 +196,12 @@ def game_to_flow_json(game: Game) -> dict[str, Any]:
     # OCR 设置：跟着脚本走，推一次就生效，exe/app 不用重装
     if game.ocr is not None:
         payload["ocr"] = game.ocr.as_dict()
+    # 执行节奏：只在调过档位/参数时才写。不写 = 引擎按 normal 跑，
+    # 和以前完全一样（老脚本一个字都不用改）。
+    if game.speed is not None:
+        speed = game.speed.as_dict()
+        if speed:
+            payload["speed"] = speed
     # 操作模式：让脚本自己声明采集端该怎么操作（真实鼠标 / 后台点击 / 自动）。
     # auto 且不锁光标时**不写**——保持老脚本的"没有这个段"语义，不影响别的游戏。
     if game.input_mode is not None:
@@ -202,8 +209,10 @@ def game_to_flow_json(game: Game) -> dict[str, Any]:
         if segment != {"mode": "auto"}:
             payload["input"] = segment
     # 协议里段的顺序不影响解析，但固定顺序 diff 更干净
+    # ⚠ 这里是**白名单**：上面写了却没列进 order 的段会被静默丢掉。
     order = ["schema", "game", "account", "login", "dismiss", "failure", "advance",
-             "keymap", "blocks", "flows", "flow", "fragments", "ocr", "input"]
+             "keymap", "blocks", "flows", "flow", "fragments", "ocr", "input",
+             "speed"]
     return {key: payload[key] for key in order if key in payload}
 
 
@@ -369,6 +378,9 @@ def game_from_flow_json(raw: dict[str, Any], name: str = "") -> Game:
     # 同一理由：重新导入时不能把 input 段丢掉，否则下次推送会退回 auto
     if "input" in raw:
         game.input_mode = InputSetting.from_dict(raw.get("input"))
+    # speed 段同理：导回来再推出去时不能把调好的节奏丢掉
+    if "speed" in raw:
+        game.speed = SpeedSetting.from_dict(raw.get("speed"))
     game.active_flow = str(raw.get("flow") or (game.flows[0].key if game.flows else ""))
     return game
 

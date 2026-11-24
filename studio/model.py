@@ -1302,6 +1302,134 @@ def _legacy_slots(raw: dict[str, Any]) -> list[str]:
 
 
 @dataclass
+class SpeedSetting:
+    """执行节奏：写进 ``flow.json`` 的顶层 ``speed`` 段。
+
+    对齐 vmharvest-agent-pc 的 ``speed.py``::
+
+        "speed": {
+          "preset": "fast",        // slow | normal | fast | turbo
+          "after_wait": 0.2,       // 可选：覆盖预设
+          "retries": 2,            // 可选
+          "missing_wait": 0.4      // 可选：找不到时每次重试前等多久
+        }
+
+    ``preset`` 是主开关，"不写 speed 段"和"写 preset: normal"完全等价，
+    所以**默认不写**——老脚本行为一个字都不用改。
+
+    ⚠ 引擎那边的提醒很重要：``after_wait`` 只占整条流程耗时的一小部分
+    （实测 8 步 65 秒里累计约 4 秒，占 6%），真正的大头是 OCR 和失败重试。
+    调这个主要是省"点完等多久"，别指望它解决"整体慢"。
+    """
+
+    #: 不写 speed 段时的值，同时也是 preset=normal 的值（引擎保证两者等价）
+    preset: str = "normal"
+    #: 显式覆盖（None = 用预设的值）。范围超出会被引擎报错，所以这里先校验。
+    after_wait: float | None = None
+    retries: int | None = None
+    missing_wait: float | None = None
+
+    PRESETS = ("slow", "normal", "fast", "turbo")
+    #: 照抄引擎 speed.PRESETS：档位 → (after_wait, retries, missing_wait)
+    TABLE = {
+        "slow": (1.0, 3, 1.5),
+        "normal": (0.5, 3, 1.0),
+        "fast": (0.2, 3, 0.4),
+        "turbo": (0.05, 2, 0.2),
+    }
+    LABELS = {
+        "slow": "慢（等画面稳定）",
+        "normal": "标准（和以前一样）",
+        "fast": "快",
+        "turbo": "极速（重试只有 2 次）",
+    }
+    #: 照抄引擎 speed.LIMITS：超出范围引擎会直接报错，这里也挡一下
+    LIMITS = {
+        "after_wait": (0.0, 5.0),
+        "retries": (0, 10),
+        "missing_wait": (0.0, 5.0),
+    }
+
+    def resolved(self, preset: str | None = None) -> tuple[float, int, float]:
+        """某个档位最终生效的 (after_wait, retries, missing_wait)，含逐项覆盖。
+
+        不认识的档位按 normal 算（只是给界面显示用；导出时 `validate()`
+        会把它当错误报出来，不会悄悄按 normal 推出去）。
+        """
+        name = preset or self.preset
+        base = self.TABLE.get(name) or self.TABLE["normal"]
+        after = base[0] if self.after_wait is None else float(self.after_wait)
+        tries = base[1] if self.retries is None else int(self.retries)
+        missing = base[2] if self.missing_wait is None else float(self.missing_wait)
+        return after, tries, missing
+
+    def is_default(self) -> bool:
+        """没做任何调整（等价于不写 speed 段）。"""
+        return (self.preset == "normal" and self.after_wait is None
+                and self.retries is None and self.missing_wait is None)
+
+    def as_dict(self) -> dict[str, Any]:
+        # 什么都不调就不写这个段：写出来等于给老脚本塞新东西
+        if self.is_default():
+            return {}
+        data: dict[str, Any] = {"preset": self.preset}
+        if self.after_wait is not None:
+            data["after_wait"] = round(float(self.after_wait), 3)
+        if self.retries is not None:
+            data["retries"] = int(self.retries)
+        if self.missing_wait is not None:
+            data["missing_wait"] = round(float(self.missing_wait), 3)
+        return data
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> "SpeedSetting":
+        raw = raw if isinstance(raw, dict) else {}
+        # **不认识的档位原样保留**，交给 validate() 报错。
+        # 静默改成 normal 会让人以为生效了，实际按默认跑——这正是引擎
+        # 注释里强调"填错要直接报错"的原因。
+        preset = str(raw.get("preset") or "").strip().lower() or "normal"
+
+        def _num(name: str, cast):
+            value = raw.get(name)
+            if value in (None, ""):
+                return None
+            try:
+                return cast(value)
+            except (TypeError, ValueError):
+                return None
+
+        return cls(
+            preset=preset,
+            after_wait=_num("after_wait", float),
+            retries=_num("retries", int),
+            missing_wait=_num("missing_wait", float),
+        )
+
+    @property
+    def preset_known(self) -> bool:
+        return self.preset in self.PRESETS
+
+    def validate(self, issues: list[Issue], where: str = "执行节奏") -> None:
+        if self.preset not in self.PRESETS:
+            issues.append(Issue("error", where, f"速度档位 {self.preset!r} 不支持",
+                                "可选：" + " / ".join(self.PRESETS)))
+        for name in ("after_wait", "missing_wait"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            low, high = self.LIMITS[name]
+            if not (low <= float(value) <= high):
+                issues.append(Issue(
+                    "error", where, f"{name} = {value} 超出范围 {low}~{high}",
+                    "引擎会直接拒绝，不会帮你夹到范围内"))
+        if self.retries is not None:
+            low, high = self.LIMITS["retries"]
+            if not (low <= int(self.retries) <= high):
+                issues.append(Issue(
+                    "error", where, f"retries = {self.retries} 超出范围 {low}~{high}"))
+
+
+@dataclass
 class OcrSetting:
     """OCR 模式：写进 ``flow.json`` 的 ``ocr`` 段，推一次就生效。
 
@@ -1325,6 +1453,13 @@ class OcrSetting:
     remote_url: str = "http://127.0.0.1:8000"
     timeout_ms: int = 30000
     min_score: float = 0.5
+    #: 内置 OCR 的检测输入尺寸 ``(限制方式, 边长)``，None = 用 RapidOCR 默认。
+    #:
+    #: RapidOCR 默认 ``("min", 736)`` 意思是**短边至少 736**；1920×1080 的
+    #: 短边 1080 > 736，检测模型吃满 1080 高，实测 3.1~3.5 秒。
+    #: 改成 ``("max", 960)``（限制**长边**）实测 1.4 秒，快 2.5 倍、识别块数不变。
+    #: 压到 736 会开始丢字，所以推荐 960。
+    detect: tuple[str, int] | None = None
 
     #: 与 vmharvest-agent-pc 的 ``ocr.MODES`` 保持一致（含 auto）
     MODES = ("auto", "builtin", "remote", "off")
@@ -1341,6 +1476,10 @@ class OcrSetting:
         data["remote_url"] = self.remote_url
         data["timeout_ms"] = int(self.timeout_ms)
         data["min_score"] = round(float(self.min_score), 3)
+        # 检测尺寸只在设过时写：不写 = 保持引擎原来的行为
+        if self.detect is not None:
+            limit, side = self.detect
+            data["detect"] = {"limit": str(limit), "side": int(side)}
         return data
 
     @classmethod
@@ -1361,11 +1500,28 @@ class OcrSetting:
             min_score = min(1.0, max(0.0, float(raw.get("min_score") or 0.0)))
         except (TypeError, ValueError):
             min_score = 0.5
+        # 检测尺寸：{"limit": "max", "side": 960} 或简写 {"limit_side": 960}
+        detect: tuple[str, int] | None = None
+        section = raw.get("detect")
+        limit = side = None
+        if isinstance(section, dict):
+            limit = str(section.get("limit") or "max").strip().lower()
+            side = section.get("side")
+        elif raw.get("limit_side"):
+            limit, side = "max", raw.get("limit_side")
+        if limit in ("max", "min") and side is not None:
+            try:
+                value = int(side)
+            except (TypeError, ValueError):
+                value = 0
+            if value > 0:
+                detect = (limit, value)
         return cls(
             mode=mode,
             remote_url=str(raw.get("remote_url") or "http://127.0.0.1:8000").rstrip("/"),
             timeout_ms=timeout_ms,
             min_score=min_score,
+            detect=detect,
         )
 
     def validate(self, issues: list[Issue], where: str = "OCR") -> None:
@@ -1504,6 +1660,8 @@ class Game:
     #: 操作模式（写进 flow.json 的 input 段；None = 不写，采集端保持 auto）
     #: 字段名避开内置 ``input``，导出时再映射成协议里的 ``input`` 段
     input_mode: "InputSetting | None" = field(default_factory=InputSetting)
+    #: 执行节奏（写进 flow.json 的顶层 speed 段；默认值 = 不写，老行为不变）
+    speed: "SpeedSetting | None" = field(default_factory=SpeedSetting)
     #: 突发失败策略（写进 failure.json，flow.json 里也带一份；None = 没配）
     failure: "FailureSetting | None" = field(default_factory=FailureSetting)
     #: 启动方式（按游戏记一份，推 launch.json 热更；**不写进 flow.json**）
@@ -1865,6 +2023,7 @@ class Game:
             "login": copy.deepcopy(self.login),
             "ocr": self.ocr.as_dict() if self.ocr is not None else None,
             "input_mode": self.input_mode.as_dict() if self.input_mode is not None else None,
+            "speed": self.speed.as_dict() if self.speed is not None else None,
             "failure": self.failure.as_dict() if self.failure is not None else None,
             "launch": self.launch.as_dict() if self.launch is not None else None,
             "created": self.created, "updated": self.updated,
@@ -1901,6 +2060,8 @@ class Game:
             ocr=OcrSetting.from_dict(raw["ocr"]) if raw.get("ocr") is not None else None,
             input_mode=(InputSetting.from_dict(raw["input_mode"])
                         if raw.get("input_mode") is not None else None),
+            speed=(SpeedSetting.from_dict(raw["speed"])
+                   if raw.get("speed") is not None else None),
             failure=(FailureSetting.from_dict(raw["failure"])
                      if raw.get("failure") is not None else None),
             launch=(LaunchSetting.from_dict(raw["launch"])

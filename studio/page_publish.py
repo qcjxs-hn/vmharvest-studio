@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QScrollArea, QSizePolicy, QSpinBox, QVBoxLayout, QWidget)
 
 from . import publish as pub
-from .model import (Game, InputSetting, Issue, OcrSetting, Target,
+from .model import (Game, InputSetting, Issue, OcrSetting, SpeedSetting, Target,
                     Workspace, new_id)
 from urllib.parse import urlsplit
 
@@ -373,12 +373,57 @@ class PublishPage(QWidget):
         self.ocr_url.editingFinished.connect(self._on_ocr_edited)
         self.ocr_card.add(self.ocr_url)
 
+        # 检测精度：这是**真正影响速度**的那一项。引擎实测内置 OCR 每次
+        # 3.1~3.5 秒，把检测尺寸改成"限制长边 960"后降到 1.4 秒。
+        detect_row = QHBoxLayout()
+        detect_row.setSpacing(8)
+        detect_row.addWidget(QLabel("内置检测精度"))
+        self.ocr_detect = SafeComboBox()
+        self.ocr_detect.addItem("默认（识别最全，慢）", "default")
+        self.ocr_detect.addItem("限制长边 960（快约 2.5 倍，推荐）", "max960")
+        self.ocr_detect.addItem("限制长边 736（最快，可能丢字）", "max736")
+        self.ocr_detect.setToolTip(
+            "内置 OCR 每次都要把整张截图缩到某个尺寸再识别，尺寸越小越快。\n"
+            "默认是「短边至少 736」——1920×1080 会按 1080 高跑，实测 3.1~3.5 秒。\n"
+            "改成「限制长边 960」实测 1.4 秒、识别块数不变。\n"
+            "⚠ 压到 736 会开始丢字；丢字的表现是「点不到目标」而不是报错。\n"
+            "改完建议先跑一次测试流程确认识别正常。")
+        self.ocr_detect.currentIndexChanged.connect(self._on_ocr_detect_changed)
+        detect_row.addWidget(self.ocr_detect, 1)
+        self.ocr_card.add_layout(detect_row)
+
         self.ocr_hint = QLabel("")
         self.ocr_hint.setObjectName("Dim")
         self.ocr_hint.setWordWrap(True)
         self.ocr_card.add(self.ocr_hint)
         self.ocr_card.setVisible(False)
         left.addWidget(self.ocr_card)
+
+        # --- 执行速度（写进 flow.json 的顶层 speed 段）----------------------
+        self.speed_card = Card("执行速度", "写进 flow.json 的 speed 段，exe 认")
+        speed_row = QHBoxLayout()
+        speed_row.setSpacing(8)
+        self.speed_preset = SafeComboBox()
+        for value in SpeedSetting.PRESETS:
+            after, tries, missing = SpeedSetting.TABLE[value]
+            self.speed_preset.addItem(
+                f"{SpeedSetting.LABELS[value]}　等 {after}s / 重试 {tries} / 失败等 {missing}s",
+                value)
+        self.speed_preset.setToolTip(
+            "整体节奏。标准档就是引擎原来的默认值，不写 speed 段也一样。\n\n"
+            "⚠ 注意：这一项省的是「点完等多久」，不是整个流程。\n"
+            "引擎实测过：8 步 65 秒的任务里 after_wait 累计只有约 4 秒（占 6%），\n"
+            "真正的大头是 OCR 和失败重试。要快，先调上面的「检测精度」。")
+        self.speed_preset.currentIndexChanged.connect(self._on_speed_changed)
+        speed_row.addWidget(self.speed_preset, 1)
+        self.speed_card.add_layout(speed_row)
+
+        self.speed_hint = QLabel("")
+        self.speed_hint.setObjectName("Dim")
+        self.speed_hint.setWordWrap(True)
+        self.speed_card.add(self.speed_hint)
+        self.speed_card.setVisible(False)
+        left.addWidget(self.speed_card)
 
         # --- 操作模式（写进 flow.json 的 input 段）------------------------
         self.input_card = Card("操作模式", "写进 flow.json 的 input 段，采集端照做")
@@ -554,6 +599,7 @@ class PublishPage(QWidget):
         self._refresh_server_card()
         self._refresh_ocr_card()
         self._refresh_input_card()
+        self._refresh_speed_card()
 
     # ------------------------------------------------------------------
     # 推送哪个游戏
@@ -831,7 +877,96 @@ class PublishPage(QWidget):
         need_url = setting.mode in ("remote", "auto")
         self.ocr_url.setEnabled(need_url)
         self.btn_ocr_probe.setEnabled(need_url)
+        # 检测精度：(limit, side) → 下拉项
+        detect_key = "default"
+        if setting.detect is not None:
+            limit, side = setting.detect
+            if limit == "max":
+                detect_key = f"max{side}"
+        detect_index = self.ocr_detect.findData(detect_key)
+        if detect_index < 0:
+            # 不是我们给的三个选项之一（手改过 flow.json）→ 也显示出来，
+            # 不能悄悄当成"默认"
+            self.ocr_detect.blockSignals(True)
+            self.ocr_detect.addItem(
+                f"自定义（{'长边' if setting.detect[0] == 'max' else '短边'} "
+                f"{setting.detect[1]}）", detect_key)
+            self.ocr_detect.blockSignals(False)
+            detect_index = self.ocr_detect.count() - 1
+        self.ocr_detect.blockSignals(True)
+        self.ocr_detect.setCurrentIndex(max(0, detect_index))
+        self.ocr_detect.blockSignals(False)
         self._render_ocr_hint(setting)
+
+    def _on_ocr_detect_changed(self, _index: int) -> None:
+        """检测精度改了：写进 ocr.detect。"""
+        if self.game is None:
+            return
+        key = str(self.ocr_detect.currentData() or "default")
+        setting = self.game.ocr or OcrSetting()
+        if key == "default":
+            setting.detect = None
+        else:
+            # max960 / max736 → ("max", 960/736)
+            try:
+                side = int(key[3:])
+            except ValueError:
+                setting.detect = None
+            else:
+                setting.detect = ("max", side)
+        self.game.ocr = setting
+        self._refresh_ocr_card()
+        self.changed.emit()
+        if setting.detect is None:
+            self.notify.emit("OCR 检测精度：用默认值（识别最全，慢）", "info")
+        else:
+            self.notify.emit(
+                f"OCR 检测精度：限制长边 {setting.detect[1]}，"
+                "推送后生效（建议先跑一次测试流程确认识别正常）", "ok")
+
+    def _on_speed_changed(self, _index: int) -> None:
+        """速度档位改了：写进 speed 段。"""
+        if self.game is None:
+            return
+        value = str(self.speed_preset.currentData() or "normal")
+        setting = self.game.speed or SpeedSetting()
+        setting.preset = value
+        self.game.speed = setting
+        self._refresh_speed_card()
+        self.changed.emit()
+        after, tries, missing = setting.resolved()
+        self.notify.emit(
+            f"执行速度：「{SpeedSetting.LABELS.get(value, value)}」"
+            f"（等 {after}s / 重试 {tries} / 失败等 {missing}s），推送后生效", "ok")
+
+    def _refresh_speed_card(self) -> None:
+        """只有 exe（desktop）目标才显示：speed 段目前只有桌面引擎认。"""
+        target = self.current_target
+        show = target is not None and target.kind == "desktop"
+        self.speed_card.setVisible(show)
+        if self.game is None or not show:
+            return
+        setting = self.game.speed or SpeedSetting()
+        index = self.speed_preset.findData(setting.preset)
+        self.speed_preset.blockSignals(True)
+        self.speed_preset.setCurrentIndex(max(0, index))
+        self.speed_preset.blockSignals(False)
+        after, tries, missing = setting.resolved()
+        parts = [f"当前实际生效：等 <b>{after}s</b> · 重试 <b>{tries}</b> 次 · "
+                 f"找不到时每次等 <b>{missing}s</b>"]
+        if setting.is_default():
+            parts.append("（标准档 = 引擎默认，<b>不会写进 flow.json</b>，"
+                         "和以前完全一样）")
+        overrides = []
+        if setting.after_wait is not None:
+            overrides.append(f"等 {setting.after_wait}s")
+        if setting.retries is not None:
+            overrides.append(f"重试 {setting.retries} 次")
+        if setting.missing_wait is not None:
+            overrides.append(f"失败等 {setting.missing_wait}s")
+        if overrides:
+            parts.append("逐项覆盖：" + "、".join(overrides))
+        self.speed_hint.setText("<br>".join(parts))
 
     def _render_ocr_hint(self, setting: OcrSetting) -> None:
         parts = [f"当前：<b>{OcrSetting.LABELS.get(setting.mode, setting.mode)}</b>"]
