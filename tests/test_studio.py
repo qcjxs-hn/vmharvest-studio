@@ -4776,6 +4776,43 @@ def test_speed_and_ocr_detect_export() -> None:
     assert back.speed.preset == "turbo" and back.speed.retries == 5
 
 
+def test_launch_window_size() -> None:
+    """launch.json 支持固定窗口大小 `window_size`。
+
+    为什么跟脚本走不跟机器走：窗口尺寸和脚本里 `region` 的坐标是配套的，
+    1280×720 下框的那块，窗口变成 1920×1080 就不是那块了——所有带区域的
+    步骤会稳定失败。
+
+    格式和范围照抄引擎 `scriptextras._as_window_size`：
+    认 `[宽,高]` 或 `{"width","height"}`，宽 320~3840、高 240~2160。
+    """
+    from studio.model import Game, LaunchSetting
+    from studio.publish import launch_to_json
+
+    # 两种写法都认
+    assert LaunchSetting.parse_size([1280, 720]) == (1280, 720)
+    assert LaunchSetting.parse_size({"width": 1920, "height": 1080}) == (1920, 1080)
+    # 范围外 / 形状不对 → None（引擎那边也是忽略 + 打日志）
+    for bad in ([100, 100], [5000, 720], [1280], "1280x720", None, {}):
+        assert LaunchSetting.parse_size(bad) is None, f"{bad} 应该被判非法"
+
+    # 不固定 = 不写这个键（老行为不变）
+    assert "window_size" not in LaunchSetting().as_dict()
+    # 固定了就写
+    launch = LaunchSetting(window_size=(1280, 720))
+    assert launch.as_dict()["window_size"] == [1280, 720]
+
+    game = Game(name="t", key="t")
+    game.launch = LaunchSetting(slots=["开始游戏"], window_size=(1280, 720))
+    data = launch_to_json(game)
+    assert data["launch"]["window_size"] == [1280, 720]
+
+    # 读回（两种写法）
+    assert LaunchSetting.from_dict({"window_size": [1600, 900]}).window_size == (1600, 900)
+    assert LaunchSetting.from_dict(
+        {"window_size": {"width": 1920, "height": 1080}}).window_size == (1920, 1080)
+
+
 def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication

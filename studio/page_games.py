@@ -576,6 +576,46 @@ class GamePage(QWidget):
             "这只管启动器上那一下。采集过程用什么方式，在「发布推送」页的"
             "「操作模式」里配——两者互不影响。"))
 
+        # 窗口大小：跟脚本走，不跟机器走。
+        # 为什么：窗口尺寸和脚本里 region 的坐标是配套的——1280×720 下框的
+        # 那块，到 1920×1080 就不是那块了。谁写的脚本谁知道该用多大。
+        size_row = QHBoxLayout()
+        size_row.setSpacing(8)
+        cap_size = QLabel("启动后窗口大小")
+        cap_size.setObjectName("Muted")
+        size_row.addWidget(cap_size)
+        self.cbo_window_size = SafeComboBox()
+        for width, height in LaunchSetting.COMMON_SIZES:
+            if width == 0:
+                self.cbo_window_size.addItem("不固定（用模拟器自己的）", [0, 0])
+            else:
+                self.cbo_window_size.addItem(f"{width} × {height}", [width, height])
+        self.cbo_window_size.addItem("自定义…", "custom")
+        self.cbo_window_size.setToolTip(
+            "启动后把游戏窗口客户区固定成这个尺寸。\n\n"
+            "为什么重要：脚本里「限定区域」的坐标是按某个分辨率框的，\n"
+            "1280×720 下框的那块，窗口变成 1920×1080 就不是那块了——\n"
+            "所有带区域的步骤会稳定失败。固定窗口大小就不会跑偏。")
+        self.cbo_window_size.currentIndexChanged.connect(self._on_window_size_changed)
+        size_row.addWidget(self.cbo_window_size, 1)
+        self.spin_size_w = SafeSpinBox()
+        self.spin_size_w.setRange(LaunchSetting.SIZE_LIMITS[0][0],
+                                  LaunchSetting.SIZE_LIMITS[0][1])
+        self.spin_size_w.setFixedWidth(90)
+        self.spin_size_h = SafeSpinBox()
+        self.spin_size_h.setRange(LaunchSetting.SIZE_LIMITS[1][0],
+                                  LaunchSetting.SIZE_LIMITS[1][1])
+        self.spin_size_h.setFixedWidth(90)
+        self.spin_size_w.valueChanged.connect(self._on_window_size_spin)
+        self.spin_size_h.valueChanged.connect(self._on_window_size_spin)
+        size_row.addWidget(self.spin_size_w)
+        size_row.addWidget(QLabel("×"))
+        size_row.addWidget(self.spin_size_h)
+        launch.add_layout(size_row)
+        launch.add(_hint_label(
+            "不固定 = 不动窗口（默认，和以前一样）。固定之后，只要这台机器的\n"
+            "模拟器能开出这个尺寸，每次启动都会调成它——换台机器也一致。"))
+
         self.chk_prefer_launcher = QCheckBox("有启动器就优先用启动器")
         self.chk_prefer_launcher.setToolTip(
             "有些游戏必须先开启动器才能进；关掉就总是直接启动游戏本体")
@@ -1030,6 +1070,7 @@ class GamePage(QWidget):
         finally:
             self._loading = False
         self._sync_click_mode()
+        self._sync_window_size()
         self._rebuild_slots()
         self._refresh_launch_hint()
 
@@ -1162,6 +1203,8 @@ class GamePage(QWidget):
         if not launch.prefer_launcher:
             parts.append("直接启动本体")
         parts.append(f"等窗口 {launch.launch_timeout_s:.0f} 秒")
+        if launch.window_size is not None:
+            parts.append(f"窗口固定 {launch.window_size[0]}×{launch.window_size[1]}")
         self.launch_hint.setText("推送时另附 launch.json —— " + " · ".join(parts))
 
     def _apply_launch(self) -> None:
@@ -1174,10 +1217,75 @@ class GamePage(QWidget):
         launch.click_mode = self.cbo_click_mode.currentData() or "auto"
         launch.launch_timeout_s = float(self.spin_timeout.value())
         launch.prefer_launcher = self.chk_prefer_launcher.isChecked()
+        launch.window_size = self._window_size_value()
         self._sync_click_mode()
         game.updated = now_iso()
         self._refresh_launch_hint()
         self.changed.emit()
+
+    def _window_size_value(self) -> tuple[int, int] | None:
+        """当前选的窗口尺寸；``(0, 0)``（不固定）返回 None。"""
+        data = self.cbo_window_size.currentData()
+        if data == "custom":
+            width = int(self.spin_size_w.value())
+            height = int(self.spin_size_h.value())
+            return (width, height) if width and height else None
+        if not isinstance(data, (list, tuple)) or len(data) != 2:
+            return None
+        width, height = int(data[0]), int(data[1])
+        if not width or not height:
+            return None
+        return width, height
+
+    def _on_window_size_changed(self, _index: int) -> None:
+        """下拉换了尺寸：同步两个数字框，并写回 launch。"""
+        custom = self.cbo_window_size.currentData() == "custom"
+        self.spin_size_w.setVisible(custom)
+        self.spin_size_h.setVisible(custom)
+        data = self.cbo_window_size.currentData()
+        if isinstance(data, (list, tuple)) and len(data) == 2:
+            for spin, value in ((self.spin_size_w, data[0]), (self.spin_size_h, data[1])):
+                spin.blockSignals(True)
+                if value:
+                    spin.setValue(int(value))
+                spin.blockSignals(False)
+        elif custom:
+            # 切到"自定义"时给个合理起点，别让用户从 320 开始点
+            if self.spin_size_w.value() <= LaunchSetting.SIZE_LIMITS[0][0]:
+                self.spin_size_w.setValue(1280)
+            if self.spin_size_h.value() <= LaunchSetting.SIZE_LIMITS[1][0]:
+                self.spin_size_h.setValue(720)
+        self._apply_launch()
+
+    def _on_window_size_spin(self, _value: int) -> None:
+        """自定义尺寸的数字框改了。"""
+        if self.cbo_window_size.currentData() != "custom":
+            return
+        self._apply_launch()
+
+    def _sync_window_size(self) -> None:
+        """把 game.launch.window_size 回填到界面。"""
+        launch = (self.current.launch if self.current else None) or LaunchSetting()
+        size = launch.window_size
+        self.cbo_window_size.blockSignals(True)
+        if size is None:
+            index = self.cbo_window_size.findData([0, 0])
+        else:
+            index = self.cbo_window_size.findData([size[0], size[1]])
+        if index < 0:
+            # 不在常用列表里 → 切到"自定义"并填上
+            index = self.cbo_window_size.findData("custom")
+            self.cbo_window_size.setCurrentIndex(index)
+            for spin, value in ((self.spin_size_w, size[0]), (self.spin_size_h, size[1])):
+                spin.blockSignals(True)
+                spin.setValue(int(value))
+                spin.blockSignals(False)
+        else:
+            self.cbo_window_size.setCurrentIndex(index)
+        self.cbo_window_size.blockSignals(False)
+        custom = self.cbo_window_size.currentData() == "custom"
+        self.spin_size_w.setVisible(custom)
+        self.spin_size_h.setVisible(custom)
 
     # ------------------------------------------------------------------
     def _apply_fields(self) -> None:

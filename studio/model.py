@@ -1214,6 +1214,14 @@ class LaunchSetting:
     launch_timeout_s: float = 120.0
     #: 有启动器就优先走启动器
     prefer_launcher: bool = True
+    #: 启动后把游戏窗口客户区固定成 ``(宽, 高)``；None = 不动。
+    #:
+    #: **为什么跟脚本走、不跟机器走**（引擎那边的原话）：窗口大小和脚本里
+    #: ``region`` 的坐标是**配套**的——1280×720 下框的那块，到 1920×1080
+    #: 就不是那块了。谁写的脚本谁知道该用多大。
+    #:
+    #: 引擎实测过的范围：宽 320~3840、高 240~2160，超出直接忽略并打日志。
+    window_size: tuple[int, int] | None = None
 
     #: 点启动按钮能用的方式（跟 InputSetting.MODES 同名，语义一致）
     CLICK_MODES = ("auto", "send", "post")
@@ -1222,6 +1230,12 @@ class LaunchSetting:
         "send": "真实鼠标（SendInput，要前台）",
         "post": "后台点击（PostMessage，不抢窗口）",
     }
+    #: 窗口尺寸范围，照抄引擎 ``scriptextras._as_window_size``
+    SIZE_LIMITS = ((320, 3840), (240, 2160))
+    #: 常用尺寸。**第一个必须是"不固定"**——默认不动窗口，
+    #: 免得给没配过的游戏平白改变行为。
+    COMMON_SIZES = ((0, 0), (1280, 720), (1600, 900), (1920, 1080),
+                    (1024, 576), (2340, 1080))
 
     def as_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {}
@@ -1238,6 +1252,10 @@ class LaunchSetting:
             data["launch_timeout_s"] = float(self.launch_timeout_s)
         if not self.prefer_launcher:
             data["prefer_launcher"] = False
+        # 窗口尺寸：不固定就不写（引擎的"没有这个键"= 不动窗口）
+        if self.window_size is not None:
+            data["window_size"] = [int(self.window_size[0]),
+                                   int(self.window_size[1])]
         return data
 
     @classmethod
@@ -1257,7 +1275,30 @@ class LaunchSetting:
             check_after_click=bool(raw.get("check_after_click", True)),
             launch_timeout_s=float(raw.get("launch_timeout_s") or 120.0),
             prefer_launcher=bool(raw.get("prefer_launcher", True)),
+            window_size=cls.parse_size(raw.get("window_size")),
         )
+
+    @classmethod
+    def parse_size(cls, raw: Any) -> tuple[int, int] | None:
+        """解析窗口尺寸。跟引擎 ``_as_window_size`` 一样认两种写法。
+
+        ``[1280, 720]`` 或 ``{"width": 1280, "height": 720}``；超出
+        320~3840 / 240~2160 的当没填（引擎那边也是忽略并打日志——
+        静默用错尺寸会让所有带 region 的步骤稳定失败）。
+        """
+        if isinstance(raw, dict):
+            raw = [raw.get("width"), raw.get("height")]
+        if (not isinstance(raw, (list, tuple)) or isinstance(raw, str)
+                or len(raw) != 2):
+            return None
+        try:
+            width, height = int(raw[0]), int(raw[1])
+        except (TypeError, ValueError):
+            return None
+        (w_lo, w_hi), (h_lo, h_hi) = cls.SIZE_LIMITS
+        if not (w_lo <= width <= w_hi and h_lo <= height <= h_hi):
+            return None
+        return width, height
 
     def enabled(self) -> bool:
         return bool(self.as_dict())
