@@ -4813,6 +4813,47 @@ def test_launch_window_size() -> None:
         {"window_size": {"width": 1920, "height": 1080}}).window_size == (1920, 1080)
 
 
+def test_dismiss_rule_can_have_region() -> None:
+    """弹窗规则要能加限定区域。
+
+    引擎那边说过：光让引擎不被常驻文字骗到还不够，规则本身也该框住
+    弹窗真正出现的区域。像「公告」这种字，游戏主界面上常常也有一个
+    常驻的公告按钮——全屏搜会被它骗到，明明没弹窗却每步都按一次 ESC，
+    把正常界面关掉。
+
+    写法必须是 region 挂在 match 里（引擎 `Match.parse` 才认），
+    不能挂外层。
+    """
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio.model import Game
+    from studio.page_games import GamePage
+
+    game = Game(name="t", key="t", width=1280, height=720)
+    page = GamePage()
+    page.games = [game]
+    page.current = game
+
+    # esc + region：region 在 match 里
+    entry = page._dismiss_entry("公告", "esc", region=[400, 200, 880, 520])
+    assert entry == {"match": {"by": "ocr", "text": "公告",
+                               "region": [400, 200, 880, 520]},
+                     "press": "esc"}, entry
+
+    # tap（裸 match）+ region
+    entry = page._dismiss_entry("公告", "tap", region=[400, 200, 880, 520])
+    assert entry == {"by": "ocr", "text": "公告", "region": [400, 200, 880, 520]}
+
+    # key + region
+    entry = page._dismiss_entry("公告", "home", region=[1, 2, 3, 4])
+    assert entry["match"]["region"] == [1, 2, 3, 4]
+
+    # 不给 region 就一个键都不该多出来（老规则形状不变）
+    plain = page._dismiss_entry("公告", "esc")
+    assert plain == {"match": {"by": "ocr", "text": "公告"}, "press": "esc"}
+
+
 def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication

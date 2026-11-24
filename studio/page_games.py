@@ -10,6 +10,10 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QScrollArea, QSpinBox, QStackedWidget, QVBoxLayout, QWidget)
 
 from . import themes
+# 限定区域的「输入框 + 拾取」那一套在 dialogs 里已经有现成的，直接复用：
+# 重写一遍等于把"挪开窗口 → 截图 → 框选 → 换算坐标"这一串容易崩的代码
+# 复制到第二个地方，以后改一处忘另一处。
+from .dialogs import _parse_rect, _rect_text as _region_text, _region_row as _region_pick_row
 from .model import (FAILURE_ACTION_LABELS, FAILURE_ACTIONS, FAILURE_TRIGGER_LABELS,
                     FAILURE_TRIGGERS, FailureRule, FailureSetting, Game, LaunchSetting,
                     Match, new_id, now_iso, slugify, unique_key)
@@ -812,6 +816,7 @@ class GamePage(QWidget):
         entry = game.dismiss[index]
         match = entry.get("match") if isinstance(entry.get("match"), dict) else entry
         old_text = str(match.get("text") or "")
+        old_region = match.get("region")
         old_action = "esc"
         if entry.get("key"):
             old_action = str(entry.get("key")).lower()
@@ -822,10 +827,17 @@ class GamePage(QWidget):
 
         dialog = QDialog(self)
         dialog.setWindowTitle(f"编辑弹窗规则 {index + 1}")
-        dialog.setMinimumWidth(460)
+        dialog.setMinimumWidth(500)
         form = QFormLayout(dialog)
         f_text = QLineEdit(old_text)
         f_text.setPlaceholderText("弹窗上认得出的字，如「今日不再提示」「版本公告」")
+        # 限定区域：**只在弹窗真的会出现的那块里找**。
+        # 像「公告」这种字，游戏主界面上往往也有一个常驻的公告按钮，
+        # 全屏搜会被它骗到——每次找东西失败都以为有弹窗，然后按一下 ESC，
+        # 结果把正常界面关掉了。框住弹窗区域就没有这个问题。
+        f_region = QLineEdit(_region_text(old_region))
+        f_region.setPlaceholderText(
+            "左,上,右,下 —— 留空 = 全屏找（容易被常驻文字骗到）")
         f_action = SafeComboBox()
         for caption, data in (("按 ESC / 返回键（推荐）", "esc"),
                               ("按 Home 键", "home"),
@@ -833,8 +845,12 @@ class GamePage(QWidget):
             f_action.addItem(caption, data)
         f_action.setCurrentIndex(max(0, f_action.findData(old_action)))
         form.addRow("认到这段字", f_text)
+        form.addRow("限定区域", _region_pick_row(self, f_region, game, "弹窗位置"))
         form.addRow("怎么关掉", f_action)
         hint = QLabel(
+            "限定区域很重要：「公告」「活动」这类字在主界面上常常也有一个常驻按钮，"
+            "全屏搜会被它骗到——明明没有弹窗，却每步都按一次 ESC，把正常界面关掉。\n"
+            "框住弹窗真正出现的那块区域（一般在屏幕中间）就没有这个问题。\n\n"
             "按 ESC / 返回键：适合按钮位置会乱跳的公告弹窗，比点坐标稳。\n"
             "点这段文字本身：直接点 OCR 命中的那个位置——按钮文字要选得够特别，"
             "别只写「确定」，容易点到别处。")
@@ -855,12 +871,20 @@ class GamePage(QWidget):
         if not text:
             self.notify.emit("「认到这段字」不能为空，规则没改", "warn")
             return
+        raw_region = f_region.text().strip()
+        region = _parse_rect(raw_region) if raw_region else None
+        if raw_region and region is None:
+            self.notify.emit(
+                "「限定区域」格式不对（要 左,上,右,下 四个整数），规则没改", "warn")
+            return
         # 用现成的构造函数重拼一条，保证写法和引擎 _parse_dismiss 一致
-        game.dismiss[index] = self._dismiss_entry(text, str(f_action.currentData()))
+        game.dismiss[index] = self._dismiss_entry(
+            text, str(f_action.currentData()), region=region)
         game.updated = now_iso()
         self._rebuild_dismiss()
         self.changed.emit()
-        self.notify.emit(f"已更新弹窗规则 {index + 1}：「{text}」", "ok")
+        where = "（限定区域内）" if region else "（全屏，建议框住弹窗区域）"
+        self.notify.emit(f"已更新弹窗规则 {index + 1}：「{text}」{where}", "ok")
 
     def _append_dismiss(self, entry: dict) -> None:
         game = self.current
@@ -871,7 +895,8 @@ class GamePage(QWidget):
         self._rebuild_dismiss()
         self.changed.emit()
 
-    def _dismiss_entry(self, text: str, action: str) -> dict:
+    def _dismiss_entry(self, text: str, action: str,
+                       region: list[int] | None = None) -> dict:
         """按动作拼一条 dismiss 规则。
 
         写法和引擎 ``rules._parse_dismiss`` 对齐（实测过的，不是照文档抄的）：
@@ -884,8 +909,14 @@ class GamePage(QWidget):
         * ``{"match": {...}, "tap": [x, y]}`` 绝对**整数像素**坐标
 
         ``match`` 之外不能再加任何键，注释 ``"//"`` 也不行。
+
+        ``region`` 是**限定区域**：只在框里找这几个字。像「公告」这种字，
+        主界面上常有一个常驻按钮，全屏搜会被它骗到——明明没弹窗却每步都
+        按一次 ESC，把正常界面关掉。
         """
-        match = {"by": "ocr", "text": text}
+        match: dict = {"by": "ocr", "text": text}
+        if region:
+            match["region"] = [int(v) for v in region]
         if action == "tap":
             return match
         if action == "esc":
