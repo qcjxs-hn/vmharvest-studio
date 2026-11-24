@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+                               QFormLayout, QFrame, QGridLayout,
                                QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
                                QScrollArea, QSpinBox, QStackedWidget, QVBoxLayout, QWidget)
 
@@ -728,6 +729,15 @@ class GamePage(QWidget):
         act = QLabel(action)
         act.setObjectName("Dim")
         line.addWidget(act)
+        # 这一行以前只有上移/下移/移除，**文字和动作都改不了**——
+        # 配错一条就只能删掉重加。给个"编辑"。
+        edit = QPushButton("编辑")
+        edit.setObjectName("Ghost")
+        edit.setFixedHeight(26)
+        edit.setMinimumWidth(52)
+        edit.setToolTip("改这条规则：认到什么字、怎么关掉它")
+        edit.clicked.connect(lambda _c=False, i=index: self._edit_dismiss(i))
+        line.addWidget(edit)
         up = QPushButton("上移")
         up.setObjectName("Ghost")
         up.setFixedHeight(26)
@@ -749,6 +759,68 @@ class GamePage(QWidget):
         line.addWidget(btn)
         row.setStyleSheet("background: rgba(255,255,255,0.04); border-radius: 8px;")
         return row
+
+    def _edit_dismiss(self, index: int) -> None:
+        """改一条弹窗规则：认什么字 + 怎么关掉它。
+
+        以前这一行只有上移/下移/移除，文字和动作**都改不了**，
+        配错一个关键字就得删掉重加，还得重新排位置。
+        """
+        game = self.current
+        if game is None or not (0 <= index < len(game.dismiss)):
+            return
+        entry = game.dismiss[index]
+        match = entry.get("match") if isinstance(entry.get("match"), dict) else entry
+        old_text = str(match.get("text") or "")
+        old_action = "esc"
+        if entry.get("key"):
+            old_action = str(entry.get("key")).lower()
+        elif entry.get("press"):
+            old_action = "esc"
+        elif entry.get("tap"):
+            old_action = "tap"
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"编辑弹窗规则 {index + 1}")
+        dialog.setMinimumWidth(460)
+        form = QFormLayout(dialog)
+        f_text = QLineEdit(old_text)
+        f_text.setPlaceholderText("弹窗上认得出的字，如「今日不再提示」「版本公告」")
+        f_action = SafeComboBox()
+        for caption, data in (("按 ESC / 返回键（推荐）", "esc"),
+                              ("按 Home 键", "home"),
+                              ("点这段文字本身", "tap")):
+            f_action.addItem(caption, data)
+        f_action.setCurrentIndex(max(0, f_action.findData(old_action)))
+        form.addRow("认到这段字", f_text)
+        form.addRow("怎么关掉", f_action)
+        hint = QLabel(
+            "按 ESC / 返回键：适合按钮位置会乱跳的公告弹窗，比点坐标稳。\n"
+            "点这段文字本身：直接点 OCR 命中的那个位置——按钮文字要选得够特别，"
+            "别只写「确定」，容易点到别处。")
+        hint.setObjectName("Dim")
+        hint.setWordWrap(True)
+        form.addRow("", hint)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("保存")
+        buttons.button(QDialogButtonBox.Ok).setObjectName("Primary")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() != QDialog.Accepted:
+            return
+
+        text = f_text.text().strip()
+        if not text:
+            self.notify.emit("「认到这段字」不能为空，规则没改", "warn")
+            return
+        # 用现成的构造函数重拼一条，保证写法和引擎 _parse_dismiss 一致
+        game.dismiss[index] = self._dismiss_entry(text, str(f_action.currentData()))
+        game.updated = now_iso()
+        self._rebuild_dismiss()
+        self.changed.emit()
+        self.notify.emit(f"已更新弹窗规则 {index + 1}：「{text}」", "ok")
 
     def _append_dismiss(self, entry: dict) -> None:
         game = self.current
