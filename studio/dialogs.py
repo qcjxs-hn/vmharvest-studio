@@ -1145,11 +1145,10 @@ class FlowItemDialog(QDialog):
         self.spin_ovr_off_y.setToolTip("相对文字框中心，往下为正、往上为负。")
 
         # 坐标点击的「本次点击坐标」：显示的是**最终落点**，
-        # 内部换算成相对积木原点的 offset。
+        # 内部换算成相对积木原点的 offset（引擎只认 offset，没有 x/y 覆盖）。
         #
-        # 和「本次相对位移」是**同一个数**的两种看法，所以两者双向联动：
-        # 改坐标 → 位移跟着变；改位移 → 坐标跟着变。
-        # 以前只让坐标优先，位移改了不生效，看着就像"改不了"。
+        # 坐标类积木不再显示「本次相对位移」——两个框填的是同一个数，
+        # 摆两个只会让人不知道改哪个。这里一个框就是全部。
         if self._base_xy is not None:
             base_x, base_y = self._base_xy
             self.spin_ovr_x = SafeSpinBox()
@@ -1159,17 +1158,13 @@ class FlowItemDialog(QDialog):
             self.spin_ovr_x.setValue(base_x + off_x)
             self.spin_ovr_x.setToolTip(
                 f"积木里的原点是 ({base_x}, {base_y})。\n"
-                "这里填的是这次实际要点的位置；下面「相对位移」会跟着变，"
-                "反过来改位移这里也会跟着变。")
+                "这里填这次实际要点的位置——手填或点「拾取点」都行。\n"
+                "保存后会换算成相对原点的差值（引擎只认那个）。")
             self.spin_ovr_y = SafeSpinBox()
             self.spin_ovr_y.setRange(0, max(1, int(getattr(self.game, "height", 1280) or 1280)))
             self.spin_ovr_y.setSingleStep(1)
             self.spin_ovr_y.setKeyboardTracking(False)
             self.spin_ovr_y.setValue(base_y + off_y)
-            self.spin_ovr_x.valueChanged.connect(self._sync_xy_to_offset)
-            self.spin_ovr_y.valueChanged.connect(self._sync_xy_to_offset)
-            self.spin_ovr_off_x.valueChanged.connect(self._sync_offset_to_xy)
-            self.spin_ovr_off_y.valueChanged.connect(self._sync_offset_to_xy)
 
         cur_text = ""
         cur_region = ""
@@ -1364,30 +1359,6 @@ class FlowItemDialog(QDialog):
             stack.extend(getattr(step, "else_steps", []) or [])
         return False
 
-    def _sync_xy_to_offset(self, _value: int = 0) -> None:
-        """「本次点击坐标」改了 → 同步「相对位移」。"""
-        if self._base_xy is None or self.spin_ovr_x is None or self.spin_ovr_y is None:
-            return
-        base_x, base_y = self._base_xy
-        for spin_off, spin_xy, base in (
-                (self.spin_ovr_off_x, self.spin_ovr_x, base_x),
-                (self.spin_ovr_off_y, self.spin_ovr_y, base_y)):
-            spin_off.blockSignals(True)
-            spin_off.setValue(int(spin_xy.value()) - base)
-            spin_off.blockSignals(False)
-
-    def _sync_offset_to_xy(self, _value: int = 0) -> None:
-        """「相对位移」改了 → 同步「本次点击坐标」。"""
-        if self._base_xy is None or self.spin_ovr_x is None or self.spin_ovr_y is None:
-            return
-        base_x, base_y = self._base_xy
-        for spin_xy, spin_off, base in (
-                (self.spin_ovr_x, self.spin_ovr_off_x, base_x),
-                (self.spin_ovr_y, self.spin_ovr_off_y, base_y)):
-            spin_xy.blockSignals(True)
-            spin_xy.setValue(base + int(spin_off.value()))
-            spin_xy.blockSignals(False)
-
     def _pick_click_point(self) -> None:
         """拾取「本次点击坐标」：截图 → 点一下 → 填好 X / Y。
 
@@ -1528,12 +1499,11 @@ class FlowItemDialog(QDialog):
         contains_index = self.chk_ovr_contains.currentIndex()
         if contains_index:
             ovr["contains"] = contains_index == 1
-        # 本次点击坐标 / 相对位移：**是同一个数**（引擎没有 x/y 覆盖，
-        # 只有 offset，对 coords 是绝对的 `point + offset`）。
+        # 点击位置：**引擎只认 offset**（blocks.OVERRIDABLE 里没有 x/y），
+        # 对 coords 是绝对的 `point + offset`。
         #
-        # 两个控件已经双向联动（见 `_sync_xy_to_offset` / `_sync_offset_to_xy`），
-        # 所以取哪个都一样。有坐标框时取坐标换算，逻辑上更直白；
-        # 没有坐标框（OCR 积木）就取位移。
+        # 坐标类积木只有「本次点击坐标」一个框（相对位移已按积木类型隐藏），
+        # 填的落点减掉积木原点就是 offset；OCR 积木反过来，只有相对位移。
         if self._base_xy is not None and self.spin_ovr_x is not None \
                 and self.spin_ovr_y is not None:
             base_x, base_y = self._base_xy

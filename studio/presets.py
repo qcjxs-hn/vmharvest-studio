@@ -474,13 +474,17 @@ MATCH_PARAMS: frozenset[str] = frozenset(
 
 #: 按坐标点击时不该出现的参数。
 #:
-#: 用户："坐标点击不应该是点吗？"——对，它就是点一个确定的像素，
-#: "在框里找"是 OCR 的事。已经有确定的 x/y 再给一个框，只会让人以为
-#: 要在框里随机（那是「框选区域随机点」那块积木）。
+#: 用户："点图形按钮（按坐标）要什么偏移啊?"
 #:
-#: ``offset`` **保留**（用户明确要求）："往旁边挪一点"对点也说得通——
-#: 同一个按钮换分辨率后差几个像素，在流程项里微调比改积木定义省事。
-COORDS_EXCLUDED: frozenset[str] = frozenset({"region"})
+#: 对。坐标点击已经**明确指定了点哪里**（x/y，或者用上面那个「本次点击坐标」
+#: 直接填/拾取），再叠一个"相对位移"就是同一个数的第二种写法——两个框改
+#: 哪个都对，看着就像"改不了"。位移原本是给 OCR 用的：识别到文字之后
+#: 往旁边挪多少（文字和要点的控件不是同一个位置）。坐标点击没有识别过程，
+#: 也就没有基准点，这个参数对它没有意义。
+#:
+#: 注意只对**没带 region** 的坐标点击生效：带区域的（框选随机点）本来就
+#: 靠 region 和 offset 定位置。
+COORDS_EXCLUDED: frozenset[str] = frozenset({"region", "offset"})
 
 
 def _step_overridable(step) -> set[str]:
@@ -493,7 +497,7 @@ def _step_overridable(step) -> set[str]:
     if by != "ocr":
         allowed -= OCR_ONLY_PARAMS
     if by == "coords" and not getattr(match, "region", None):
-        # 只对**没带区域**的坐标点击去掉 region：带区域的（框选随机点）
+        # 只对**没带区域**的坐标点击去掉：带区域的（框选随机点）
         # 本来就要靠这个框，去掉了那块积木就没意义了。
         allowed -= COORDS_EXCLUDED
     return allowed

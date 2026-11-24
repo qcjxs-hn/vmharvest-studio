@@ -4625,8 +4625,17 @@ def test_overridable_params_respect_locator_kind() -> None:
         assert "text" not in params, f"{key} 不该能覆盖 text：{sorted(params)}"
         assert "score_min" not in params, f"{key} 不该能覆盖 score_min"
         assert "contains" not in params, f"{key} 不该能覆盖 contains"
-        # 相对位移保留（用户要求：点也可以往旁边挪一点微调）
-        assert "offset" in params, f"{key} 应该保留 offset：{sorted(params)}"
+
+    # 「相对位移」对**纯坐标点击**没意义：它已经明确点了哪里（有「本次点击
+    # 坐标」那个框），再叠一个"相对位移"就是同一个数写两遍。
+    # 用户原话："点图形按钮（按坐标）要什么偏移啊?"
+    for key in ("coord_click", "shape_click"):
+        assert "offset" not in set(describe_overridable(game, key)), \
+            f"{key} 是纯坐标点击，不该有 offset"
+    # OCR 积木保留 offset —— 那是它的正经用途（识别到文字后往旁边挪）
+    assert "offset" in set(describe_overridable(game, "ocr_click"))
+    # 框选随机点也保留：它有区域，offset 是在区域基础上再微调
+    assert "offset" in set(describe_overridable(game, "region_random_click"))
 
     # 「限定区域」：纯坐标点击不该有（有确定 x/y 了），
     # 但「框选区域随机点」必须留着——那块的整个意义就是那个框
@@ -4689,17 +4698,9 @@ def test_click_coords_field_editable_and_pickable() -> None:
         patch = d.overrides_patch()
         assert patch["offset"] == [100 - base_x, 200 - base_y], patch
 
-        # **改「相对位移」也必须生效**（两边是同一个数，双向联动）。
-        # 以前只让坐标优先，改位移不生效，用户看着就是"改不了"。
-        d.spin_ovr_off_x.setValue(200)
-        d.spin_ovr_off_y.setValue(-50)
-        assert d.spin_ovr_x.value() == base_x + 200, "改位移时坐标要跟着变"
-        assert d.spin_ovr_y.value() == base_y - 50
-        assert d.overrides_patch()["offset"] == [200, -50]
-
-        # 反过来：改坐标时位移跟着变
-        d.spin_ovr_x.setValue(base_x - 30)
-        assert d.spin_ovr_off_x.value() == -30
+        # 坐标类积木只有这一个框（相对位移已按积木类型隐藏），
+        # 所以不存在"两个框改哪个"的困惑。
+        assert d.spin_ovr_x is not None
 
         # 有拾取方法
         assert hasattr(d, "_pick_click_point")
