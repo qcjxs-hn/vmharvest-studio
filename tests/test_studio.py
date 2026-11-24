@@ -4689,6 +4689,18 @@ def test_click_coords_field_editable_and_pickable() -> None:
         patch = d.overrides_patch()
         assert patch["offset"] == [100 - base_x, 200 - base_y], patch
 
+        # **改「相对位移」也必须生效**（两边是同一个数，双向联动）。
+        # 以前只让坐标优先，改位移不生效，用户看着就是"改不了"。
+        d.spin_ovr_off_x.setValue(200)
+        d.spin_ovr_off_y.setValue(-50)
+        assert d.spin_ovr_x.value() == base_x + 200, "改位移时坐标要跟着变"
+        assert d.spin_ovr_y.value() == base_y - 50
+        assert d.overrides_patch()["offset"] == [200, -50]
+
+        # 反过来：改坐标时位移跟着变
+        d.spin_ovr_x.setValue(base_x - 30)
+        assert d.spin_ovr_off_x.value() == -30
+
         # 有拾取方法
         assert hasattr(d, "_pick_click_point")
     finally:
