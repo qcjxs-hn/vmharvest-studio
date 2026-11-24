@@ -1000,6 +1000,14 @@ class GamePage(QWidget):
         text = QLabel(rule.summary())
         text.setWordWrap(True)
         line.addWidget(text, 1)
+        # 和弹窗处理那几行一样：只有上移/下移/移除时配错一条就得删掉重加。
+        edit = QPushButton("编辑")
+        edit.setObjectName("Ghost")
+        edit.setFixedHeight(26)
+        edit.setMinimumWidth(52)
+        edit.setToolTip("改这条规则：触发条件、阈值和动作")
+        edit.clicked.connect(lambda _c=False, i=index: self._edit_rule(i))
+        line.addWidget(edit)
         up = QPushButton("上移")
         up.setObjectName("Ghost")
         up.setFixedHeight(26)
@@ -1021,6 +1029,109 @@ class GamePage(QWidget):
         line.addWidget(btn)
         row.setStyleSheet("background: rgba(255,255,255,0.04); border-radius: 8px;")
         return row
+
+    def _edit_rule(self, index: int) -> None:
+        """改一条突发失败规则。
+
+        和弹窗处理一样，以前这行只有上移/下移/移除——阈值写错（比如
+        「连续 2 步」想改成 3 步）就得整条删掉重加。
+        """
+        game = self.current
+        if game is None or game.failure is None:
+            return
+        rules = game.failure.rules
+        if not (0 <= index < len(rules)):
+            return
+        rule = rules[index]
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"编辑失败规则 {index + 1}")
+        dialog.setMinimumWidth(480)
+        form = QFormLayout(dialog)
+
+        f_when = SafeComboBox()
+        for key in FAILURE_TRIGGERS:
+            f_when.addItem(FAILURE_TRIGGER_LABELS[key], key)
+        f_when.setCurrentIndex(max(0, f_when.findData(rule.when)))
+
+        f_text = QLineEdit(rule.text)
+        f_text.setPlaceholderText("要认的文字，如「连接失败」「服务器维护」")
+        f_count = SafeSpinBox()
+        f_count.setRange(1, 50)
+        f_count.setValue(max(1, int(rule.count)))
+        f_count.setSuffix(" 步")
+        f_frames = SafeSpinBox()
+        f_frames.setRange(2, 60)
+        f_frames.setValue(max(2, int(rule.frames)))
+        f_frames.setSuffix(" 张")
+
+        f_action = SafeComboBox()
+        for key in FAILURE_ACTIONS:
+            f_action.addItem(FAILURE_ACTION_LABELS[key], key)
+        f_action.setCurrentIndex(max(0, f_action.findData(rule.action)))
+        f_seconds = SafeSpinBox()
+        f_seconds.setRange(1, 600)
+        f_seconds.setValue(max(1, int(rule.seconds)))
+        f_seconds.setSuffix(" 秒")
+        f_rounds = SafeSpinBox()
+        f_rounds.setRange(1, 20)
+        f_rounds.setValue(max(1, int(rule.rounds)))
+        f_rounds.setSuffix(" 轮")
+
+        form.addRow("当出现", f_when)
+        form.addRow("要认的文字", _ocr_text_cell(self, f_text))
+        form.addRow("连续几步失败", f_count)
+        form.addRow("连拍几张一样", f_frames)
+        form.addRow("就执行", f_action)
+        form.addRow("等多久", f_seconds)
+        form.addRow("最多重来", f_rounds)
+
+        def sync_rows() -> None:
+            """只显示当前「当」和「就」用得上的那几行。"""
+            when = f_when.currentData()
+            action = f_action.currentData()
+            for widget, visible in (
+                    (f_text, when == "text"),
+                    (f_count, when == "fail_streak"),
+                    (f_frames, when == "frozen"),
+                    (f_seconds, action == "wait"),
+                    (f_rounds, action == "relaunch")):
+                widget.setVisible(visible)
+                # QFormLayout 里隐藏控件后标签还占着行，一并藏
+                label = form.labelForField(widget) if form.labelForField(widget) else None
+                if label is not None:
+                    label.setVisible(visible)
+
+        f_when.currentIndexChanged.connect(lambda _i: sync_rows())
+        f_action.currentIndexChanged.connect(lambda _i: sync_rows())
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("保存")
+        buttons.button(QDialogButtonBox.Ok).setObjectName("Primary")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        sync_rows()
+        if dialog.exec() != QDialog.Accepted:
+            return
+
+        when = str(f_when.currentData() or "text")
+        action = str(f_action.currentData() or "stop")
+        if when == "text" and not f_text.text().strip():
+            self.notify.emit("「要认的文字」不能为空，规则没改", "warn")
+            return
+        rule.when = when
+        rule.action = action
+        rule.text = f_text.text().strip()
+        rule.count = int(f_count.value())
+        rule.frames = int(f_frames.value())
+        rule.seconds = float(f_seconds.value())
+        rule.rounds = int(f_rounds.value())
+        game.updated = now_iso()
+        self._rebuild_rules()
+        self.changed.emit()
+        self.notify.emit(f"已更新失败规则 {index + 1}：{rule.summary()}", "ok")
 
     def _ensure_failure(self) -> FailureSetting:
         game = self.current

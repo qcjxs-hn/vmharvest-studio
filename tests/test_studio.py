@@ -4854,6 +4854,46 @@ def test_dismiss_rule_can_have_region() -> None:
     assert plain == {"match": {"by": "ocr", "text": "公告"}, "press": "esc"}
 
 
+def test_failure_rule_editable() -> None:
+    """失败规则要能编辑（和弹窗处理那几行一样）。
+
+    以前这行只有上移/下移/移除——阈值写错（「连续 2 步」想改成 4 步）
+    就得整条删掉重加。要能从界面改：when / action / 文字 / 步数 / 张数 /
+    秒数 / 轮数。
+    """
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    from studio.model import FailureRule, FailureSetting, Game
+    from studio.page_games import GamePage
+
+    game = Game(name="t", key="t")
+    game.failure = FailureSetting(rules=[
+        FailureRule(when="text", text="重新连接", action="relaunch", rounds=1),
+        FailureRule(when="fail_streak", count=2, action="relaunch", rounds=1),
+    ])
+    page = GamePage()
+    page.games = [game]
+    page.current = game
+    assert hasattr(page, "_edit_rule"), "失败规则缺编辑入口"
+
+    # 直接改数据再重建，确认行能渲染（真正的编辑走对话框，见手工实测）
+    page._rebuild_rules()
+    assert len(game.failure.rules) == 2
+
+    # 每条规则的字段各归各位
+    rule = game.failure.rules[1]
+    rule.count = 4
+    data = rule.as_dict()
+    assert data["when"] == "fail_streak"
+    assert data["count"] == 4
+    assert data["action"] == "relaunch"
+    assert data["rounds"] == 1
+    # 和 when 无关的字段不该被写出去
+    assert "text" not in data
+    assert "frames" not in data
+
+
 def test_flow_page_has_both_views() -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
