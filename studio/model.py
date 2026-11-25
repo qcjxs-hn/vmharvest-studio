@@ -1750,6 +1750,149 @@ class Game:
             "labels": labels,
         }
 
+    def rescale(self, new_width: int, new_height: int) -> int:
+        """把整个游戏的所有坐标按比例换算到新分辨率。返回换算了多少处。
+
+        **用户改分辨率时自动调用**——窗口从 1370×771 变成 1280×720，
+        键位、积木里的坐标、流程项的区域和位移全都要跟着变，
+        否则坐标全部超界，引擎直接拒绝加载整份脚本。
+
+        为什么按比例就够准：游戏画面是**等比拉伸铺满窗口**渲染的
+        （不是加黑边letterbox），所以画面里相对位置 u = x/宽 不变，
+        缩放后 x' = u × 新宽 与真实位置无误差——不存在"越靠边误差越大"。
+
+        要处理六处（都是``flow.json``里会出现的坐标）：
+
+        1. 键位 ``keys[].x/y``（只处理 ``kind=coords``）
+        2. ``coord_keys``
+        3. 积木步骤的 ``match.x/y`` 和 ``match.region``（含嵌套分支）
+        4. 流程项 ``overrides`` 的 ``region`` / ``crop`` / ``offset``
+        5. ``dismiss`` 弹窗规则的限定区域
+        6. ``launch.window_size``
+
+        ``offset`` 是**位移量**不是绝对坐标，只缩放、不夹到画面边界
+        （往左挪 100 像素，缩放后还是往左挪，不能变成 0）。
+        """
+        old_w = int(self.width or 0)
+        old_h = int(self.height or 0)
+        new_w = int(new_width or 0)
+        new_h = int(new_height or 0)
+        if old_w <= 0 or old_h <= 0 or new_w <= 0 or new_h <= 0:
+            return 0
+        if (old_w, old_h) == (new_w, new_h):
+            return 0
+        sx = new_w / old_w
+        sy = new_h / old_h
+
+        def point(x, y) -> tuple[int, int]:
+            """绝对坐标：缩放后夹在画面内（引擎要求 < 宽/高）。"""
+            nx = min(max(0, round(int(x) * sx)), new_w - 1)
+            ny = min(max(0, round(int(y) * sy)), new_h - 1)
+            return nx, ny
+
+        def rect(value):
+            """[左,上,右,下]：缩放后保证左<右、上<下，否则引擎解析报错。"""
+            if not isinstance(value, (list, tuple)) or len(value) != 4:
+                return value
+            left, top = point(value[0], value[1])
+            right, bottom = point(value[2], value[3])
+            if right <= left:
+                right = min(new_w, left + 1)
+            if bottom <= top:
+                bottom = min(new_h, top + 1)
+            return [left, top, right, bottom]
+
+        def delta(value):
+            """位移量 [dx,dy]：只缩放，不夹边界。"""
+            if not isinstance(value, (list, tuple)) or len(value) != 2:
+                return value
+            return [round(value[0] * sx), round(value[1] * sy)]
+
+        def fix_match(match) -> bool:
+            if not isinstance(match, dict):
+                return False
+            touched = False
+            if match.get("by") == "coords" and "x" in match and "y" in match:
+                match["x"], match["y"] = point(match["x"], match["y"])
+                touched = True
+            if match.get("region"):
+                match["region"] = rect(match["region"])
+                touched = True
+            return touched
+
+        def fix_steps(steps) -> int:
+            """处理 Step 对象列表（积木里存的是 Step，不是 dict）。"""
+            count = 0
+            for step in steps or []:
+                match = getattr(step, "match", None)
+                if match is not None:
+                    touched = False
+                    if match.by == "coords" and match.x is not None and match.y is not None:
+                        match.x, match.y = point(match.x, match.y)
+                        touched = True
+                    if match.region:
+                        match.region = rect(match.region)
+                        touched = True
+                    if touched:
+                        count += 1
+                # 分支可以嵌套
+                count += fix_steps(getattr(step, "then_steps", None))
+                count += fix_steps(getattr(step, "else_steps", None))
+            return count
+
+        self.width, self.height = new_w, new_h
+        changed = 0
+
+        # 1) 键位
+        for binding in self.keys:
+            if binding.kind != "coords":
+                continue
+            binding.x, binding.y = point(binding.x, binding.y)
+            changed += 1
+
+        # 2) coord_keys
+        for name, value in list(self.coord_keys.items()):
+            if isinstance(value, (list, tuple)) and len(value) == 2:
+                self.coord_keys[name] = list(point(value[0], value[1]))
+                changed += 1
+
+        # 3) 积木步骤
+        for block in self.blocks:
+            changed += fix_steps(block.steps)
+
+        # 4) 流程项 overrides
+        for flow in self.flows:
+            for item in flow.items:
+                ovr = item.get("overrides")
+                if not isinstance(ovr, dict):
+                    continue
+                if ovr.get("region"):
+                    ovr["region"] = rect(ovr["region"])
+                    changed += 1
+                if ovr.get("crop"):
+                    ovr["crop"] = rect(ovr["crop"])
+                    changed += 1
+                if isinstance(ovr.get("offset"), (list, tuple)):
+                    ovr["offset"] = delta(ovr["offset"])
+                    changed += 1
+
+        # 5) 弹窗规则里的限定区域（game.dismiss 里每条 match 的 region）
+        for entry in self.dismiss:
+            if not isinstance(entry, dict):
+                continue
+            inner = entry.get("match")
+            if fix_match(inner):
+                changed += 1
+            elif fix_match(entry):
+                changed += 1
+
+        # 6) launch.window_size 跟着改，别让 exe 又把窗口拉回旧尺寸
+        launch = getattr(self, "launch", None)
+        if launch is not None and launch.window_size is not None:
+            launch.window_size = (new_w, new_h)
+
+        return changed
+
     def keymap_coords(self) -> dict[str, list[int]]:
         """写进 flow.json 的 ``keymap``：键位名 → 坐标。
 

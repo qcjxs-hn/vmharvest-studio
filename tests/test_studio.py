@@ -5249,6 +5249,77 @@ def test_region_picker_hint_shows_window_size() -> None:
     picker.deleteLater()
 
 
+def test_game_rescale_scales_every_coordinate_site() -> None:
+    """改分辨率时，``flow.json`` 里出现的**每一处**坐标都要跟着按比例变。
+
+    游戏画面是等比拉伸铺满窗口的，所以 x' = x × 新宽/旧宽 就是精确值。
+    漏掉任何一处（比如弹窗规则的限定区域、流程项的位移）都会让引擎报
+    「坐标超出 WxH」把整份脚本拒掉，所以这里逐个位置盯住。
+    """
+    from studio.model import Block, Flow, Game, KeyBinding, Match, Step
+
+    game = Game(key="g", width=1000, height=500)
+    game.coord_keys["bag"] = [500, 250]
+    game.keys.append(KeyBinding(action="bag", kind="coords", x=900, y=400))
+    game.keys.append(KeyBinding(action="kb", kind="key", x=111, y=222))
+
+    step = Step(action="tap", match=Match(by="coords", x=100, y=50,
+                                          region=[100, 50, 300, 150]))
+    block = Block(key="pick", steps=[step])
+    game.blocks.append(block)
+    game.dismiss.append({"text": "广告", "match": {"by": "ocr", "text": "广告",
+                                                   "region": [0, 0, 500, 250]}})
+    flow = Flow(key="main")
+    game.flows.append(flow)
+    flow.items.append({"block": block.key,
+                       "overrides": {"region": [10, 10, 110, 110],
+                                     "offset": [-100, -50]}})
+    game.launch.window_size = (1000, 500)
+
+    changed = game.rescale(2000, 1000)   # 整两倍
+    assert changed > 0
+    assert (game.width, game.height) == (2000, 1000)
+
+    assert game.coord_keys["bag"] == [1000, 500]
+    coords = {k.action: (k.x, k.y) for k in game.keys}
+    assert coords["bag"] == (1800, 800)
+    assert coords["kb"] == (111, 222), "键盘键的兜底坐标不是坐标型，不该动"
+    assert (step.match.x, step.match.y) == (200, 100)
+    assert step.match.region == [200, 100, 600, 300]
+    assert game.dismiss[0]["match"]["region"] == [0, 0, 1000, 500]
+    ovr = flow.items[-1]["overrides"]
+    assert ovr["region"] == [20, 20, 220, 220]
+    assert ovr["offset"] == [-200, -100], "位移量只缩放，不能夹到画面边界"
+    assert game.launch.window_size == (2000, 1000)
+
+    # 再调一次同分辨率：什么也不做
+    assert game.rescale(2000, 1000) == 0
+    assert game.coord_keys["bag"] == [1000, 500]
+
+
+def test_game_rescale_clamps_out_of_screen() -> None:
+    """缩放到更小的分辨率时，超出画面的坐标夹到边上，区域不许翻转。"""
+    from studio.model import Block, Game, Match, Step
+
+    game = Game(key="g", width=1000, height=500)
+    game.coord_keys["far"] = [999, 499]
+    step = Step(action="tap", match=Match(by="coords", x=999, y=499,
+                                          region=[990, 490, 1000, 500]))
+    game.blocks.append(Block(key="b", steps=[step]))
+    game.dismiss.append({"text": "x", "match": {"by": "ocr", "text": "x",
+                                                "region": [900, 400, 1000, 500]}})
+
+    game.rescale(100, 50)
+    assert game.coord_keys["far"] == [99, 49]
+    assert (step.match.x, step.match.y) == (99, 49)
+    left, top, right, bottom = step.match.region
+    assert left < right and top < bottom, "区域不能因缩放翻转"
+    assert right <= 100 and bottom <= 50
+    d = game.dismiss[0]["match"]["region"]
+    assert d[0] < d[2] and d[1] < d[3]
+    assert d[2] <= 100 and d[3] <= 50
+
+
 def test_region_picker_paints_without_touching_children() -> None:
     """``paintEvent`` 里绝不能动子控件，也不能拿 None 的图去画。
 

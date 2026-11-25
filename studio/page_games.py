@@ -1444,8 +1444,40 @@ class GamePage(QWidget):
                 game.key = new_key
         game.package = self.f_package.text().strip()
         game.activity = self.f_activity.text().strip()
-        game.width = self.f_w.value()
-        game.height = self.f_h.value()
+        # 分辨率变了 → **所有坐标跟着按比例换算**。
+        # 不换算的话键位/积木/区域全部超界，引擎会拒绝加载整份脚本。
+        new_w, new_h = self.f_w.value(), self.f_h.value()
+        if (new_w, new_h) != (game.width, game.height):
+            old = (game.width, game.height)
+            answer = QMessageBox.question(
+                self, "分辨率变了，要换算坐标吗",
+                f"分辨率 {old[0]}×{old[1]} → {new_w}×{new_h}。\n\n"
+                "游戏里所有坐标（键位、积木里的点、流程里的区域）都会按比例\n"
+                f"换算一遍（x×{new_w / max(1, old[0]):.3f}、"
+                f"y×{new_h / max(1, old[1]):.3f}）。\n\n"
+                "游戏的画面是等比拉伸铺满窗口的，所以缩放后位置就是准的，\n"
+                "不用重新拾取。只有一种情况要复查：新分辨率让画面里\n"
+                "某个按钮被挡出屏幕（超出画面边界的那处会被夹到边上）。",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+            if answer == QMessageBox.Yes:
+                count = game.rescale(new_w, new_h)
+                game.updated = now_iso()
+                # 只刷新"受影响的显示"（键位预览、校验），不整个重建界面——
+                # 重建会把用户正在填的表单洗掉。
+                self._refresh_launch_hint()
+                self._rebuild_dismiss()
+                self._rebuild_rules()
+                self._refresh_stats()
+                self.notify.emit(
+                    f"分辨率改成 {new_w}×{new_h}，已换算 {count} 处坐标", "ok")
+                self.changed.emit()
+            else:
+                game.width, game.height = new_w, new_h
+                game.updated = now_iso()
+                self.notify.emit(
+                    f"分辨率改成 {new_w}×{new_h}（**没有换算坐标**，"
+                    "超界的坐标会让引擎拒绝加载）", "warn")
+                self.changed.emit()
         game.icon = self.f_icon.text().strip() or "🎮"
         game.accent = self.f_accent.currentData() or "#5B8DEF"
         game.emulator = self.f_emulator.currentData() or "mumu"
