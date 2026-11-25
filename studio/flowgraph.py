@@ -202,6 +202,36 @@ class FlowGraphView(QWidget):
                 return False
         return True
 
+    def is_isolated_block(self, item_id: str) -> bool:
+        """流程里的这块积木是不是**掉线了**（入点和出点都没线）。
+
+        和 ``_is_isolated`` 的区别是"在哪"：
+
+        * ``_is_isolated`` 只看连线，游离积木也算；
+        * 这里问的是"它还在流程里、但已经没有任何连线"——也就是用户
+          说的"删了线之后留在流程列表里的那一块"。它在列表里、
+          有编号，但**不会被执行**（``run_order()`` 从没有上游的那块
+          开始顺着连线走，走不到它）。
+
+        这个状态以前是隐形的：用户删完线，看着列表里还在、以为还会跑。
+        """
+        if self.flow is None or item_id not in {
+                str(i.get("id") or "") for i in self.flow.items}:
+            return False
+        return self._is_isolated(item_id)
+
+    def unattached_ids(self) -> list[str]:
+        """流程里**掉线**的那几块（入点出点都没连），按流程顺序。
+
+        它们虽然在 ``items`` 里，但 ``run_order()`` 走不到，导出时会被
+        「按 run_order 写」的逻辑跳过——界面必须把这个事实说出来，
+        否则用户以为改了、其实推出去的脚本里根本没有它。
+        """
+        if self.flow is None:
+            return []
+        return [str(i.get("id") or "") for i in self.flow.items
+                if self.is_isolated_block(str(i.get("id") or ""))]
+
     def _all_nodes(self) -> list[dict]:
         return self._items() + self._notes() + self._floating()
 
@@ -1289,6 +1319,22 @@ class FlowGraphView(QWidget):
         painter.setBrush(Qt.NoBrush)
         painter.setPen(Qt.NoPen)
 
+        # 掉线的积木：还在 ``items`` 里（所以有编号、在列表里），但入点出点
+        # 都没线 → run_order 走不到它，导出时会被跳过，**不会执行**。
+        # 用户删完线以后最容易忽略这个状态，必须在节点上直接说清楚。
+        if self.is_isolated_block(item_id):
+            painter.setPen(QPen(QColor("#F59E0B"), 1.6, Qt.DashLine))
+            painter.setBrush(QBrush(QColor("#2A1F10")))
+            tag = QRectF(rect.right() - 74, rect.top() + 8, 64, 18)
+            painter.drawRoundedRect(tag, 9, 9)
+            painter.setPen(QColor("#F59E0B"))
+            font.setPixelSize(10)
+            font.setBold(True)
+            painter.setFont(font)
+            painter.drawText(tag, Qt.AlignCenter, "不会运行")
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(Qt.NoBrush)
+
         # 出边接点：分支节点画两个（右侧 命中/未命中），普通节点画一个（底部）
         branch = self._branch_of(item_id)
         if branch is not None:
@@ -2325,6 +2371,16 @@ class FlowGraphView(QWidget):
                 menu.addAction("重命名…", lambda: self._ask_rename(self.selection[0]))
                 label = "启用" if item.get("disabled") else "停用"
                 menu.addAction(label, self.toggle_disabled)
+                # 掉线的积木（删过线）：它在列表里但不会执行，先把它说清楚，
+                # 再给一个"接回去"的入口——不然用户只能猜为什么没生效。
+                if self.is_isolated_block(self.selection[0]):
+                    warn = menu.addAction("⚠ 这块没连线，不会执行")
+                    warn.setEnabled(False)
+                    _ids = [str(i.get("id") or "") for i in self._items()]
+                    _idx = _ids.index(self.selection[0]) if self.selection[0] in _ids else -1
+                    if _idx > 0:
+                        menu.addAction("接到上一块后面",
+                                       lambda: self.restore_link(self.selection[0]))
                 # 这个节点和它上一项之间**没有线**（被删过 / 从没连过）：
                 # 给个显眼的入口。线删掉之后右键也点不到它，只能在节点上恢复。
                 _ids = [str(i.get("id") or "") for i in self._items()]

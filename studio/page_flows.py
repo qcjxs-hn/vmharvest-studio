@@ -284,6 +284,19 @@ class FlowPage(QWidget):
         self.flow_desc.setText(flow.description or "（没有描述）")
         count = len([i for i in flow.items if i.get("kind", "block") == "block"])
         self.pill_count.setText(f"{count} 块积木")
+        # 「删线只删线」的后果要明说：节点还留在列表里，但走不到的不会执行、
+        # 也不会导出。不说的话用户以为改了、其实推出去的脚本里没有它。
+        stuck = len(flow.unreachable_ids())
+        if stuck:
+            self.pill_count.setText(f"{count} 块积木 · {stuck} 块掉线")
+            self.pill_count.setToolTip(
+                f"有 {stuck} 块积木没有连线（入点出点都空着），"
+                "它们不会执行、也不会写进 flow.json。\n"
+                "在图视图里右键那块积木，可以「接到上一块后面」。")
+            self.pill_count.set_color("#F59E0B")
+        else:
+            self.pill_count.setToolTip("流程里一共有多少块积木")
+            self.pill_count.set_color("#7B61FF")
         shots = self.game.shots_of_flow(flow)
         self.pill_shots.setText(f"{len(shots)} 张图")
         self.pill_shots.set_color("#22C55E" if shots else "#F59E0B")

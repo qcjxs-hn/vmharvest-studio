@@ -1173,10 +1173,17 @@ class FlowItemDialog(QDialog):
                 cur_text = step.match.text
                 cur_region = _rect_text(step.match.region)
                 break
+        # 坐标型积木如果带 region（「框选区域随机点」），这里也要能改——
+        # 不然流程项里只能改"点哪"，改不了"随机范围有多大"，
+        # 而范围大小恰恰是那块积木唯一需要调的东西。
+        cur_coords_region = ""
+        if cur_match is not None and cur_match.region:
+            cur_coords_region = _rect_text(cur_match.region)
         self.edit_ovr_text.setPlaceholderText(
             f"留空 = 用积木默认「{cur_text}」" if cur_text else "留空 = 不覆盖")
         self.edit_ovr_region.setPlaceholderText(
-            f"左,上,右,下 —— 留空 = 用积木默认{(' ' + cur_region) if cur_region else ''}")
+            f"左,上,右,下 —— 留空 = 用积木默认"
+            f"{(' ' + (cur_region or cur_coords_region)) if (cur_region or cur_coords_region) else ''}")
         self.edit_ovr_score.setPlaceholderText("0~1 —— 留空 = 用积木默认")
         self.edit_ovr_timeout.setPlaceholderText("秒 —— 留空 = 用积木默认")
 

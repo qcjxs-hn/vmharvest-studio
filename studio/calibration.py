@@ -574,3 +574,30 @@ def report(anchors: list[Anchor], old_size, new_size) -> str:
     if model.note:
         lines.append("  " + model.note)
     return "\n".join(lines)
+
+
+def reuse_saved(anchors: list[Anchor], old_size, new_size) -> Affine | None:
+    """把**存下来的锚点**直接套到这一对新尺寸上，没有任何交互。
+
+    用户标定过一次之后，锚点记的就是"这个按钮在旧画面和新画面各在哪"。
+    下次再改分辨率，只要解得出、解出来还站得住，就直接用，不用重新点。
+
+    什么时候**不许**复用（返回 ``None``，让调用方退回真标定或纯比例）：
+
+    * 带旧坐标的锚点不足 3 个——那就退化成纯比例了，不如老实走比例；
+    * 解出来的仍然是纯比例（锚点共线等）；
+    * 残差超过阈值——说明画面不是整体动的，这条公式会把按钮点歪。
+
+    **宁可让用户再点一次，也不要拿站不住的公式冒充实测。**
+    """
+    usable = [a for a in anchors if a.text and a.has_old]
+    if len(usable) < MIN_AFFINE_ANCHORS:
+        return None
+    o = (int(old_size[0]), int(old_size[1]))
+    n = (int(new_size[0]), int(new_size[1]))
+    if o == n:
+        return None
+    model = calibrate(usable, o, n)
+    if not model.is_usable() or model.solved_with == 0:
+        return None
+    return model

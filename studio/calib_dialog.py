@@ -32,7 +32,7 @@ class CalibrationDialog(QDialog):
         self.game = game
         self.old_size = (int(old_size[0]), int(old_size[1]))
         self.new_size = (int(new_size[0]), int(new_size[1]))
-        self.anchors = list(anchors)
+        self.anchors = list(anchors) or list(getattr(game, "calibration", []) or [])
         self._on_pick = on_pick
         self.chosen = None                     # 对话框"应用"时写入
 
@@ -56,6 +56,15 @@ class CalibrationDialog(QDialog):
         hint.setObjectName("Muted")
         hint.setWordWrap(True)
         box.addWidget(hint)
+
+        if self.anchors:
+            replay = QLabel(
+                f"下面这 {len(self.anchors)} 个锚点是上次标定存下来的，"
+                "已经直接算过了——尺寸没变就不用重新点。\n"
+                "尺寸变了的话，删掉重加（旧坐标要按新画面重新点）。")
+            replay.setObjectName("Dim")
+            replay.setWordWrap(True)
+            box.addWidget(replay)
 
         self.table = QTableWidget(0, 4, self)
         self.table.setHorizontalHeaderLabels(["按钮上的字", "旧位置", "新位置", ""])
@@ -231,6 +240,13 @@ class CalibrationDialog(QDialog):
     def accepted_model(self):
         return self.chosen[1] if self.chosen else None
 
+    def save_anchors(self) -> int:
+        """把锚点写回游戏配置，下次改分辨率直接复用。返回存了几个。"""
+        if self.game is None:
+            return 0
+        self.game.calibration = list(self.anchors)
+        return len(self.anchors)
+
 
 def open_calibration(parent: QWidget, game, old_size: tuple[int, int],
                      new_size: tuple[int, int]):
@@ -259,4 +275,5 @@ def open_calibration(parent: QWidget, game, old_size: tuple[int, int],
                                _on_pick, parent)
     if dialog.exec() != QDialog.Accepted:
         return None
+    dialog.save_anchors()
     return dialog.accepted_model()

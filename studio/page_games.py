@@ -1599,7 +1599,8 @@ class GamePage(QWidget):
             "   · 游戏在这个分辨率下**重新排版**了（按钮位置不是等比缩的）\n"
             "   · 改完发现某个按钮就是点不中\n\n"
             "标定 = 在游戏里点几个按钮，让 studio 量出真实的缩放/平移，\n"
-            "并报出「误差多少像素」。不标定就直接按比例。")
+            "并报出「误差多少像素」。标定过的锚点会存进游戏配置，"
+            "下次改分辨率直接复用。")
         btn_prop = box.addButton("是，按比例换算", QMessageBox.YesRole)
         btn_cal = box.addButton("先标定…", QMessageBox.ActionRole)
         btn_no = box.addButton("不换算", QMessageBox.NoRole)
@@ -1642,7 +1643,20 @@ class GamePage(QWidget):
 
     def _run_calibration(self, game: Game, old: tuple[int, int],
                          new: tuple[int, int]):
-        """打开标定框，返回换算函数；用户取消/截不到图返回 ``None``。"""
+        """打开标定框，返回换算函数；用户取消/截不到图返回 ``None``。
+
+        **先看有没有存下来的锚点**：标定过一次之后，锚点说的就是
+        "这个按钮在旧画面和新画面各在哪"，只要这次的分辨率对得上，
+        直接复用、不用再点一遍。复用失败（锚点不够、残差太大）才弹框。
+        """
+        saved = list(getattr(game, "calibration", []) or [])
+        if saved:
+            from .calibration import reuse_saved
+            model = reuse_saved(saved, old, new)
+            if model is not None:
+                self.notify.emit(
+                    f"用上次标定存的 {len(saved)} 个锚点直接换算（{model.describe()}）", "ok")
+                return model
         try:
             from .calib_dialog import open_calibration
         except ImportError:

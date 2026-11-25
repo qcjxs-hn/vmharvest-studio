@@ -800,6 +800,17 @@ class Flow:
             node = nxt[0] if nxt else ""
         return order
 
+    def unreachable_ids(self) -> list[str]:
+        """在 ``items`` 里、但 ``run_order()`` 走不到的积木 id。
+
+        典型来源：把线删了。用户的原则是"删线只删线"——节点留在流程列表里
+        （所以还在 ``items``），但那一段从此**不执行**也不导出。
+        界面得把这件事说出来，不能让它在列表里安安静静待着、看起来像还在跑。
+        """
+        ran = {str(i.get("id") or "") for i in self.run_order()}
+        return [str(i.get("id") or "") for i in self.items
+                if str(i.get("id") or "") and str(i.get("id") or "") not in ran]
+
     def as_dict(self) -> dict[str, Any]:
         data = {"key": self.key, "label": self.label or self.key,
                 "description": self.description, "enabled": self.enabled,
@@ -1658,6 +1669,25 @@ def _int_or_zero(value: Any) -> int:
     return number if number > 0 else 0
 
 
+def _parse_calibration(raw: Any) -> list:
+    """读标定锚点。坏数据直接丢掉，不能让一个手改坏的 json 打不开工程。"""
+    from .calibration import Anchor
+
+    if not isinstance(raw, list):
+        return []
+    anchors = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        try:
+            anchor = Anchor.from_dict(item)
+        except (TypeError, ValueError):
+            continue
+        if anchor.text:
+            anchors.append(anchor)
+    return anchors
+
+
 @dataclass
 class Game:
     """一个游戏的完整配置。"""
@@ -1707,6 +1737,13 @@ class Game:
     failure: "FailureSetting | None" = field(default_factory=FailureSetting)
     #: 启动方式（按游戏记一份，推 launch.json 热更；**不写进 flow.json**）
     launch: "LaunchSetting | None" = field(default_factory=LaunchSetting)
+    #: 坐标标定锚点（只在 studio 里用，**永不导出到 flow.json**）。
+    #:
+    #: 为什么要存：改分辨率时可以标定一次，测出真实的缩放/平移
+    #: （游戏重新排版时纯比例会偏）。锚点存下来，下次再改分辨率
+    #: 就不用重新点一遍，直接沿用——锚点说的是"这个按钮在旧画面和新画面
+    #: 各在哪"，只要两边分辨率对得上就一直有效。
+    calibration: list = field(default_factory=list)
     created: str = field(default_factory=now_iso)
     updated: str = field(default_factory=now_iso)
 
@@ -2210,6 +2247,7 @@ class Game:
             "speed": self.speed.as_dict() if self.speed is not None else None,
             "failure": self.failure.as_dict() if self.failure is not None else None,
             "launch": self.launch.as_dict() if self.launch is not None else None,
+            "calibration": [a.as_dict() for a in self.calibration],
             "created": self.created, "updated": self.updated,
         }
 
@@ -2250,6 +2288,7 @@ class Game:
                      if raw.get("failure") is not None else None),
             launch=(LaunchSetting.from_dict(raw["launch"])
                     if raw.get("launch") is not None else None),
+            calibration=_parse_calibration(raw.get("calibration")),
             created=str(raw.get("created") or now_iso()),
             updated=str(raw.get("updated") or now_iso()),
         )
