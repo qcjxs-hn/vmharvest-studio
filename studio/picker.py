@@ -612,8 +612,7 @@ def pick_region(game_width: int, game_height: int,
                 window_title: str = "",
                 delay_ms: int = 320,
                 point_mode: bool = False,
-                allow_launcher: bool = False,
-                with_capture: bool = False):
+                allow_launcher: bool = False):
     """隐藏本窗口 → 截游戏窗口客户区 → 弹拾取器 → 返回游戏坐标。
 
     ``window_title`` 用来定位游戏窗口；找不到就退回截整个屏幕。
@@ -662,12 +661,7 @@ def pick_region(game_width: int, game_height: int,
         # 就是拿到 NULL 的窗口对象）。几何在构造函数里已经设好。
         if not picker.exec():
             return None
-        picked = picker.point() if point_mode else picker.region()
-        if with_capture and picked is not None:
-            # 把这次截图的尺寸带出去：窗口不一定是脚本声明的分辨率，
-            # 点是按比例换算过的，调用方得能把这件事告诉用户。
-            return picked, (capture.shot_width, capture.shot_height)
-        return picked
+        return picker.point() if point_mode else picker.region()
     finally:
         if picker is not None:
             picker.deleteLater()
@@ -699,6 +693,58 @@ class PickSnapshot:
         self.image = image
         self.shot_region = shot_region
         self.game_key = game_key
+
+
+def pick_region_at_window_size(game_width: int, game_height: int,
+                               hide_widget: QWidget | None = None,
+                               window_title: str = "",
+                               delay_ms: int = 320,
+                               point_mode: bool = False):
+    """框选/取点，**按窗口真实尺寸**，返回 ``(结果, (真实宽, 真实高))``。
+
+    用户的原则："拾取应该跟现有分辨率"。拾取是从真实窗口上取的，
+    拿脚本里声明的分辨率去缩它，等于凭空改动用户框的位置。
+
+    调用方拿真实尺寸去对齐 ``game.width/height``。
+    """
+    from PySide6.QtCore import QEventLoop
+
+    app = QGuiApplication.instance()
+    if app is None:
+        return None, ()
+
+    was_visible = hide_widget.isVisible() if hide_widget is not None else False
+    was_enabled = hide_widget.isEnabled() if hide_widget is not None else True
+    if hide_widget is not None:
+        hide_widget.hide()
+        app.processEvents()
+
+    picker: RegionPicker | None = None
+    try:
+        capture = _capture_blocking(game_width, game_height, window_title,
+                                    max(0, delay_ms))
+        if not isinstance(capture, Capture):
+            return None, ()
+        size = (capture.shot_width, capture.shot_height)
+        # 换算目标 = 截图实际尺寸 → 1:1，不做任何缩放
+        capture.game_width = capture.shot_width
+        capture.game_height = capture.shot_height
+        picker = RegionPicker(capture, None, point_mode=point_mode)
+        if not picker.exec():
+            return None, size
+        picked = picker.point() if point_mode else picker.region()
+        return picked, size
+    finally:
+        if picker is not None:
+            picker.deleteLater()
+        if hide_widget is not None and was_visible:
+            try:
+                if _alive(hide_widget):
+                    hide_widget.show()
+                    if was_enabled and not hide_widget.isEnabled():
+                        hide_widget.setEnabled(True)
+            except RuntimeError:
+                pass
 
 
 def pick_region_with_image(game_width: int, game_height: int,
@@ -751,22 +797,41 @@ def pick_point(game_width: int, game_height: int,
 def pick_point_detail(game_width: int, game_height: int,
                       window_title: str = "",
                       delay_ms: int = 320):
-    """同 ``pick_point``，但连**这次截图的窗口尺寸**一起返回。
+    """截图 → 在图上**点一下** → 返回 ``((x, y), (真实宽, 真实高))``。
 
-    返回 ``((x, y), (shot_w, shot_h))`` 或 ``None``。
+    **按窗口真实尺寸取点，不做任何缩放**（用户："拾取应该跟现有分辨率"）。
+    拾取是从真实窗口上取的，拿脚本里声明的分辨率去缩它，等于凭空改动了
+    用户点的位置——看着拾取很准，跑起来却偏。
 
-    为什么需要尺寸：截图窗口不一定是脚本声明的分辨率（用户可能拖过窗口）。
-    点会按比例换算成游戏坐标——如果没告诉用户"窗口 1288×763，脚本声明
-    1370×771，已按比例换算"，用户会以为点哪就是哪，实际点了别处。
+    返回的真实尺寸交给调用方，用来把 ``game.width/height`` 对齐到真实窗口。
+    用户取消返回 ``None``。
     """
-    result = pick_region(game_width, game_height, hide_widget=None,
-                         window_title=window_title, delay_ms=delay_ms,
-                         point_mode=True, with_capture=True)
-    if isinstance(result, tuple) and len(result) == 2:
-        point, shot = result
-        if isinstance(point, tuple) and len(point) == 2:
-            return (int(point[0]), int(point[1])), tuple(shot or ())
-    return None
+    from PySide6.QtCore import QEventLoop
+
+    app = QGuiApplication.instance()
+    if app is None:
+        return None
+
+    picker = None
+    try:
+        capture = _capture_blocking(game_width, game_height, window_title,
+                                    max(0, delay_ms))
+        if not isinstance(capture, Capture):
+            return None
+        # 关键：把换算目标设成**截图的实际尺寸**，等于 1:1 不缩放
+        capture.game_width = capture.shot_width
+        capture.game_height = capture.shot_height
+        picker = RegionPicker(capture, None, point_mode=True)
+        if not picker.exec():
+            return None
+        point = picker.point()
+        if point is None:
+            return None
+        return ((int(point[0]), int(point[1])),
+                (capture.shot_width, capture.shot_height))
+    finally:
+        if picker is not None:
+            picker.deleteLater()
 
 
 def _capture_blocking(game_width: int, game_height: int,

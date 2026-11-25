@@ -1362,12 +1362,12 @@ class FlowItemDialog(QDialog):
     def _pick_click_point(self) -> None:
         """拾取「本次点击坐标」：截图 → 点一下 → 填好 X / Y。
 
-        和「相对位移」的拾取不同：那个要减去文字框中心算差值，
-        这个点哪就是哪，直接用。
+        **按窗口真实尺寸取点，不做缩放**（用户："拾取应该跟现有分辨率"）。
+        拾取是从真实窗口上取的，拿脚本里声明的分辨率去缩它，等于凭空改动了
+        用户点的位置——看着拾取很准，跑起来却偏。
 
-        **窗口尺寸和脚本声明不一致时必须说出来**：点会按比例换算
-        （截图 1288×763 → 脚本 1370×771），用户以为点哪就是哪，实际
-        存进去的是换算后的位置，跑起来就偏了。
+        拾完如果真实尺寸和脚本声明不一致，**直接把脚本分辨率改成真实的**，
+        让坐标系和窗口对齐，而不是每次都换算。
         """
         from .picker import _alive, pick_point_detail
 
@@ -1399,21 +1399,22 @@ class FlowItemDialog(QDialog):
         self.spin_ovr_x.setValue(int(point[0]))
         self.spin_ovr_y.setValue(int(point[1]))
 
-        declared_w = int(self.game.width)
-        declared_h = int(self.game.height)
-        if shot and len(shot) == 2 and (shot[0], shot[1]) != (declared_w, declared_h):
-            scale_x = declared_w / max(1, shot[0])
-            scale_y = declared_h / max(1, shot[1])
-            QMessageBox.information(
-                self, "窗口尺寸和脚本声明不一致",
-                f"截到的游戏窗口是 {shot[0]}×{shot[1]}，"
-                f"但脚本里写的是 {declared_w}×{declared_h}。\n\n"
-                f"你点的位置已按比例换算成脚本坐标 "
-                f"({point[0]}, {point[1]})——换算比例 "
-                f"x×{scale_x:.3f}、y×{scale_y:.3f}。\n\n"
-                "如果换算后的位置不对，把游戏窗口调到 "
-                f"{declared_w}×{declared_h} 再拾取一次；\n"
-                "或者把「游戏」页的分辨率改成当前实际窗口大小。")
+        # 真实窗口和脚本声明不一致 → 把脚本分辨率对齐到真实窗口。
+        # 不这么做的话，这条坐标在别的步骤、以及以后每次拾取时都要被换算，
+        # 到处是隐性偏差。
+        if shot and len(shot) == 2 and shot[0] > 0 and shot[1] > 0:
+            if (int(shot[0]), int(shot[1])) != (int(self.game.width), int(self.game.height)):
+                old = (int(self.game.width), int(self.game.height))
+                self.game.width, self.game.height = int(shot[0]), int(shot[1])
+                QMessageBox.information(
+                    self, "已按实际窗口尺寸取点",
+                    f"截到的游戏窗口是 {shot[0]}×{shot[1]}，"
+                    f"脚本里原来写的是 {old[0]}×{old[1]}。\n\n"
+                    f"这次拾取直接按真实窗口取的，点哪就是哪——"
+                    f"坐标 ({point[0]}, {point[1]}) 没有做任何缩放。\n\n"
+                    f"同时已把本游戏的分辨率改成 {shot[0]}×{shot[1]}，"
+                    "让脚本坐标系和真实窗口对齐。\n"
+                    "记得点右上角「保存」。")
 
     def _pick_offset_point(self) -> None:
         """点取「相对位移」：截一张游戏画面，让用户直接点要点的位置。
