@@ -132,8 +132,111 @@ def _split_slot_names(text: str) -> list[str]:
     return [raw]
 
 
+def _grab_for_anchors(page: QWidget, window_title: str):
+    """截一次游戏客户区，返回 ``(png 字节, 宽, 高)``；失败返回 ``None``。
+
+    为什么整轮只截一次：锚点的意义是「**同一帧**画面里的几个点」，
+    每题截一张的话，中间画面一变（动画、飘字）坐标就对不上了。
+    """
+    try:
+        from .dialogs import _image_to_png
+        from .picker import _capture_blocking, _alive
+    except ImportError:
+        return None
+    top = page.window() if page is not None else None
+    was_visible = top.isVisible() if top is not None else False
+    was_enabled = top.isEnabled() if top is not None else True
+    original_pos = None
+    try:
+        if top is not None and _alive(top):
+            original_pos = top.pos()
+            try:
+                from .dialogs import _pick_position
+                target = _pick_position(top, window_title or "")
+            except Exception:          # noqa: BLE001 —— 挪窗口只是体验，失败无所谓
+                target = None
+            if target is not None:
+                top.move(target)
+            top.hide()
+            from PySide6.QtWidgets import QApplication
+            QApplication.processEvents()
+        capture = _capture_blocking(0, 0, window_title or "", 320)
+        if capture is None:
+            return None
+        png = _image_to_png(capture.image)
+        if not png:
+            return None
+        return png, int(capture.shot_width), int(capture.shot_height)
+    finally:
+        if top is not None and _alive(top):
+            try:
+                if was_visible:
+                    top.show()
+                    top.raise_()
+                    if was_enabled and not top.isEnabled():
+                        top.setEnabled(True)
+                if original_pos is not None:
+                    top.move(original_pos)
+            except RuntimeError:
+                pass
+
+
+def _pick_anchor_on_png(png: bytes, width: int, height: int,
+                        caption: str, page: QWidget):
+    """在一张已截好的 PNG 上点一下，返回游戏坐标 ``(x, y)``；取消返回 ``None``。
+
+    用现成的 :class:`RegionPicker`（取点模式），只换掉它的图——
+    不重写"点一下 → 换算 → 返回"这一串，那边已经把截图失败、父窗口被销毁
+    这些坑踩过一遍了。
+    """
+    try:
+        from .picker import Capture, RegionPicker
+        from PySide6.QtCore import QPoint
+        from PySide6.QtGui import QImage
+    except ImportError:
+        return None
+    image = QImage.fromData(png, "PNG")
+    if image.isNull():
+        return None
+    capture = Capture(image=image, origin=QPoint(0, 0),
+                      shot_width=width, shot_height=height,
+                      game_width=width, game_height=height)
+    picker = RegionPicker(capture, None, point_mode=True)
+    picker.setWindowTitle(caption)
+    try:
+        if not picker.exec():
+            return None
+        point = picker.point()
+    finally:
+        picker.deleteLater()
+    if not point or len(point) != 2:
+        return None
+    return int(point[0]), int(point[1])
+
+
+def _calibrate_steps(steps, model, new_w: int, new_h: int) -> int:
+    """把一段步骤里的坐标按标定出来的模型换算（分支可以嵌套）。"""
+    from .calibration import convert_value
+
+    count = 0
+    for step in steps or []:
+        match = getattr(step, "match", None)
+        if match is not None:
+            touched = False
+            if match.by == "coords" and match.x is not None and match.y is not None:
+                match.x, match.y = model.apply_int(match.x, match.y, new_w, new_h)
+                touched = True
+            if match.region:
+                match.region = convert_value(match.region, model, new_w, new_h)
+                touched = True
+            if touched:
+                count += 1
+        count += _calibrate_steps(getattr(step, "then_steps", None), model, new_w, new_h)
+        count += _calibrate_steps(getattr(step, "else_steps", None), model, new_w, new_h)
+    return count
+
+
 def _dismiss_action_label(entry: dict) -> str:
-    """把一条 dismiss 规则的动作翻成人话，跟引擎 _parse_dismiss 的四种写法对齐。"""
     if "press" in entry:
         return f"按 {str(entry['press']).upper()}"
     if "key" in entry:
@@ -1448,36 +1551,7 @@ class GamePage(QWidget):
         # 不换算的话键位/积木/区域全部超界，引擎会拒绝加载整份脚本。
         new_w, new_h = self.f_w.value(), self.f_h.value()
         if (new_w, new_h) != (game.width, game.height):
-            old = (game.width, game.height)
-            answer = QMessageBox.question(
-                self, "分辨率变了，要换算坐标吗",
-                f"分辨率 {old[0]}×{old[1]} → {new_w}×{new_h}。\n\n"
-                "游戏里所有坐标（键位、积木里的点、流程里的区域）都会按比例\n"
-                f"换算一遍（x×{new_w / max(1, old[0]):.3f}、"
-                f"y×{new_h / max(1, old[1]):.3f}）。\n\n"
-                "游戏的画面是等比拉伸铺满窗口的，所以缩放后位置就是准的，\n"
-                "不用重新拾取。只有一种情况要复查：新分辨率让画面里\n"
-                "某个按钮被挡出屏幕（超出画面边界的那处会被夹到边上）。",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
-            if answer == QMessageBox.Yes:
-                count = game.rescale(new_w, new_h)
-                game.updated = now_iso()
-                # 只刷新"受影响的显示"（键位预览、校验），不整个重建界面——
-                # 重建会把用户正在填的表单洗掉。
-                self._refresh_launch_hint()
-                self._rebuild_dismiss()
-                self._rebuild_rules()
-                self._refresh_stats()
-                self.notify.emit(
-                    f"分辨率改成 {new_w}×{new_h}，已换算 {count} 处坐标", "ok")
-                self.changed.emit()
-            else:
-                game.width, game.height = new_w, new_h
-                game.updated = now_iso()
-                self.notify.emit(
-                    f"分辨率改成 {new_w}×{new_h}（**没有换算坐标**，"
-                    "超界的坐标会让引擎拒绝加载）", "warn")
-                self.changed.emit()
+            self._change_resolution(game, (new_w, new_h))
         game.icon = self.f_icon.text().strip() or "🎮"
         game.accent = self.f_accent.currentData() or "#5B8DEF"
         game.emulator = self.f_emulator.currentData() or "mumu"
@@ -1499,6 +1573,141 @@ class GamePage(QWidget):
         game.updated = now_iso()
         self._rebuild_list()
         self.select(game.id)
+        self.changed.emit()
+
+    def _change_resolution(self, game: Game, new_size: tuple[int, int]) -> None:
+        """改分辨率：比例换算 / 按锚点标定 / 不换算，三选一。
+
+        默认是**比例换算**——游戏画面等比拉伸铺满窗口时它就是精确的
+        （实测 0.5~2.6px，只有取整量级）。但游戏也可能重新排版：
+        按钮到右边距不变、整块菜单整体平移、某个按钮单独挪了位置，
+        这时纯比例会系统性偏掉，所以才留「先标定」这个口子。
+        """
+        new_w, new_h = int(new_size[0]), int(new_size[1])
+        old = (int(game.width), int(game.height))
+        box = QMessageBox(self)
+        box.setWindowTitle("分辨率变了，要换算坐标吗")
+        box.setIcon(QMessageBox.Question)
+        box.setText(f"分辨率 {old[0]}×{old[1]} → {new_w}×{new_h}。\n\n"
+                    "游戏里所有坐标（键位、积木里的点、流程里的区域）都会按比例\n"
+                    f"换算一遍（x×{new_w / max(1, old[0]):.3f}、"
+                    f"y×{new_h / max(1, old[1]):.3f}）。")
+        box.setInformativeText(
+            "游戏的画面是等比拉伸铺满窗口的，所以按比例换算后位置就是准的，\n"
+            "不用重新拾取——直接点「是」即可。\n\n"
+            "✓ 只在这些情况下才需要「先标定」：\n"
+            "   · 游戏在这个分辨率下**重新排版**了（按钮位置不是等比缩的）\n"
+            "   · 改完发现某个按钮就是点不中\n\n"
+            "标定 = 在游戏里点几个按钮，让 studio 量出真实的缩放/平移，\n"
+            "并报出「误差多少像素」。不标定就直接按比例。")
+        btn_prop = box.addButton("是，按比例换算", QMessageBox.YesRole)
+        btn_cal = box.addButton("先标定…", QMessageBox.ActionRole)
+        btn_no = box.addButton("不换算", QMessageBox.NoRole)
+        box.addButton("取消", QMessageBox.RejectRole)
+        box.setDefaultButton(btn_prop)
+        box.exec()
+        clicked = box.clickedButton()
+
+        if clicked is btn_cal:
+            model = self._run_calibration(game, old, (new_w, new_h))
+            if model is None:
+                return                    # 用户取消了标定，分辨率都不改
+            count = self._rescale_with(game, model, (new_w, new_h))
+            self.notify.emit(
+                f"分辨率改成 {new_w}×{new_h}，按 {count} 处坐标换好了"
+                f"（{model.describe()}）", "ok")
+            return
+        if clicked is btn_prop:
+            count = game.rescale(new_w, new_h)
+            game.updated = now_iso()
+            self._after_resolution_change()
+            self.notify.emit(f"分辨率改成 {new_w}×{new_h}，已换算 {count} 处坐标", "ok")
+            self.changed.emit()
+            return
+        if clicked is btn_no:
+            game.width, game.height = new_w, new_h
+            game.updated = now_iso()
+            self.notify.emit(
+                f"分辨率改成 {new_w}×{new_h}（**没有换算坐标**，"
+                "超界的坐标会让引擎拒绝加载）", "warn")
+            self.changed.emit()
+            return
+        # 取消：把输入框里的分辨率退回原来的值，别显示一个没生效的数字
+        self._loading = True
+        try:
+            self.f_w.setValue(old[0])
+            self.f_h.setValue(old[1])
+        finally:
+            self._loading = False
+
+    def _run_calibration(self, game: Game, old: tuple[int, int],
+                         new: tuple[int, int]):
+        """打开标定框，返回换算函数；用户取消/截不到图返回 ``None``。"""
+        try:
+            from .calib_dialog import open_calibration
+        except ImportError:
+            return None
+        from PySide6.QtWidgets import QApplication
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            return open_calibration(self, game, old, new)
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    def _rescale_with(self, game: Game, model, new_size: tuple[int, int]) -> int:
+        """用标定出来的换算函数改分辨率（比纯比例多认缩放/平移/切变）。"""
+        from .calibration import convert_value
+
+        new_w, new_h = int(new_size[0]), int(new_size[1])
+        game.width, game.height = new_w, new_h
+        changed = 0
+        for binding in game.keys:
+            if binding.kind != "coords":
+                continue
+            binding.x, binding.y = model.apply_int(binding.x, binding.y, new_w, new_h)
+            changed += 1
+        for name, value in list(game.coord_keys.items()):
+            if isinstance(value, (list, tuple)) and len(value) == 2:
+                game.coord_keys[name] = list(model.apply_int(value[0], value[1], new_w, new_h))
+                changed += 1
+        for block in game.blocks:
+            changed += _calibrate_steps(block.steps, model, new_w, new_h)
+        for flow in game.flows:
+            for item in flow.items:
+                ovr = item.get("overrides")
+                if not isinstance(ovr, dict):
+                    continue
+                for key in ("region", "crop"):
+                    if ovr.get(key):
+                        ovr[key] = convert_value(ovr[key], model, new_w, new_h)
+                        changed += 1
+                if isinstance(ovr.get("offset"), (list, tuple)):
+                    ovr["offset"] = list(model.apply_int(ovr["offset"][0], ovr["offset"][1]))
+                    changed += 1
+        for entry in game.dismiss:
+            if not isinstance(entry, dict):
+                continue
+            inner = entry.get("match") if isinstance(entry.get("match"), dict) else entry
+            if inner.get("region"):
+                inner["region"] = convert_value(inner["region"], model, new_w, new_h)
+                changed += 1
+        launch = getattr(game, "launch", None)
+        if launch is not None and launch.window_size is not None:
+            launch.window_size = (new_w, new_h)
+        game.updated = now_iso()
+        self._after_resolution_change()
+        self.changed.emit()
+        return changed
+
+    def _after_resolution_change(self) -> None:
+        """改完分辨率只刷新**受影响的显示**，不整个重建界面。
+
+        重建会把用户正在填的表单洗掉。
+        """
+        self._refresh_launch_hint()
+        self._rebuild_dismiss()
+        self._rebuild_rules()
+        self._refresh_stats()
         self.changed.emit()
 
     def create_game(self) -> Game:
