@@ -275,3 +275,302 @@ def convert_value(value, model: Affine, new_width: int | None = None,
             bottom = min(bottom, int(new_height))
         return [left, top, right, bottom]
     return value
+
+
+# ---------------------------------------------------------------------------
+# 模型选择：偏差的"形态"决定用哪个算法
+# ---------------------------------------------------------------------------
+#
+# 用户不该被要求"选算法"。量到几个锚点的偏差之后，形态本身就把答案说出来了：
+#
+#   偏差都在 1~2px 内          → 比例公式已经够了，别过拟合
+#   几乎同向同量（散度很小）   → 整体平移；取中位数再加一次平移
+#   偏差跟位置有关（成梯度）   → 整块缩放/平移；解仿射
+#   个别点飞出去（离群）       → 别整体换算，那几个按钮单独识别
+#
+# 判据全是"偏差的中位数/散度/与位置的相关系数"，没有魔数依赖。
+
+#: 小于这个像素就当"没有偏差"，保留纯比例（取整误差的量级）
+NEGLIGIBLE_PX = 2.0
+#: 平移模型要求各点方向的散度（中位绝对偏差）不超过它
+TRANSLATION_SPREAD_PX = 2.5
+#: 拟合模型要求残差不超过它
+AFFINE_MAX_RESIDUAL_PX = 8.0
+#: 单点离群判据：比"整体残差中位数"大这么多倍
+OUTLIER_FACTOR = 3.0
+OUTLIER_FLOOR_PX = 4.0
+
+MODEL_LABELS = {
+    "proportional": "纯比例（沿用改分辨率时的换算）",
+    "translation": "比例 + 整体平移",
+    "affine": "仿射（缩放/平移/旋转/切变一起拟合）",
+    "per_point": "个别按钮单独识别",
+}
+
+
+@dataclass
+class FitResult:
+    """一个候选模型在**验证集**上的表现。"""
+
+    model: str
+    calibrated: Affine
+    #: 没用它拟合的锚点数（真正的验证集）
+    validation_count: int
+    #: 每点偏差的模长
+    errors: list[float]
+
+    @property
+    def max_error(self) -> float:
+        """最大误差——比平均误差重要：一个偏远的按钮不会被平均值掩盖。"""
+        return max(self.errors, default=0.0)
+
+    @property
+    def mean_error(self) -> float:
+        return sum(self.errors) / len(self.errors) if self.errors else 0.0
+
+    def score(self) -> tuple[float, float]:
+        """越小越好：先比最大误差，再比平均误差。"""
+        return (self.max_error, self.mean_error)
+
+    def describe(self) -> str:
+        name = MODEL_LABELS.get(self.model, self.model)
+        if not self.validation_count:
+            return f"{name}：没有留出验证集，只能信拟合残差"
+        return (f"{name}：留出验证 {self.validation_count} 点，"
+                f"最大偏差 {self.max_error:.1f}px、平均 {self.mean_error:.1f}px")
+
+
+def translation_model(offsets: list[tuple[float, float]]) -> tuple[float, float]:
+    """各点偏差的中位数——比平均抗离群。"""
+    if not offsets:
+        return 0.0, 0.0
+    xs = sorted(dx for dx, _ in offsets)
+    ys = sorted(dy for _, dy in offsets)
+    mid = len(xs) // 2
+    if len(xs) % 2:
+        return xs[mid], ys[mid]
+    return (xs[mid - 1] + xs[mid]) / 2.0, (ys[mid - 1] + ys[mid]) / 2.0
+
+
+def _spread(values: list[float]) -> float:
+    """中位绝对偏差（MAD）：抗离群版的"散度"。"""
+    if not values:
+        return 0.0
+    med = sorted(values)[len(values) // 2]
+    return sorted(abs(v - med) for v in values)[len(values) // 2]
+
+
+def _corr(a: list[float], b: list[float]) -> float:
+    """皮尔逊相关系数；任一列为常数时返回 0（说明"没关系"）。"""
+    n = len(a)
+    if n < 3:
+        return 0.0
+    ma, mb = sum(a) / n, sum(b) / n
+    va = sum((v - ma) ** 2 for v in a)
+    vb = sum((v - mb) ** 2 for v in b)
+    if va <= 1e-9 or vb <= 1e-9:
+        return 0.0
+    return sum((x - ma) * (y - mb) for x, y in zip(a, b)) / math.sqrt(va * vb)
+
+
+@dataclass
+class Diagnosis:
+    """偏差形态的诊断结论。"""
+
+    kind: str                  # negligible / translation / gradient / outlier
+    title: str
+    detail: str
+    offsets: list[tuple[str, float, float]] = field(default_factory=list)
+
+    def describe(self) -> str:
+        return f"{self.title}：{self.detail}"
+
+
+def _offsets(anchors: list[Anchor], old_size, new_size) -> list[tuple[str, float, float, float, float]]:
+    """比例公式下的偏差：``(文字, 旧x, 旧y, dx, dy)``。"""
+    old_w, old_h = max(1, old_size[0]), max(1, old_size[1])
+    sx = max(1, new_size[0]) / old_w
+    sy = max(1, new_size[1]) / old_h
+    out = []
+    for anchor in anchors:
+        if not anchor.text or not anchor.has_old:
+            continue
+        px, py = anchor.old_x * sx, anchor.old_y * sy
+        out.append((anchor.text, float(anchor.old_x), float(anchor.old_y),
+                    anchor.new_x - px, anchor.new_y - py))
+    return out
+
+
+def diagnose(anchors: list[Anchor], old_size, new_size) -> Diagnosis:
+    """看偏差的**形态**，判断画面属于哪种变化。
+
+    这是"该用哪个算法"的真正答案：不是让用户选，而是量出来是什么形态，
+    就自动用对应的模型。
+
+    判断顺序有讲究：**先看离群点**。中位数和散度都是抗离群的，
+    只有一两个按钮乱跑时，它们看起来仍然"同向同量"——会被误判成平移。
+    """
+    data = _offsets(anchors, old_size, new_size)
+    if not data:
+        return Diagnosis("negligible", "没有可用的锚点",
+                         "每个锚点都要有「旧画面位置」和「新画面位置」才能算偏差")
+    mags = [math.hypot(dx, dy) for _, _, _, dx, dy in data]
+    offsets = [(t, dx, dy) for t, _, _, dx, dy in data]
+    if max(mags) <= NEGLIGIBLE_PX:
+        return Diagnosis("negligible", "比例公式已经够准",
+                         f"最大偏差 {max(mags):.1f}px（取整量级），不用换算法", offsets)
+
+    rel_x = [d[1] for d in data]
+    rel_y = [d[2] for d in data]
+    dx_list = [d[3] for d in data]
+    dy_list = [d[4] for d in data]
+    mag_list = mags
+    spread_x = _spread(dx_list)
+    spread_y = _spread(dy_list)
+    # 偏差是否随位置变化（梯度）？相关系数高就是成梯度的
+    grad = max(abs(_corr(rel_x, dx_list)), abs(_corr(rel_y, dy_list)))
+
+    # 1) 离群点：比"整体偏差中位数"大得多的点
+    typical = sorted(mag_list)[len(mag_list) // 2]
+    limit = max(OUTLIER_FLOOR_PX, typical * OUTLIER_FACTOR)
+    rogues = [d for d in data if math.hypot(d[3], d[4]) > limit]
+    if rogues:
+        names = "、".join(d[0] for d in rogues)
+        return Diagnosis(
+            "outlier", "个别按钮自己动了",
+            f"整体偏差中位数 {typical:.1f}px，但这几个超出 {limit:.1f}px：{names}"
+            f"——整块共用一个公式容易点错，这几个按钮要单独识别", offsets)
+
+    # 2) 成梯度：偏差随位置变大 → 缩放/间距变了
+    if len(data) >= MIN_AFFINE_ANCHORS and grad >= 0.8 and spread_x + spread_y >= 2.0:
+        worst = max(data, key=lambda d: math.hypot(d[3], d[4]))
+        return Diagnosis(
+            "gradient", "偏差随位置变化（成梯度）",
+            f"偏差与位置的相关系数 {grad:.2f}，说明缩放/间距变了，"
+            f"不是整体平移；最大偏差 {math.hypot(worst[3], worst[4]):.1f}px（{worst[0]}）",
+            offsets)
+
+    # 3) 同向同量：整体平移
+    if spread_x <= TRANSLATION_SPREAD_PX and spread_y <= TRANSLATION_SPREAD_PX:
+        med_x, med_y = translation_model([(d[3], d[4]) for d in data])
+        return Diagnosis(
+            "translation", "整块菜单整体平移",
+            f"各点偏差同向同量（散度 x±{spread_x:.1f}、y±{spread_y:.1f}px），"
+            f"统一加 ({med_x:+.1f}, {med_y:+.1f}) 即可", offsets)
+
+    worst = max(data, key=lambda d: math.hypot(d[3], d[4]))
+    worst_mag = math.hypot(worst[3], worst[4])
+    return Diagnosis(
+        "outlier", "个别按钮自己动了",
+        f"偏差散度 x±{spread_x:.1f}、y±{spread_y:.1f}px，最大 {worst_mag:.1f}px"
+        f"（{worst[0]}）——整块共用一个公式容易点错，这几个按钮要单独识别", offsets)
+
+
+def _split_validation(anchors: list[Anchor], ratio: float = 0.3) -> tuple[list[Anchor], list[Anchor]]:
+    """按顺序**均匀**留出验证点：不能把聚在一起的点全拿去拟合。"""
+    usable = [a for a in anchors if a.text and a.has_old]
+    if len(usable) < 4:
+        return usable, []
+    hold = max(1, int(round(len(usable) * ratio)))
+    step = len(usable) / hold
+    held_index = {int(i * step) for i in range(hold)}
+    fit = [a for i, a in enumerate(usable) if i not in held_index]
+    val = [a for i, a in enumerate(usable) if i in held_index]
+    return fit, val
+
+
+def _model_translation(anchors: list[Anchor], old_size, new_size) -> Affine:
+    model = Affine.proportional(*old_size, *new_size)
+    med_x, med_y = translation_model(
+        [(dx, dy) for _, _, _, dx, dy in _offsets(anchors, old_size, new_size)])
+    model.c += med_x
+    model.f += med_y
+    model.note = f"比例 + 整体平移({med_x:+.1f}, {med_y:+.1f})"
+    return model
+
+
+def _fit(method: str, fit_set: list[Anchor], old_size, new_size) -> Affine:
+    if method == "translation":
+        return _model_translation(fit_set, old_size, new_size)
+    if method == "affine":
+        pairs = [(float(a.old_x), float(a.old_y), float(a.new_x), float(a.new_y))
+                 for a in fit_set]
+        solved = solve_affine(pairs)
+        if solved is not None:
+            return solved
+        return Affine.proportional(*old_size, *new_size)
+    return Affine.proportional(*old_size, *new_size)
+
+
+def _errors(model: Affine, val_set: list[Anchor]) -> list[float]:
+    out = []
+    for anchor in val_set:
+        px, py = model.apply(float(anchor.old_x), float(anchor.old_y))
+        out.append(math.hypot(anchor.new_x - px, anchor.new_y - py))
+    return out
+
+
+def _outliers(model: Affine, fit_set: list[Anchor]) -> list[str]:
+    """拟合完还留在残差外面的点，就是"自己动了"的按钮。"""
+    errs = [(a.text, e) for a, e in
+            ((a, math.hypot(*(v - w for v, w in zip(
+                (a.new_x, a.new_y), model.apply(float(a.old_x), float(a.old_y))))))
+             for a in fit_set)]
+    if len(errs) < MIN_AFFINE_ANCHORS + 1:
+        return []
+    med = sorted(e for _, e in errs)[len(errs) // 2]
+    limit = max(OUTLIER_FLOOR_PX, med * OUTLIER_FACTOR)
+    return [t for t, e in errs if e > limit]
+
+
+def choose_model(anchors: list[Anchor], old_size, new_size) -> tuple[str, Affine, list[FitResult], Diagnosis]:
+    """在比例 / 平移 / 仿射 里挑一个，**用留出的锚点比最大误差**。
+
+    返回 ``(选中模型名, 换算函数, 全部候选的得分, 诊断)``。
+    候选得分按"最大误差优先"排序——一个偏远按钮不能被平均掉。
+    """
+    diag = diagnose(anchors, old_size, new_size)
+    usable = [a for a in anchors if a.text and a.has_old]
+    fit_set, val_set = _split_validation(usable)
+
+    results: list[FitResult] = []
+    for method in ("proportional", "translation", "affine"):
+        model = _fit(method, fit_set, old_size, new_size)
+        if method == "affine" and model.solved_with == 0 and not val_set:
+            # 锚点太少、解不出仿射，和比例一样，不必列成候选
+            continue
+        errors = _errors(model, val_set)
+        results.append(FitResult(method, model, len(val_set), errors))
+
+    if not results:
+        model = Affine.proportional(*old_size, *new_size)
+        return "proportional", model, [], diag
+
+    ranked = sorted(results, key=lambda r: r.score())
+    best = ranked[0]
+    # 过拟合闸门：赢家自己没能通过残差检查，就不能信它
+    if best.model != "proportional" and best.calibrated.max_residual > AFFINE_MAX_RESIDUAL_PX \
+            and best.calibrated.residuals:
+        return "proportional", Affine.proportional(*old_size, *new_size,
+                                                  "候选模型残差过大，退回纯比例"), ranked, diag
+    # 离群闸门：留着"自己动了"的按钮，就不能整体换算
+    if best.model != "proportional" and _outliers(best.calibrated, fit_set):
+        diag2 = diag
+        diag2.detail += "；拟合后仍有按钮残差超出，建议单独识别：" + \
+                        "、".join(_outliers(best.calibrated, fit_set))
+        return "proportional", Affine.proportional(*old_size, *new_size,
+                                                  "个别按钮自己动了，退回纯比例"), ranked, diag2
+    return best.model, best.calibrated, ranked, diag
+
+
+def report(anchors: list[Anchor], old_size, new_size) -> str:
+    """给用户看的一段结论：诊断 + 各候选的误差 + 最终选谁。"""
+    name, model, ranked, diag = choose_model(anchors, old_size, new_size)
+    lines = [diag.describe()]
+    for item in ranked:
+        mark = "←选中" if item.model == name else ""
+        lines.append("  " + item.describe() + (" " + mark if mark else ""))
+    lines.append("最终：" + MODEL_LABELS.get(name, name))
+    if model.note:
+        lines.append("  " + model.note)
+    return "\n".join(lines)
