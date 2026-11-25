@@ -476,6 +476,56 @@ class KeysPage(QWidget):
             return None
         return next((k for k in self.game.keys if k.id == ident), None)
 
+    def _pick_binding_point(self, dialog: QDialog,
+                            f_x: SafeSpinBox, f_y: SafeSpinBox) -> None:
+        """拾取坐标键位的 X / Y：截图 → 点一下 → 填好。
+
+        **按窗口真实尺寸取点，不做缩放**（和流程项的拾取同一个原则）：
+        拾取是从真实窗口上取的，拿脚本里声明的分辨率去缩它，等于凭空
+        改动了用户点的位置。取完如果真实尺寸和脚本声明不一致，
+        顺手把脚本分辨率对齐过去。
+        """
+        from .picker import _alive, pick_point_detail
+
+        game = self.game
+        if game is None:
+            return
+        top = self.window()
+        original_pos = None
+        detail = None
+        try:
+            if top is not None and _alive(top):
+                original_pos = top.pos()
+                from PySide6.QtWidgets import QApplication
+                QApplication.processEvents()
+            detail = pick_point_detail(int(game.width), int(game.height),
+                                       window_title=game.name)
+        finally:
+            if original_pos is not None and _alive(top):
+                try:
+                    top.move(original_pos)
+                except RuntimeError:
+                    pass
+        if detail is None:
+            return
+        point, shot = detail
+        # 数字框的范围是按旧分辨率设的，先放宽再写值，
+        # 否则新坐标会被夹到旧的边界上（看着就是"拾取不准"）。
+        if shot and len(shot) == 2 and shot[0] > 0 and shot[1] > 0:
+            f_x.setRange(0, max(int(shot[0]), 1))
+            f_y.setRange(0, max(int(shot[1]), 1))
+        f_x.setValue(int(point[0]))
+        f_y.setValue(int(point[1]))
+
+        if shot and len(shot) == 2:
+            if (int(shot[0]), int(shot[1])) != (int(game.width), int(game.height)):
+                old = (int(game.width), int(game.height))
+                game.width, game.height = int(shot[0]), int(shot[1])
+                self.notify.emit(
+                    f"已按实际窗口取点：{shot[0]}×{shot[1]}"
+                    f"（脚本原写 {old[0]}×{old[1]}，已对齐）", "ok")
+                self.changed.emit()
+
     def _edit_binding(self, ident: str) -> None:
         binding = self._binding(ident)
         if binding is None:
@@ -504,10 +554,31 @@ class KeysPage(QWidget):
         f_y.setValue(binding.y); f_y.setSuffix(f"  / {self.game.height}")
         f_note = QLineEdit(binding.note)
         f_note.setPlaceholderText("备注，如「MuMu 里也可以按 B」")
+        f_note = QLineEdit(binding.note)
+        f_note.setPlaceholderText("备注，如「MuMu 里也可以按 B」")
         form.addRow("显示名", f_label)
         form.addRow("keymap 名字", f_action)
-        form.addRow("X", f_x)
-        form.addRow("Y", f_y)
+        # X / Y 一行 + 拾取点：屏幕上那个按钮在哪，谁也说不准数字，
+        # 截图点一下最省事（和流程项里的「本次点击坐标」一样）。
+        xy_row = QWidget()
+        xy_line = QHBoxLayout(xy_row)
+        xy_line.setContentsMargins(0, 0, 0, 0)
+        xy_line.setSpacing(6)
+        xy_line.addWidget(QLabel("X"))
+        xy_line.addWidget(f_x)
+        xy_line.addWidget(QLabel("Y"))
+        xy_line.addWidget(f_y)
+        btn_pick = QPushButton("拾取点")
+        btn_pick.setObjectName("Ghost")
+        btn_pick.setCursor(Qt.PointingHandCursor)
+        btn_pick.setToolTip(
+            "截图 → 在画面上点一下要点的位置 → 自动填好 X / Y。\n\n"
+            "也可以直接在上面填数字。按窗口真实尺寸取点，不做缩放。")
+        btn_pick.clicked.connect(
+            lambda: self._pick_binding_point(dialog, f_x, f_y))
+        xy_line.addWidget(btn_pick)
+        xy_line.addStretch(1)
+        form.addRow("坐标", xy_row)
         form.addRow("备注", f_note)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.button(QDialogButtonBox.Ok).setText("保存")
