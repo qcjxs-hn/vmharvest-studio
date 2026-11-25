@@ -1364,13 +1364,18 @@ class FlowItemDialog(QDialog):
 
         和「相对位移」的拾取不同：那个要减去文字框中心算差值，
         这个点哪就是哪，直接用。
+
+        **窗口尺寸和脚本声明不一致时必须说出来**：点会按比例换算
+        （截图 1288×763 → 脚本 1370×771），用户以为点哪就是哪，实际
+        存进去的是换算后的位置，跑起来就偏了。
         """
-        from .picker import _alive, pick_point
+        from .picker import _alive, pick_point_detail
 
         if self.spin_ovr_x is None or self.spin_ovr_y is None:
             return
         top = self.window()
         original_pos = None
+        detail = None
         try:
             if top is not None and _alive(top):
                 original_pos = top.pos()
@@ -1379,18 +1384,36 @@ class FlowItemDialog(QDialog):
                     top.move(target)
                 from PySide6.QtWidgets import QApplication
                 QApplication.processEvents()
-            point = pick_point(int(self.game.width), int(self.game.height),
-                               window_title=self.game.name)
+            detail = pick_point_detail(
+                int(self.game.width), int(self.game.height),
+                window_title=self.game.name)
         finally:
             if original_pos is not None and _alive(top):
                 try:
                     top.move(original_pos)
                 except RuntimeError:
                     pass
-        if point is None:
+        if detail is None:
             return
+        point, shot = detail
         self.spin_ovr_x.setValue(int(point[0]))
         self.spin_ovr_y.setValue(int(point[1]))
+
+        declared_w = int(self.game.width)
+        declared_h = int(self.game.height)
+        if shot and len(shot) == 2 and (shot[0], shot[1]) != (declared_w, declared_h):
+            scale_x = declared_w / max(1, shot[0])
+            scale_y = declared_h / max(1, shot[1])
+            QMessageBox.information(
+                self, "窗口尺寸和脚本声明不一致",
+                f"截到的游戏窗口是 {shot[0]}×{shot[1]}，"
+                f"但脚本里写的是 {declared_w}×{declared_h}。\n\n"
+                f"你点的位置已按比例换算成脚本坐标 "
+                f"({point[0]}, {point[1]})——换算比例 "
+                f"x×{scale_x:.3f}、y×{scale_y:.3f}。\n\n"
+                "如果换算后的位置不对，把游戏窗口调到 "
+                f"{declared_w}×{declared_h} 再拾取一次；\n"
+                "或者把「游戏」页的分辨率改成当前实际窗口大小。")
 
     def _pick_offset_point(self) -> None:
         """点取「相对位移」：截一张游戏画面，让用户直接点要点的位置。

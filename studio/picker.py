@@ -612,7 +612,8 @@ def pick_region(game_width: int, game_height: int,
                 window_title: str = "",
                 delay_ms: int = 320,
                 point_mode: bool = False,
-                allow_launcher: bool = False):
+                allow_launcher: bool = False,
+                with_capture: bool = False):
     """隐藏本窗口 → 截游戏窗口客户区 → 弹拾取器 → 返回游戏坐标。
 
     ``window_title`` 用来定位游戏窗口；找不到就退回截整个屏幕。
@@ -661,7 +662,12 @@ def pick_region(game_width: int, game_height: int,
         # 就是拿到 NULL 的窗口对象）。几何在构造函数里已经设好。
         if not picker.exec():
             return None
-        return picker.point() if point_mode else picker.region()
+        picked = picker.point() if point_mode else picker.region()
+        if with_capture and picked is not None:
+            # 把这次截图的尺寸带出去：窗口不一定是脚本声明的分辨率，
+            # 点是按比例换算过的，调用方得能把这件事告诉用户。
+            return picked, (capture.shot_width, capture.shot_height)
+        return picked
     finally:
         if picker is not None:
             picker.deleteLater()
@@ -738,11 +744,28 @@ def pick_point(game_width: int, game_height: int,
     用于「相对位移」这种只需要一个点的场景：用户直接点复选框，
     再拿这个点和文字识别框中心做差，就是该填的 offset。
     """
+    detail = pick_point_detail(game_width, game_height, window_title, delay_ms)
+    return None if detail is None else detail[0]
+
+
+def pick_point_detail(game_width: int, game_height: int,
+                      window_title: str = "",
+                      delay_ms: int = 320):
+    """同 ``pick_point``，但连**这次截图的窗口尺寸**一起返回。
+
+    返回 ``((x, y), (shot_w, shot_h))`` 或 ``None``。
+
+    为什么需要尺寸：截图窗口不一定是脚本声明的分辨率（用户可能拖过窗口）。
+    点会按比例换算成游戏坐标——如果没告诉用户"窗口 1288×763，脚本声明
+    1370×771，已按比例换算"，用户会以为点哪就是哪，实际点了别处。
+    """
     result = pick_region(game_width, game_height, hide_widget=None,
                          window_title=window_title, delay_ms=delay_ms,
-                         point_mode=True)
+                         point_mode=True, with_capture=True)
     if isinstance(result, tuple) and len(result) == 2:
-        return (int(result[0]), int(result[1]))
+        point, shot = result
+        if isinstance(point, tuple) and len(point) == 2:
+            return (int(point[0]), int(point[1])), tuple(shot or ())
     return None
 
 
