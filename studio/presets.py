@@ -47,6 +47,7 @@ class PresetGroup:
 
 PRESET_GROUPS: tuple[PresetGroup, ...] = (
     PresetGroup("base", "通用积木", "等待 · 识别点击 · 等待变化，换游戏不用重做", "#22D3EE"),
+    PresetGroup("keys", "模拟器按键", "按 MuMu 里配好的键位：最快，没配好自动退回点坐标", "#5B8DEF"),
     PresetGroup("robust", "稳健性", "防漏点 · 防弹窗 · 防卡屏，真机上最省心的几块", "#F59E0B"),
     PresetGroup("list", "列表 & 循环", "滚动到底 · 列表循环，背包图鉴类通用", "#7B61FF"),
     PresetGroup("branch", "条件分支", "某段文字在不在 → 两条路走不同的积木", "#EC4899"),
@@ -184,6 +185,69 @@ def _input_text(_game: Game) -> list[Step]:
         _step("输入内容", "input", text="替换成要输的内容",
               timeout=6.0, after_wait=0.6),
     ]
+
+
+# ---------------------------------------------------------------------------
+# 模拟器按键
+# ---------------------------------------------------------------------------
+def _first_press_key(game: Game | None) -> str:
+    """挑一个填进占位值的键位：优先按键表里第一个**键盘键**。"""
+    if game is not None:
+        for binding in game.keys:
+            if binding.kind == "key" and binding.key:
+                return binding.action
+        for binding in game.keys:
+            if binding.action:
+                return binding.action
+    return "bag"
+
+
+def _press_key(game: Game) -> list[Step]:
+    """按模拟器里配好的键位（``{"by": "press", "key": ...}``）。
+
+    这是**最快的一条路**：不需要看屏幕，引擎直接往模拟器窗口发 B/X 这类按键，
+    MuMu 的映射把它变成"点某个坐标"。实测比 OCR 快一个数量级。
+
+    找不到"文字"这件事本身不成立——按键是确定性的，所以失败只有两种：
+    键位没配（引擎退回 keymap 里的坐标），或者按键通道不可用。
+    """
+    return [_step(f"按 {_first_press_key(game)} 键", "tap",
+                  match=Match(by="press", key=_first_press_key(game)),
+                  timeout=6.0, after_wait=0.8)]
+
+
+def _coord_key(game: Game) -> list[Step]:
+    """按坐标表里的键名取坐标再点（``{"by": "key", "key": ...}``）。
+
+    和"屏幕坐标"的区别是**坐标集中维护**：坐标写在 ``flow.json`` 的
+    ``keymap`` 段里，改分辨率只改那一处，所有引用它的积木一起变。
+    """
+    name = ""
+    if game is not None and game.coord_keys:
+        name = next(iter(game.coord_keys))
+    if not name:
+        name = _first_press_key(game)
+    return [_step(f"按坐标键 {name}", "tap",
+                  match=Match(by="key", key=name),
+                  timeout=6.0, after_wait=0.8)]
+
+
+def _press_with_fallback(game: Game) -> list[Step]:
+    """模拟器键位为主、坐标兜底。
+
+    引擎 ``runner.py`` 里已经写好了这条兜底链：
+
+        press_key(动作名) → 失败 → 查 keymap 里的坐标 → 点那个坐标
+                        → 通道不可用（adb）→ 同样退回点坐标
+
+    所以这块积木要做的不是"包一层 try"，而是**两处都填上**：
+    键位表里给一个键盘键，``flow.json`` 的 keymap 里给一个同名坐标。
+    缺一边，另一条路就没了。
+    """
+    name = _first_press_key(game)
+    return [_step(f"按 {name} 键（没配键位就点坐标）", "tap",
+                  match=Match(by="press", key=name),
+                  timeout=8.0, after_wait=0.8)]
 
 
 def _input_by_ocr(_game: Game) -> list[Step]:
@@ -357,6 +421,26 @@ PRESETS: tuple[Preset, ...] = (
            "最多等 20 秒直到出现目标文字，等不到算失败。\n"
            "比固定 sleep 可靠：快的时候立刻继续。",
            _wait_text, ("把 match.text「交易」换成判断界面就绪的文字",)),
+    # --- 模拟器按键 ---------------------------------------------------
+    Preset("press_key", "按模拟器键位", "keys", "⌨",
+           "按 MuMu 里配好的键位（比如 B=背包）。\n"
+           "最快的一条路：不看屏幕、不跑 OCR，引擎直接把按键发给模拟器。\n"
+           "⚠ 按键要先去「键位」页配好：动作名 → 键盘键，导出成 keymap 文件。",
+           _press_key, ("把 match.key 换成键位表里的动作名",)),
+    Preset("coord_key", "按坐标键", "keys", "⊕",
+           "按坐标表里的键名取坐标再点，坐标**集中维护**。\n"
+           "换分辨率时只改坐标表一处，所有引用它的积木一起变。\n"
+           "⚠ 坐标表在「键位」页的「坐标表」里加。",
+           _coord_key, ("把 match.key 换成坐标表里的键名",)),
+    Preset("press_with_fallback", "按键 + 坐标兜底", "keys", "⇄",
+           "先按模拟器键位，按不通就自动点坐标——引擎内建这条兜底链：\n"
+           "  按键失败 → 查 keymap 里的同名坐标 → 点过去\n"
+           "  按键通道不可用（adb 模式）→ 同样退回点坐标\n"
+           "所以同一份脚本，配好键位的机器走按键，没配好的机器走坐标。\n"
+           "⚠ 两处都要填：键位表里给键盘键，坐标表里给同名坐标。缺一边就少一条路。",
+           _press_with_fallback,
+           ("键位表里给这个动作配一个键盘键",
+            "坐标表里给同名动作配一个坐标")),
     # --- 条件分支 -----------------------------------------------------
     Preset("branch_if_text", "如果画面有某段字", "branch", "⑃",
            "拿一段文字去画面上找：找得到走「命中」，找不到走「没命中」。\n"
@@ -486,6 +570,19 @@ MATCH_PARAMS: frozenset[str] = frozenset(
 #: 靠 region 和 offset 定位置。
 COORDS_EXCLUDED: frozenset[str] = frozenset({"region", "offset"})
 
+#: 完全不看屏幕的定位方式：**只有"点哪里"这一个参数有意义**。
+#:
+#: 用户："模拟器按键映射这么用，没有对应积木？"
+#:
+#: ``press``（按模拟器键位）和 ``key``（按坐标表取坐标）都是**确定性的**：
+#: 要么发一个按键，要么查一张表，根本没有识别这一步。所以
+#: 「限定区域」「偏移」「识别文字」「置信度」全都无从谈起——
+#: 以前界面照列不误，用户填了也不会生效。
+#:
+#: 只留下真正有用的：超时、点完等多久。
+SCREENLESS_KINDS: frozenset[str] = frozenset({"press", "key"})
+SCREENLESS_PARAMS: frozenset[str] = frozenset({"timeout", "after_wait"})
+
 
 def _step_overridable(step) -> set[str]:
     """这一步**实际**能覆盖哪些参数（动作 + 定位方式一起看）。"""
@@ -494,6 +591,9 @@ def _step_overridable(step) -> set[str]:
     if match is None:
         return allowed - MATCH_PARAMS
     by = str(getattr(match, "by", "") or "")
+    if by in SCREENLESS_KINDS:
+        # 不看屏幕的定位方式：只剩"超时"和"点完等多久"说得通
+        return allowed & SCREENLESS_PARAMS
     if by != "ocr":
         allowed -= OCR_ONLY_PARAMS
     if by == "coords" and not getattr(match, "region", None):
