@@ -1095,6 +1095,43 @@ class FlowItemDialog(QDialog):
         contains = ovr.get("contains")
         self.chk_ovr_contains.setCurrentIndex(0 if contains is None else (1 if contains else 2))
 
+        # --- 本次按键（只对 press / key 定位）------------------------------
+        # 引擎 `OVERRIDABLE["tap"]` 里有 key，落点按定位方式分：
+        # press/key 落到 match.key，字面动作 key 落到 step.key。
+        #
+        # 为什么是**下拉**而不是文本框：这里能填的只有键位表 / 坐标表里
+        # 已有的名字。填一个表里没有的，引擎加载时 `keymap.get()` 拿到 None，
+        # 表现为"这个按键不可用"或"这一步永远找不到"——下拉能直接避免。
+        self.box_ovr_key: SafeComboBox | None = None
+        self._ovr_key_kind = ""
+        press_match = None
+        for step in (self.block.steps if self.block else []):
+            m = getattr(step, "match", None)
+            if m is not None and m.by in ("press", "key"):
+                press_match = m
+                break
+        if press_match is not None:
+            from .presets import coord_key_options, press_key_options
+
+            self._ovr_key_kind = press_match.by
+            options = (press_key_options(self.game) if press_match.by == "press"
+                       else coord_key_options(self.game))
+            self.box_ovr_key = SafeComboBox()
+            self.box_ovr_key.addItem(f"（不改，用积木里的「{press_match.key}」）", "")
+            for name in options:
+                self.box_ovr_key.addItem(name, name)
+            current = str(ovr.get("key") or "")
+            index = self.box_ovr_key.findData(current) if current else 0
+            if current and index < 0:
+                # 表里没有（比如键位被删了）：原样显示出来，别悄悄丢掉
+                self.box_ovr_key.addItem(f"{current}（表里没有）", current)
+                index = self.box_ovr_key.count() - 1
+            self.box_ovr_key.setCurrentIndex(max(0, index))
+            self.box_ovr_key.setToolTip(
+                ("可选的键位来自「按键」页配好的键盘键。" if press_match.by == "press"
+                 else "可选的键名来自「按键」页的坐标表。")
+                + "\n只能选表里有的：填一个表里没有的名字，引擎查不到会按失败处理。")
+
         # --- 本次点击坐标（只对 by=coords）--------------------------------
         # 坐标点击点哪里，在流程项里就该能改。以前只能去积木库改积木定义，
         # 而那会波及所有用这块积木的流程。
@@ -1208,6 +1245,9 @@ class FlowItemDialog(QDialog):
             form.addRow(_form_separator())
         if "text" in caps:
             form.addRow("<b>本次识别文字</b>", self.edit_ovr_text)
+            rows_added += 1
+        if "key" in caps and self.box_ovr_key is not None:
+            form.addRow("<b>本次按键</b>", self.box_ovr_key)
             rows_added += 1
         if "region" in caps:
             form.addRow("<b>本次限定区域</b>", _region_row(self, self.edit_ovr_region,
@@ -1546,6 +1586,12 @@ class FlowItemDialog(QDialog):
         # 两个都是 0 就当没填（回落到积木默认），避免写一堆无意义的 0
         if off[0] or off[1]:
             ovr["offset"] = off
+        # 换按键：引擎按定位方式落到 match.key（press/key）或 step.key
+        # （字面动作 key）。空字符串 = 不改，不写进 overrides。
+        if self.box_ovr_key is not None:
+            chosen = self.box_ovr_key.currentData()
+            if chosen:
+                ovr["key"] = str(chosen)
         seconds_text = self.edit_ovr_seconds.text().strip()
         if seconds_text:
             try:

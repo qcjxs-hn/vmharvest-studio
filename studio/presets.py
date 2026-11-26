@@ -190,16 +190,37 @@ def _input_text(_game: Game) -> list[Step]:
 # ---------------------------------------------------------------------------
 # 模拟器按键
 # ---------------------------------------------------------------------------
+#: 键位表里拿不到任何键盘键时用的**纯占位名**。
+#:
+#: 为什么不退而求其次拿第一个键位：键位表里的动作多数是 ``kind=coords``
+#: （"点屏幕这个坐标"），拿它去 press 等于去查一张根本没有的表——
+#: 引擎 `keymap.get(name)` 返回 None，最后按"按键失败"处理。
+#: 用户报过：装出来的「按模拟器键位」里默认写着 ``bag_tab_all``，
+#: 而那是坐标型键位，按下去什么都不会发生。
+PLACEHOLDER_PRESS_KEY = "bag"
+
+
+def press_key_options(game: Game | None) -> list[str]:
+    """能拿去按的键位名：``kind=key`` 的那些（按键盘键，才谈得上 press）。
+
+    坐标型键位不在里面——它是"点哪个坐标"，不是"按哪个键"。
+    """
+    if game is None:
+        return []
+    return [b.action for b in game.keys if b.kind == "key" and b.action]
+
+
+def coord_key_options(game: Game | None) -> list[str]:
+    """坐标表里的键名（``{"by": "key"}`` 查的就是这张表）。"""
+    if game is None:
+        return []
+    return [str(name) for name in game.coord_keys]
+
+
 def _first_press_key(game: Game | None) -> str:
-    """挑一个填进占位值的键位：优先按键表里第一个**键盘键**。"""
-    if game is not None:
-        for binding in game.keys:
-            if binding.kind == "key" and binding.key:
-                return binding.action
-        for binding in game.keys:
-            if binding.action:
-                return binding.action
-    return "bag"
+    """挑一个填进占位值的**键盘键**；没有就退回占位名。"""
+    options = press_key_options(game)
+    return options[0] if options else PLACEHOLDER_PRESS_KEY
 
 
 def _press_key(game: Game) -> list[Step]:
@@ -222,11 +243,10 @@ def _coord_key(game: Game) -> list[Step]:
     和"屏幕坐标"的区别是**坐标集中维护**：坐标写在 ``flow.json`` 的
     ``keymap`` 段里，改分辨率只改那一处，所有引用它的积木一起变。
     """
-    name = ""
-    if game is not None and game.coord_keys:
-        name = next(iter(game.coord_keys))
-    if not name:
-        name = _first_press_key(game)
+    options = coord_key_options(game)
+    # 坐标表是空的时候就别硬塞一个键位名——那在引擎里查不到坐标，
+    # `Match.resolve` 返回 None，表现为"这一步永远找不到"。
+    name = options[0] if options else "main_back_arrow"
     return [_step(f"按坐标键 {name}", "tap",
                   match=Match(by="key", key=name),
                   timeout=6.0, after_wait=0.8)]
@@ -534,7 +554,13 @@ OVERRIDABLE_BY_ACTION: dict[str, set[str]] = {
     # 与引擎 blocks.OVERRIDABLE 保持一一对应。改一处必须改另一处，
     # 否则界面给出的输入框在引擎那边会被 RuleError 拒绝。
     # offset：识别到文字后往旁边挪多少（"识别协议文字、点左边的方框"）。
-    "tap": {"text", "region", "score_min", "contains", "timeout", "after_wait", "offset"},
+    #
+    # key：换按键。引擎已放开（tap 白名单里有它，且落点按定位方式区分：
+    # press/key 定位落到 match.key，字面动作 key 落到 step.key）。
+    # studio 这边迟迟不给输入框，用户就没法"同一块积木在不同流程按不同的键"，
+    # 只能去积木库复制三份。
+    "tap": {"text", "region", "score_min", "contains", "timeout",
+            "after_wait", "offset", "key"},
     "long_press": {"text", "region", "score_min", "contains", "timeout", "after_wait", "offset"},
     "check": {"text", "region", "score_min", "contains", "timeout", "offset"},
     "shot": {"text", "region", "score_min", "contains", "timeout", "file", "masks", "crop"},
@@ -570,29 +596,46 @@ MATCH_PARAMS: frozenset[str] = frozenset(
 #: 靠 region 和 offset 定位置。
 COORDS_EXCLUDED: frozenset[str] = frozenset({"region", "offset"})
 
-#: 完全不看屏幕的定位方式：**只有"点哪里"这一个参数有意义**。
+#: 完全不看屏幕的定位方式：**能调的只有"哪个键"加两个时序参数**。
 #:
 #: 用户："模拟器按键映射这么用，没有对应积木？"
 #:
 #: ``press``（按模拟器键位）和 ``key``（按坐标表取坐标）都是**确定性的**：
 #: 要么发一个按键，要么查一张表，根本没有识别这一步。所以
 #: 「限定区域」「偏移」「识别文字」「置信度」全都无从谈起——
-#: 以前界面照列不误，用户填了也不会生效。
+#: 列出来就是让人填一个填了也不会生效的框。
 #:
-#: 只留下真正有用的：超时、点完等多久。
+#: 但 **``key`` 本身必须留着**：换按键才是这两类积木最常要调的东西
+#: （同一块积木，主流程按 bag、商行里按 x）。早先这里只留了
+#: timeout/after_wait，结果流程项对话框里**没有能指定按哪个键的框**——
+#: 用户报的"这三个积木填的框不对吧"就是它。
 SCREENLESS_KINDS: frozenset[str] = frozenset({"press", "key"})
-SCREENLESS_PARAMS: frozenset[str] = frozenset({"timeout", "after_wait"})
+SCREENLESS_PARAMS: frozenset[str] = frozenset({"key", "timeout", "after_wait"})
+
+
+#: 换按键这个参数，**只对"按某种键"的定位方式有意义**。
+#:
+#: 引擎 `OVERRIDABLE["tap"]` 是**按动作**列的，任何 tap 都能收 key。
+#: 但 OCR 点击根本没有按键：给了框，用户填一个键名，引擎照样接受、
+#: 执行时却什么也不发生（`rules.resolve` 走 OCR 分支，不看 key）。
+#: 所以再按**定位方式**过一遍，只留 press / key。
+KEY_OVERRIDE_KINDS: frozenset[str] = frozenset({"press", "key"})
 
 
 def _step_overridable(step) -> set[str]:
     """这一步**实际**能覆盖哪些参数（动作 + 定位方式一起看）。"""
     allowed = set(OVERRIDABLE_BY_ACTION.get(step.action, set()))
     match = getattr(step, "match", None)
+    if step.action != "key":
+        # 字面动作 key（系统键）的键名在 step.key 上，和定位方式无关，保留。
+        # 其余动作的 "key" 是"换按键"，只对 press/key 定位有意义。
+        if match is None or str(getattr(match, "by", "") or "") not in KEY_OVERRIDE_KINDS:
+            allowed -= {"key"}
     if match is None:
         return allowed - MATCH_PARAMS
     by = str(getattr(match, "by", "") or "")
     if by in SCREENLESS_KINDS:
-        # 不看屏幕的定位方式：只剩"超时"和"点完等多久"说得通
+        # 不看屏幕的定位方式：能调的只有"换哪个键"和两个时序参数
         return allowed & SCREENLESS_PARAMS
     if by != "ocr":
         allowed -= OCR_ONLY_PARAMS

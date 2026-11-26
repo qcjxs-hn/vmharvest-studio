@@ -12,7 +12,8 @@ import pytest
 
 from studio.model import Game, KeyBinding
 from studio.presets import (PRESET_GROUPS, PRESETS, install_presets,
-                            overridable_params, preset_by_key)
+                            overridable_params, press_key_options,
+                            preset_by_key)
 
 
 def _game():
@@ -66,14 +67,15 @@ def test_coord_key_uses_key_match():
 
 
 def test_coord_key_falls_back_when_coord_table_empty():
-    """坐标表是空的时候也不能生成一个空键名——那在引擎里是加载错误。"""
+    """坐标表是空的时候也不能生成一个**键位表里的名字**——
+    坐标键查的是 flow.json 的 keymap 坐标段，拿键位名去查必然查不到。"""
     game = Game(key="t", width=1280, height=720)
     game.keys.append(KeyBinding(action="bag", label="背包", key="b", kind="key"))
     install_presets(game, keys=["coord_key"])
     step = game.block_by_key("coord_key").steps[0]
     assert step.match.by == "key"
     assert step.match.key, "键名不能为空"
-    assert step.match.key == "bag"
+    assert step.match.key not in press_key_options(game), "不能拿键位名顶坐标键名"
 
 
 def test_fallback_block_also_uses_press():
