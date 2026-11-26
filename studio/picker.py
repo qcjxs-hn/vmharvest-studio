@@ -58,6 +58,13 @@ class Capture:
     game_height: int
     #: 实际截到的窗口标题，仅用于界面提示
     window_title: str = ""
+    #: 截图像素 / Qt 逻辑像素 的比值（100% 缩放时为 1.0）。
+    #:
+    #: 为什么必须有：``grab_client_bytes`` 抓的是**物理像素**，
+    #: 而 ``QDialog`` 里的鼠标事件是**逻辑像素**。系统缩放 125% 时，
+    #: 一个 1280 物理像素宽的窗口在 Qt 眼里只有 1024 逻辑像素——
+    #: 直接拿鼠标坐标去查像素，图上点左边，实际落到偏右的位置。
+    shot_scale: float = 1.0
 
     @property
     def matches_declared_resolution(self) -> bool:
@@ -85,15 +92,20 @@ class Capture:
         这里统一按「边界」语义输出（右 = left+width），再按**本次实际截到的
         客户区尺寸**缩放，并夹到画面内、保证 ``左<右``、``上<下``——
         否则引擎加载期会报错。
+
+        ⚠ 传入的矩形是 **Qt 逻辑坐标**，先乘 ``shot_scale`` 变回截图像素，
+        再按「游戏分辨率 / 截图尺寸」换算。少了这一步，系统缩放不是 100%
+        时整块区域会整体偏掉（而且偏多少跟位置成正比）。
         """
         if self.shot_width <= 0 or self.shot_height <= 0:
             return [0, 0, 1, 1]
+        k = self.shot_scale if self.shot_scale > 0 else 1.0
         sx = self.game_width / self.shot_width
         sy = self.game_height / self.shot_height
-        left = round(region_logical.left() * sx)
-        top = round(region_logical.top() * sy)
-        right = round((region_logical.left() + region_logical.width()) * sx)
-        bottom = round((region_logical.top() + region_logical.height()) * sy)
+        left = round(region_logical.left() * k * sx)
+        top = round(region_logical.top() * k * sy)
+        right = round((region_logical.left() + region_logical.width()) * k * sx)
+        bottom = round((region_logical.top() + region_logical.height()) * k * sy)
         left = max(0, min(left, self.game_width - 1))
         top = max(0, min(top, self.game_height - 1))
         right = max(left + 1, min(right, self.game_width))
@@ -104,13 +116,15 @@ class Capture:
         """把截图上的一个点换算成游戏坐标 ``(x, y)``。
 
         取点模式用：用户直接在图上点复选框，拿到的就是这个点在游戏里的位置。
+        和 :meth:`to_game` 一样，先乘 ``shot_scale`` 把逻辑坐标换回截图像素。
         """
         if self.shot_width <= 0 or self.shot_height <= 0:
             return (0, 0)
+        k = self.shot_scale if self.shot_scale > 0 else 1.0
         sx = self.game_width / self.shot_width
         sy = self.game_height / self.shot_height
-        x = round(point_logical.x() * sx)
-        y = round(point_logical.y() * sy)
+        x = round(point_logical.x() * k * sx)
+        y = round(point_logical.y() * k * sy)
         x = max(0, min(x, self.game_width - 1))
         y = max(0, min(y, self.game_height - 1))
         return (x, y)
@@ -174,7 +188,12 @@ def find_game_window(title_hint: str = "", allow_launcher: bool = False) -> int:
 
 
 def window_client_rect(hwnd: int) -> tuple[int, int, int, int] | None:
-    """返回窗口客户区在屏幕上的位置与尺寸 ``(x, y, w, h)``。"""
+    """返回窗口客户区在屏幕上的位置与尺寸 ``(x, y, w, h)``。
+
+    ⚠ **这里是物理像素**（BitBlt 抓的是物理像素），而 Qt 事件坐标是逻辑像素。
+    两者只在 100% 缩放下相同；125%/150% 系统缩放下差 1.25/1.5 倍。
+    拾取器构造时会把这段差距算进 ``Capture`` 的坐标换算里。
+    """
     if sys.platform != "win32" or not hwnd:
         return None
     import ctypes
@@ -191,6 +210,35 @@ def window_client_rect(hwnd: int) -> tuple[int, int, int, int] | None:
             max(1, rect.right - rect.left), max(1, rect.bottom - rect.top))
 
 
+def is_iconic(hwnd: int) -> bool:
+    """窗口是不是最小化了。
+
+    最小化（或被藏到 -32000,-32000）时 ``GetClientRect`` 返回 0×0 或 1×1，
+    BitBlt 抓出来是一张 **1×1 的黑图**。旧代码照单全收：用户看到一张黑屏、
+    或者"图是歪的"，点下去自然全是错的。
+    """
+    if sys.platform != "win32" or not hwnd:
+        return False
+    import ctypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    return bool(user32.IsIconic(hwnd))
+
+
+def restore_window(hwnd: int) -> None:
+    """把最小化的窗口还原并提到前面，好截一张正常尺寸的画面。"""
+    if sys.platform != "win32" or not hwnd:
+        return
+    import ctypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    try:
+        user32.ShowWindow(hwnd, 9)      # SW_RESTORE
+        user32.SetForegroundWindow(hwnd)
+    except OSError:
+        pass
+
+
 def grab_client_bytes(hwnd: int) -> tuple[bytes, int, int] | None:
     """用 Win32 BitBlt 把窗口客户区抓成原始 BGRA 字节。
 
@@ -202,6 +250,7 @@ def grab_client_bytes(hwnd: int) -> tuple[bytes, int, int] | None:
        主线程照样能超时回收界面。
 
     返回 ``(bgra_bytes, width, height)``；失败返回 None。
+    **尺寸是物理像素**，和 Qt 的逻辑坐标不是一回事，调用方必须换算。
     """
     if sys.platform != "win32" or not hwnd:
         return None
@@ -286,6 +335,17 @@ def grab_screen(game_width: int, game_height: int,
     rect = window_client_rect(hwnd) if hwnd else None
     if rect is not None:
         x, y, width, height = rect
+        # 最小化 / 被藏到屏幕外时 GetClientRect 是 0×0 或 1×1，
+        # BitBlt 只会抓回一张 1×1 的黑图——用户以为在图上点，其实点了张黑图。
+        # 先试着还原；还原不了就干脆不给图，让上层提示"把游戏窗口打开"。
+        if width <= 4 or height <= 4 or is_iconic(hwnd):
+            restore_window(hwnd)
+            rect = window_client_rect(hwnd)
+            if rect is None:
+                return None
+            x, y, width, height = rect
+            if width <= 4 or height <= 4:
+                return None
         # **尺寸以实际抓到的像素为准**：窗口可能刚被拖拽缩放，
         # GetClientRect 返回的值和实际像素可能差一帧。
         grabbed = grab_client_bytes(hwnd)
@@ -299,6 +359,9 @@ def grab_screen(game_width: int, game_height: int,
                 game_width=max(1, game_width),
                 game_height=max(1, game_height),
                 window_title=window_title,
+                # 截图是物理像素，Qt 事件是逻辑像素：这里把比值记下来，
+                # 换算时统一乘回去（100% 缩放下正好是 1.0，不影响老行为）。
+                shot_scale=_shot_scale(screen, shot_w, width),
             )
 
     pixmap = screen.grabWindow(0)
@@ -314,6 +377,30 @@ def grab_screen(game_width: int, game_height: int,
         game_height=max(1, game_height),
         window_title="",
     )
+
+
+def _shot_scale(screen, shot_px: int, logical_px: int) -> float:
+    """截图像素 / 逻辑像素 的比值。
+
+    优先拿 Qt 给的设备像素比（``devicePixelRatio``）：它就是"一个逻辑点
+    铺几个物理像素"。1.25/1.5/2.0 这类系统缩放直接体现在这里。
+
+    再和实测比值比一下：``GetClientRect`` 给的宽度是**物理像素**，
+    而 ``QDialog`` 收到的鼠标坐标是**逻辑像素**，两者之比就是真实倍率。
+    实测更可靠（有些驱动/宿主的 DPR 报得不老实），所以只要实测值在
+    合理范围内就用它，否则退回 DPR。
+    """
+    try:
+        dpr = float(screen.devicePixelRatio()) if screen is not None else 1.0
+    except (TypeError, ValueError):
+        dpr = 1.0
+    if dpr <= 0:
+        dpr = 1.0
+    if shot_px > 0 and logical_px > 0:
+        ratio = shot_px / logical_px
+        if 0.5 <= ratio <= 4.0:
+            return ratio
+    return dpr
 
 
 class RegionPicker(QDialog):
@@ -462,7 +549,7 @@ class RegionPicker(QDialog):
         rect = QRect(self._start, self._current).normalized()
         if rect.width() <= 0 or rect.height() <= 0:
             return
-        shown = rect
+        shown = self._to_image_rect(rect)
         if image is not None and not image.isNull():
             source = image.rect()
             if not source.contains(shown):
@@ -476,6 +563,26 @@ class RegionPicker(QDialog):
         painter.setPen(QPen(QColor("#22D3EE"), 2))
         painter.drawRect(rect.adjusted(0, 0, -1, -1))
         self._draw_size(painter, rect)
+
+    def _to_image_rect(self, rect: QRect) -> QRect:
+        """Widget（逻辑/布局）坐标 → 截图像素坐标。
+
+        放大预览时 widget 比截图大：``drawImage`` 把整张图铺满了整个 widget，
+        所以"把框里的原图再亮着画一遍"用的源矩形必须按同一个比例映射回去。
+        直接把 widget 坐标当图像坐标用，框里的高亮就会画到另一块上——
+        用户看到的就是"选框周围发虚、不是我框的那块"。
+
+        系统缩放（``DPR``）也吃在这一步里：widget 坐标本身就是设备无关的，
+        而图像是物理像素。
+        """
+        image = self.capture.image
+        if image is None or image.isNull():
+            return rect
+        kx = image.width() / max(1, self.width())
+        ky = image.height() / max(1, self.height())
+        return QRect(round(rect.left() * kx), round(rect.top() * ky),
+                     max(1, round(rect.width() * kx)),
+                     max(1, round(rect.height() * ky)))
 
     def _paint_crosshair(self, painter: QPainter) -> None:
         """取点模式：在鼠标位置画准星 + 实时坐标，让用户看清会点在哪。"""
