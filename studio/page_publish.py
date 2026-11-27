@@ -709,6 +709,8 @@ class PublishPage(QWidget):
         self._refresh_version_hint()
         self._refresh_server_card()
         self._refresh_ocr_card()
+        self._refresh_speed_card()
+        self._refresh_input_card()
 
     # ------------------------------------------------------------------
     # 发布服务（app 目标才有意义）
@@ -940,12 +942,24 @@ class PublishPage(QWidget):
             f"（等 {after}s / 重试 {tries} / 失败等 {missing}s），推送后生效", "ok")
 
     def _refresh_speed_card(self) -> None:
-        """只有 exe（desktop）目标才显示：speed 段目前只有桌面引擎认。"""
-        target = self.current_target
-        show = target is not None and target.kind == "desktop"
+        """执行速度卡片：**只要选了游戏就显示**，与目标是哪种无关。
+
+        以前这里写的是 ``target.kind == "desktop"``，于是：
+
+        * 页面默认选中的是目标列表里的**第一个**，如果它是调度器/模拟器键位，
+          这张卡片一进页面就是隐藏的——用户只能说"执行速度卡片没有了"；
+        * 换个目标就整张卡消失，没有任何地方说明它去哪了。
+
+        但速度是**脚本本身**的属性（写进 flow.json 的 speed 段），
+        不该因为换个推送目标就藏起来。目标用不上时在卡片里说明
+        "推给桌面 exe 才生效"，比把卡片藏掉清楚得多。
+        """
+        show = self.game is not None
         self.speed_card.setVisible(show)
-        if self.game is None or not show:
+        if not show:
             return
+        target = self.current_target
+        target_uses = target is not None and target.kind == "desktop"
         setting = self.game.speed or SpeedSetting()
         index = self.speed_preset.findData(setting.preset)
         self.speed_preset.blockSignals(True)
@@ -966,6 +980,11 @@ class PublishPage(QWidget):
             overrides.append(f"失败等 {setting.missing_wait}s")
         if overrides:
             parts.append("逐项覆盖：" + "、".join(overrides))
+        if not target_uses:
+            parts.append(
+                "<b>这一项只有桌面 exe 会读</b>：现在选的是"
+                f"「{target.name if target else '未选目标'}」，推送时这段不会生效，"
+                "但设置会存下来，换成桌面 exe 目标再推就带上了。")
         self.speed_hint.setText("<br>".join(parts))
 
     def _render_ocr_hint(self, setting: OcrSetting) -> None:
@@ -1247,6 +1266,10 @@ class PublishPage(QWidget):
         self.current_target = target
         self._rebuild_targets()
         self.refresh_validation()
+        self._refresh_ocr_card()
+        self._refresh_input_card()
+        self._refresh_speed_card()
+        self._refresh_server_card()
         self.changed.emit()
 
     def edit_target(self, ident: str) -> None:
@@ -1264,4 +1287,9 @@ class PublishPage(QWidget):
             self._tokens[target.id] = code
         self._rebuild_targets()
         self.refresh_validation()
+        # 目标类型可能被改了（比如从调度器改成桌面 exe）→ 各张卡的显隐要跟着重算
+        self._refresh_ocr_card()
+        self._refresh_input_card()
+        self._refresh_speed_card()
+        self._refresh_server_card()
         self.changed.emit()
