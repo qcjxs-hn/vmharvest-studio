@@ -210,6 +210,16 @@ def press_key_options(game: Game | None) -> list[str]:
     return [b.action for b in game.keys if b.kind == "key" and b.action]
 
 
+#: 坐标表里一个键名都没有时，用这个**明显是占位符**的名字。
+#:
+#: 不能随便挑一个真实键名（比如引擎内部用的 ``main_back_arrow``）：
+#: 引擎加载期会校验 ``by=key`` 引用的键名必须在 keymap 里
+#: （``rules._check_known_keys``），不存在的直接拒掉**整份脚本**。
+#: 用 ``<...>`` 包起来的名字一眼就能看出"这里还没填"，
+#: 而且形状上不可能是合法键名，不会和真键名撞车。
+PLACEHOLDER_COORD_KEY = "<改成坐标表里的键名>"
+
+
 def coord_key_options(game: Game | None) -> list[str]:
     """坐标表里的键名（``{"by": "key"}`` 查的就是这张表）。"""
     if game is None:
@@ -244,9 +254,9 @@ def _coord_key(game: Game) -> list[Step]:
     ``keymap`` 段里，改分辨率只改那一处，所有引用它的积木一起变。
     """
     options = coord_key_options(game)
-    # 坐标表是空的时候就别硬塞一个键位名——那在引擎里查不到坐标，
-    # `Match.resolve` 返回 None，表现为"这一步永远找不到"。
-    name = options[0] if options else "main_back_arrow"
+    # 坐标表是空的时候就填占位符：引擎加载期会检查这个键名在不在 keymap 里，
+    # 随便挑一个真名字（或留空）都会让**整份脚本**被拒。占位符至少一眼看得出。
+    name = options[0] if options else PLACEHOLDER_COORD_KEY
     return [_step(f"按坐标键 {name}", "tap",
                   match=Match(by="key", key=name),
                   timeout=6.0, after_wait=0.8)]

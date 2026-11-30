@@ -499,7 +499,7 @@ class KeysPage(QWidget):
                 from PySide6.QtWidgets import QApplication
                 QApplication.processEvents()
             detail = pick_point_detail(int(game.width), int(game.height),
-                                       window_title=game.name)
+                                       window_title=game.window_hint())
         finally:
             if original_pos is not None and _alive(top):
                 try:

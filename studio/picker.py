@@ -130,10 +130,22 @@ class Capture:
         return (x, y)
 
 
-def find_game_window(title_hint: str = "", allow_launcher: bool = False) -> int:
+def find_game_window(title_hint: str = "", allow_launcher: bool = False,
+                     expected_size: tuple[int, int] | None = None) -> int:
     """按标题关键字找游戏窗口，返回 HWND（找不到返回 0）。
 
-    优先精确匹配 ``title_hint``，其次放宽到包含匹配。
+    匹配顺序（前一个没命中才看下一个）：
+
+    1. 标题**完全等于** ``title_hint``
+    2. 标题**包含** ``title_hint``
+    3. 启动器窗口（仅 ``allow_launcher=True`` 时）
+    4. **客户区尺寸恰好等于** ``expected_size`` 的唯一窗口
+
+    第 4 档是给"窗口标题和游戏名毫无关系"的情况兜底的：实测游戏叫
+    「鹿鼎记怀旧」、窗口叫「鹿鼎记 · 自动上号截图」，按名字永远匹配不到，
+    用户看到的就是"明明有窗口，就是不给框选"。尺寸对得上通常只有一个，
+    有两个同尺寸的就放弃——猜错比找不到更糟。
+
     ``flow.json`` 里的坐标是**游戏客户区坐标**（exe 用 ClientToScreen 换算），
     所以拾取器必须知道是哪个窗口才能截对。
 
@@ -181,10 +193,95 @@ def find_game_window(title_hint: str = "", allow_launcher: bool = False) -> int:
         return True
 
     user32.EnumWindows(callback, 0)
+    # 1) 标题完全一致 → 2) 标题包含 → 3) 启动器窗口
     for pool in (exact, fuzzy, launcher_hits):
         if pool:
             return pool[0]
+
+    # 4) 都匹配不上：退回"**恰好就是这个分辨率**的那个窗口"。
+    #
+    # 为什么需要这一档：游戏窗口的标题经常和游戏名毫无关系
+    # （游戏叫「鹿鼎记怀旧」，窗口叫「鹿鼎记 · 自动上号截图」），
+    # 按名字永远匹配不到。但脚本里写着分辨率，而用户拾取时多半就是
+    # 在"脚本声明的那块画面"上点——尺寸对得上的窗口通常只有一个。
+    #
+    # 只认**唯一**的尺寸匹配；有两个同尺寸的窗口就放弃（猜错比找不到更糟）。
+    if expected_size and expected_size[0] > 4 and expected_size[1] > 4:
+        same: list[int] = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def by_size(hwnd, _lparam):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            if user32.GetWindowTextLengthW(hwnd) <= 0:
+                return True
+            rect = wintypes.RECT()
+            if not user32.GetClientRect(hwnd, ctypes.byref(rect)):
+                return True
+            if (rect.right - rect.left, rect.bottom - rect.top) == expected_size:
+                same.append(hwnd)
+            return True
+
+        try:
+            user32.EnumWindows(by_size, 0)
+        except OSError:
+            return 0
+        if len(same) == 1:
+            return same[0]
     return 0
+
+
+def describe_visible_windows(limit: int = 12) -> str:
+    """列出当前**看得见的**顶层窗口：标题 + 客户区尺寸。
+
+    用途：找不到游戏窗口时把这份清单摆给用户看。用户明明看着窗口在那儿，
+    回一句"没找到"等于没信息——游戏窗口标题常常和游戏名不一样
+    （启动器拉起的游戏，窗口可能叫别的名字）。
+
+    只列有标题、可见、客户区够大的窗口；自身的 studio 窗口也列进去，
+    用户至少能认出"哪个是游戏"。
+    """
+    if sys.platform != "win32":
+        return "（只有 Windows 支持自动列窗口）"
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    rows: list[tuple[str, int, int]] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def callback(hwnd, _lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        buffer = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buffer, length + 1)
+        title = buffer.value.strip()
+        if not title:
+            return True
+        rect = wintypes.RECT()
+        user32.GetClientRect(hwnd, ctypes.byref(rect))
+        width = rect.right - rect.left
+        height = rect.bottom - rect.top
+        if width < 64 or height < 64:
+            return True          # 工具条/托盘图标之类，列出来只会干扰
+        rows.append((title, width, height))
+        return True
+
+    try:
+        user32.EnumWindows(callback, 0)
+    except OSError:
+        return "（列举窗口失败）"
+    if not rows:
+        return "（一个可见窗口都没有？先把游戏窗口打开）"
+    rows.sort(key=lambda r: -(r[1] * r[2]))
+    shown = rows[:max(1, limit)]
+    lines = [f"   · {title}　{width}×{height}" for title, width, height in shown]
+    if len(rows) > len(shown):
+        lines.append(f"   …… 还有 {len(rows) - len(shown)} 个没列出来")
+    return "\n".join(lines)
 
 
 def window_client_rect(hwnd: int) -> tuple[int, int, int, int] | None:
@@ -331,7 +428,8 @@ def grab_screen(game_width: int, game_height: int,
     if screen is None:
         return None
 
-    hwnd = find_game_window(window_title)
+    hwnd = find_game_window(window_title,
+                            expected_size=(int(game_width), int(game_height)))
     rect = window_client_rect(hwnd) if hwnd else None
     if rect is not None:
         x, y, width, height = rect
@@ -965,7 +1063,8 @@ def _capture_blocking(game_width: int, game_height: int,
     import threading
     import time
 
-    hwnd = find_game_window(window_title, allow_launcher=allow_launcher)
+    hwnd = find_game_window(window_title, allow_launcher=allow_launcher,
+                            expected_size=(int(game_width), int(game_height)))
     state: dict[str, object] = {"data": None}
 
     def worker() -> None:

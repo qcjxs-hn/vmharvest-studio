@@ -1233,6 +1233,17 @@ class LaunchSetting:
     #:
     #: 引擎实测过的范围：宽 320~3840、高 240~2160，超出直接忽略并打日志。
     window_size: tuple[int, int] | None = None
+    #: 游戏窗口的标题（**可选**）。空 = 按游戏名去匹配窗口。
+    #:
+    #: 为什么需要：studio 的拾取要按标题找游戏窗口，而**游戏名和窗口标题
+    #: 经常不是一回事**——实测「鹿鼎记怀旧」的窗口标题是
+    #: 「鹿鼎记 · 自动上号截图」，按游戏名匹配永远找不到，用户看到的就是
+    #: "明明有窗口，就是不给框选"。
+    #:
+    #: 这里只存**一个标题片段**，用来找窗口；它不进 ``launch.json``
+    #: （那是采集端的事，采集端有自己的 ``game_exe``/``launcher``），
+    #: 也不需要引擎认。
+    window_title: str = ""
 
     #: 点启动按钮能用的方式（跟 InputSetting.MODES 同名，语义一致）
     CLICK_MODES = ("auto", "send", "post")
@@ -1267,6 +1278,20 @@ class LaunchSetting:
         if self.window_size is not None:
             data["window_size"] = [int(self.window_size[0]),
                                    int(self.window_size[1])]
+        # window_title 是 studio 自己找窗口用的，**故意不写进 launch.json**
+        # （见 Game.launch 字段说明与 Game.window_hint）。它由 Game.as_dict 单独存。
+        return data
+
+    def studio_dict(self) -> dict[str, Any]:
+        """studio 自己那份（``studio.json``）：launch.json 的内容 + 窗口标题。
+
+        拆成两个方法而不是一个：``as_dict()`` 的产物**直接推给采集端**，
+        多一个它不认的键只会让人以为采集端会用它。
+        """
+        data = self.as_dict()
+        title = (self.window_title or "").strip()
+        if title:
+            data["window_title"] = title
         return data
 
     @classmethod
@@ -1287,6 +1312,7 @@ class LaunchSetting:
             launch_timeout_s=float(raw.get("launch_timeout_s") or 120.0),
             prefer_launcher=bool(raw.get("prefer_launcher", True)),
             window_size=cls.parse_size(raw.get("window_size")),
+            window_title=str(raw.get("window_title") or "").strip(),
         )
 
     @classmethod
@@ -1748,6 +1774,20 @@ class Game:
     updated: str = field(default_factory=now_iso)
 
     # --- 查询 ---------------------------------------------------------
+    def window_hint(self) -> str:
+        """拾取/截图时拿去**找窗口**的标题片段。
+
+        优先用 ``launch.window_title``（用户在「游戏」页填的），
+        没填才退回游戏名。两者不一样是常态：实测「鹿鼎记怀旧」的窗口标题
+        是「鹿鼎记 · 自动上号截图」——按游戏名找永远找不到，
+        用户看到的就是"明明有窗口，就是不给框选"。
+        """
+        launch = getattr(self, "launch", None)
+        explicit = (getattr(launch, "window_title", "") or "").strip() if launch else ""
+        if explicit:
+            return explicit
+        return (self.name or "").strip() or self.key
+
     def key_labels(self) -> dict[str, str]:
         return {k.action: k.label for k in self.keys}
 
@@ -2246,7 +2286,7 @@ class Game:
             "input_mode": self.input_mode.as_dict() if self.input_mode is not None else None,
             "speed": self.speed.as_dict() if self.speed is not None else None,
             "failure": self.failure.as_dict() if self.failure is not None else None,
-            "launch": self.launch.as_dict() if self.launch is not None else None,
+            "launch": self.launch.studio_dict() if self.launch is not None else None,
             "calibration": [a.as_dict() for a in self.calibration],
             "created": self.created, "updated": self.updated,
         }
@@ -2355,6 +2395,43 @@ class Game:
                 elif any(int(v) < 0 for v in tap):
                     issues.append(Issue("error", where, "tap 坐标不能为负"))
 
+    def _validate_known_keys(self, block, issues: list[Issue]) -> None:
+        """``by=press`` / ``by=key`` 引用的键名必须真的存在。
+
+        引擎加载期会做这件事（``rules._check_known_keys``）：引用一个
+        keymap 里没有的键名，会**拒掉整份脚本**，采集端一个游戏都跑不起来。
+        在 studio 里先拦下来，比推下去等引擎报错好得多——尤其是这个错误
+        会让**所有游戏**都加载失败。
+
+        * ``by=key`` （坐标键）→ 查 ``flow.json`` 的 keymap 坐标段
+        * ``by=press``（模拟器键位）→ 查 ``keymap.<游戏>.json`` 的动作名
+        """
+        where = f"积木 {block.label or block.key}"
+        coord_names = set(self.keymap_coords())
+        press_names = set(self.press_keys())
+        stack = list(block.steps)
+        while stack:
+            step = stack.pop()
+            stack.extend(getattr(step, "then_steps", None) or [])
+            stack.extend(getattr(step, "else_steps", None) or [])
+            for match in (getattr(step, "match", None),
+                          getattr(step, "when", None),
+                          getattr(step, "expect", None)):
+                if match is None or not getattr(match, "key", ""):
+                    continue
+                if match.by == "key" and match.key not in coord_names:
+                    available = "、".join(sorted(coord_names)) or "（坐标表是空的）"
+                    issues.append(Issue(
+                        "error", where,
+                        f"坐标键「{match.key}」不在坐标表里。可用：{available}",
+                        "到「按键映射」页把键名加进坐标表，或改成表里已有的名字"))
+                elif match.by == "press" and press_names and match.key not in press_names:
+                    available = "、".join(sorted(press_names))
+                    issues.append(Issue(
+                        "warn", where,
+                        f"按键「{match.key}」不在键位表里（会退回按坐标点）。可用：{available}",
+                        "到「按键映射」页把它配成键盘键，或确认 keymap 里有同名坐标"))
+
     def validate(self) -> list[Issue]:
         issues: list[Issue] = []
         if not GAME_KEY_RE.fullmatch(self.key or ""):
@@ -2395,6 +2472,7 @@ class Game:
             block_keys.add(block.key)
         for block in self.blocks:
             block.validate(f"积木 {block.label or block.key}", issues, block_keys)
+            self._validate_known_keys(block, issues)
         # use 成环检测
         state: dict[str, int] = {}
 

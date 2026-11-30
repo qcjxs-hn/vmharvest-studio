@@ -1433,7 +1433,7 @@ class FlowItemDialog(QDialog):
                 QApplication.processEvents()
             detail = pick_point_detail(
                 int(self.game.width), int(self.game.height),
-                window_title=self.game.name)
+                window_title=self.game.window_hint())
         finally:
             if original_pos is not None and _alive(top):
                 try:
@@ -1492,7 +1492,7 @@ class FlowItemDialog(QDialog):
                 QApplication.processEvents()
 
             point = pick_point(int(self.game.width), int(self.game.height),
-                               window_title=self.game.name)
+                               window_title=self.game.window_hint())
         finally:
             if original_pos is not None and _alive(top):
                 try:
@@ -1777,9 +1777,9 @@ def _pick_with_move(dialog: QWidget, game, point_mode: bool = False):
         if point_mode:
             from .picker import pick_point
             return pick_point(int(game.width), int(game.height),
-                              window_title=game.name)
+                              window_title=game.window_hint())
         return pick_region(int(game.width), int(game.height),
-                           hide_widget=None, window_title=game.name)
+                           hide_widget=None, window_title=game.window_hint())
     finally:
         if original_pos is not None and _alive(top):
             try:
@@ -1851,7 +1851,7 @@ def _region_row(dialog: QWidget, line: QLineEdit, game: Game,
                 from PySide6.QtWidgets import QApplication
                 QApplication.processEvents()
             region = pick_region(int(game.width), int(game.height), hide_widget=None,
-                                 window_title=game.name)
+                                 window_title=game.window_hint())
         finally:
             if original_pos is not None and _alive(top):
                 try:
@@ -1911,16 +1911,30 @@ def _ocr_region_text(game, dialog: QWidget | None = None) -> tuple[str, str]:
     """
     from .picker import find_game_window, pick_region_with_image
 
-    hwnd = find_game_window(game.name, allow_launcher=True)
+    # 先把**看得见的窗口**列出来（标题 + 尺寸），失败时原样告诉用户，
+    # 别只说"没找到"——用户明明看着窗口在那儿，这句话等于没信息。
+    # 这是实测踩过的：游戏是启动器拉起的，窗口标题和游戏名不一样
+    # （「鹿鼎记怀旧」的游戏窗口可能叫别的），按名字匹配永远对不上。
+    hwnd = find_game_window(game.window_hint(), allow_launcher=True,
+                            expected_size=(int(game.width), int(game.height)))
     if not hwnd:
-        return "", (f"没找到「{game.name}」的游戏窗口，也没找到它的启动器窗口。\n"
-                    f"先把游戏或启动器打开，再点框选识别。")
+        from .picker import describe_visible_windows
+        listing = describe_visible_windows(12)
+        return "", (f"没找到「{game.name}」的窗口：按这个名字匹配不到任何可见窗口。\n\n"
+                    f"当前屏幕上看得见的窗口：\n{listing}\n"
+                    "游戏窗口的标题往往和游戏名不一样（比如启动器叫「XX启动器」、"
+                    "游戏叫「XX」）。到「游戏」页把「窗口标题」填成列表里那个名字即可；\n"
+                    "或者直接把游戏窗口切到前台再点一次框选。\n\n"
+                    "也可以直接在左边手填。")
 
     snap = pick_region_with_image(int(game.width), int(game.height),
-                                  window_title=game.name, allow_launcher=True)
+                                  window_title=game.window_hint(), allow_launcher=True)
     if snap is None:
         # 用户取消，或者截图失败。两种都不该弹窗（截图失败极少见）
         return "", ""
+    if snap.image is None or snap.image.isNull() or snap.shot_width <= 1:
+        return "", ("抓到的画面是空的（窗口可能刚最小化/切换过）。\n"
+                    "把游戏窗口切到前台再点一次框选识别。")
 
     from .ocr_probe import read_png_region_text
 

@@ -679,6 +679,33 @@ class GamePage(QWidget):
         click_mode_row.addWidget(cap3)
         click_mode_row.addWidget(self.cbo_click_mode, 1)
         launch.add_layout(click_mode_row)
+
+        # 游戏窗口标题：**拾取时按它找窗口**。
+        # 为什么必须有这一项：实测「鹿鼎记怀旧」的窗口标题是
+        # 「鹿鼎记 · 自动上号截图」——按游戏名匹配永远找不到窗口，
+        # 用户点「框选识别」只会得到"没找到游戏窗口"，明明窗口就在眼前。
+        title_row = QHBoxLayout()
+        title_row.setSpacing(8)
+        cap_title = QLabel("游戏窗口标题")
+        cap_title.setObjectName("Muted")
+        title_row.addWidget(cap_title)
+        self.f_window_title = QLineEdit()
+        self.f_window_title.setPlaceholderText(
+            "留空 = 按游戏名找。窗口标题和游戏名不一样时填它（一部分即可）")
+        self.f_window_title.editingFinished.connect(self._on_window_title_edited)
+        title_row.addWidget(self.f_window_title, 1)
+        btn_pick_window = QPushButton("从窗口列表选")
+        btn_pick_window.setObjectName("Ghost")
+        btn_pick_window.setCursor(Qt.PointingHandCursor)
+        btn_pick_window.setToolTip(
+            "列出当前所有可见窗口，点一个就填进来。\n"
+            "找不到游戏窗口时，多半是标题和游戏名不一样。")
+        btn_pick_window.clicked.connect(self._pick_window_title)
+        title_row.addWidget(btn_pick_window)
+        launch.add_layout(title_row)
+        self.window_title_hint = _hint_label("")
+        launch.add(self.window_title_hint)
+
         launch.add(_hint_label(
             "这只管启动器上那一下。采集过程用什么方式，在「发布推送」页的"
             "「操作模式」里配——两者互不影响。"))
@@ -1312,12 +1339,14 @@ class GamePage(QWidget):
             self.chk_check.setChecked(launch.check_after_click)
             index = self.cbo_click_mode.findData(launch.click_mode)
             self.cbo_click_mode.setCurrentIndex(max(0, index))
+            self.f_window_title.setText(launch.window_title)
         finally:
             self._loading = False
         self._sync_click_mode()
         self._sync_window_size()
         self._rebuild_slots()
         self._refresh_launch_hint()
+        self._refresh_window_title_hint()
 
     def _sync_click_mode(self) -> None:
         """不点启动器按钮时，选点法没意义，置灰但保留值。"""
@@ -1427,6 +1456,85 @@ class GamePage(QWidget):
         self.current.updated = now_iso()
         self._rebuild_slots()
         self.changed.emit()
+
+    def _on_window_title_edited(self) -> None:
+        """窗口标题改了：存进 launch（**不写 launch.json**，只给 studio 找窗口用）。"""
+        if self._loading or self.current is None:
+            return
+        launch = self._ensure_launch()
+        launch.window_title = self.f_window_title.text().strip()
+        self.current.updated = now_iso()
+        self._refresh_window_title_hint()
+        self.changed.emit()
+
+    def _refresh_window_title_hint(self) -> None:
+        game = self.current
+        if game is None:
+            return
+        explicit = (game.launch.window_title if game.launch else "") or ""
+        if explicit:
+            hwnd = 0
+            try:
+                from .picker import find_game_window
+                hint = game.window_hint()
+                hwnd = find_game_window(hint, allow_launcher=True)
+                shown = "找得到" if hwnd else "现在找不到"
+                self.window_title_hint.setText(
+                    f"拾取时按「{hint}」找窗口：{shown}。"
+                    "（这项只给 studio 找窗口用，不会写进 launch.json）")
+            except Exception:  # noqa: BLE001 —— 列窗口失败不该影响表单
+                self.window_title_hint.setText(
+                    f"拾取时按「{hint}」找窗口。（这项只给 studio 找窗口用）")
+        else:
+            self.window_title_hint.setText(
+                f"留空 = 按游戏名「{game.name}」找窗口。\n"
+                "游戏窗口标题和游戏名不一样时（很常见），这里必须填窗口上那几个字。")
+
+    def _pick_window_title(self) -> None:
+        """列出当前可见窗口，点一个填进「游戏窗口标题」。"""
+        from .picker import describe_visible_windows, find_game_window
+
+        listing = describe_visible_windows(16)
+        dialog = QDialog(self)
+        dialog.setWindowTitle("选游戏窗口")
+        dialog.setMinimumWidth(460)
+        box = QVBoxLayout(dialog)
+        box.addWidget(_hint_label(
+            "下面是当前看得见的窗口。点游戏那个——填进来的是它的标题。\n"
+            "填完 studio 就会按这个标题找窗口，框选/拾取才能用。"))
+        from PySide6.QtWidgets import QListWidget
+        listing_widget = QListWidget()
+        titles: list[str] = []
+        for line in listing.splitlines():
+            text = line.strip().lstrip("·").strip()
+            if not text or text.startswith("……"):
+                continue
+            # "标题　1280×720" → 只留标题
+            title = text.rsplit("　", 1)[0].strip()
+            if title:
+                titles.append(title)
+                listing_widget.addItem(text)
+        box.addWidget(listing_widget, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("用这个")
+        buttons.button(QDialogButtonBox.Ok).setObjectName("Primary")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        box.addWidget(buttons)
+        listing_widget.itemDoubleClicked.connect(lambda _i: dialog.accept())
+        if dialog.exec() != QDialog.Accepted:
+            return
+        row = listing_widget.currentRow()
+        if not 0 <= row < len(titles):
+            return
+        self.f_window_title.setText(titles[row])
+        self._on_window_title_edited()
+        hwnd = find_game_window(self.f_window_title.text(), allow_launcher=True)
+        self.notify.emit(
+            f"已把窗口标题设为「{titles[row]}」" + ("，现在能找到这个窗口" if hwnd
+                                              else "，但当前找不到这个窗口"),
+            "ok" if hwnd else "warn")
 
     def _refresh_launch_hint(self) -> None:
         game = self.current

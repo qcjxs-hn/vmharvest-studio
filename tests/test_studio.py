@@ -543,6 +543,9 @@ def test_shipped_default_configs_parse_in_engine() -> None:
 
     这条防的是"配了但不生效"之外更糟的情况：写错一个 key 让**整份脚本**
     解析失败，采集端一个游戏都跑不起来。
+
+    失败时把 studio 自己的校验结果一并打出来——引擎那条错误只说
+    "引用了映射表里没有的按键"，不带"该去哪个页面改"，用户看不出怎么修。
     """
     engine_flows = pytest.importorskip("vmharvest.flows")
     import tempfile
@@ -554,7 +557,16 @@ def test_shipped_default_configs_parse_in_engine() -> None:
         assert result.ok, f"{game.key}: {result.message}"
         flow = json.loads((tmp / "releases" / game.key / result.version /
                            "flow.json").read_text(encoding="utf-8"))
-        parsed = engine_flows.parse_game_flow(flow)   # 解析失败直接抛
+        try:
+            parsed = engine_flows.parse_game_flow(flow)   # 解析失败直接抛
+        except Exception as error:  # noqa: BLE001 —— 把 studio 的提示一起带出来
+            hints = [f"  · {i.where}：{i.message}"
+                     + (f"（{i.fix}）" if getattr(i, "fix", "") else "")
+                     for i in game.validate() if i.level == "error"]
+            raise AssertionError(
+                f"{game.key} 推出去的 flow.json 引擎解析不了：{error}\n"
+                + ("studio 侧校验也报了同样的问题：\n" + "\n".join(hints)
+                   if hints else "studio 侧校验没发现问题——校验规则需要补")) from error
         assert parsed.dismiss, f"{game.key}: 弹窗配置被引擎丢了"
 
 
@@ -5570,7 +5582,8 @@ def test_pick_region_restores_enabled_state() -> None:
     original_exec = picker_mod.RegionPicker.exec
     try:
         picker_mod.grab_client_bytes = fake_grab
-        picker_mod.find_game_window = lambda title="", allow_launcher=False: 12345
+        picker_mod.find_game_window = (
+            lambda title="", allow_launcher=False, expected_size=None: 12345)
         picker_mod.window_client_rect = lambda hwnd: (0, 0, 64, 32)
 
         host = QWidget()
