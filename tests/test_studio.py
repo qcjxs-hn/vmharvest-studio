@@ -99,7 +99,10 @@ def test_advance_comment_preserved() -> None:
 def test_unknown_key_binding_is_an_error() -> None:
     game = demo_workspace().games[0]
     game.blocks[1].steps[0].match.key = "not_in_keymap"
-    assert any("keymap 里没有" in e.message for e in game.errors())
+    # 同一件事只报一条（按积木粒度），消息里带"可用的名字"
+    errors = [e for e in game.errors() if "not_in_keymap" in e.message]
+    assert len(errors) == 1, [e.message for e in game.errors()]
+    assert "可用" in errors[0].message
 
 
 def test_coordinate_out_of_screen_is_an_error() -> None:
@@ -1548,7 +1551,9 @@ def test_key_action_outside_keymap_is_an_error() -> None:
                          steps=[Step(name="点", action="tap",
                                      match=Match(by="key", key="nowhere"))])]
     issues = [i for i in game.validate() if i.level == "error"]
-    assert any("keymap" in i.message for i in issues), [i.message for i in issues]
+    assert any("nowhere" in i.message for i in issues), [i.message for i in issues]
+    # 同一件事只报一条：以前逐步骤检查 + 积木检查各报一条
+    assert len([i for i in issues if "nowhere" in i.message]) == 1
 
 
 # ---------------------------------------------------------------------------

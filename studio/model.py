@@ -333,7 +333,9 @@ class Match:
             if self.x is None or self.y is None or self.x < 0 or self.y < 0:
                 issues.append(Issue("error", where, "坐标必须是非负整数"))
         elif self.by in ("key", "press"):
-            if not KEY_NAME_RE.fullmatch(self.key or ""):
+            # 占位符由 Game._validate_known_keys 单独报（那条会说清怎么配），
+            # 这里再报一次"键名不合法"只是同一件事换个说法。
+            if not is_placeholder_key(self.key) and not KEY_NAME_RE.fullmatch(self.key or ""):
                 issues.append(Issue("error", where, f"键名不合法：{self.key!r}",
                                     "小写字母开头，仅 a-z 0-9 _"))
         elif self.by == "id":
@@ -1695,6 +1697,16 @@ def _int_or_zero(value: Any) -> int:
     return number if number > 0 else 0
 
 
+def is_placeholder_key(name: str) -> bool:
+    """这个键名是不是 studio 自己塞的占位符（``<改成坐标表里的键名>``）。
+
+    占位符和"用户填错了名字"要分开说：前者根本没配过，后者配错了。
+    混在一起报"不在坐标表里"，用户看到的是一句废话。
+    """
+    text = str(name or "").strip()
+    return text.startswith("<") and text.endswith(">")
+
+
 def _parse_calibration(raw: Any) -> list:
     """读标定锚点。坏数据直接丢掉，不能让一个手改坏的 json 打不开工程。"""
     from .calibration import Anchor
@@ -2395,6 +2407,12 @@ class Game:
                 elif any(int(v) < 0 for v in tap):
                     issues.append(Issue("error", where, "tap 坐标不能为负"))
 
+    #: 引擎 keywindow 内置、不用配就能按的键（``vmharvest/keywindow.py``）
+    BUILTIN_PRESS_KEYS = frozenset({
+        "esc", "back", "home", "enter", "del", "tab", "space",
+        "left", "up", "right", "down", "pgup", "pgdn", "end",
+    })
+
     def _validate_known_keys(self, block, issues: list[Issue]) -> None:
         """``by=press`` / ``by=key`` 引用的键名必须真的存在。
 
@@ -2404,11 +2422,18 @@ class Game:
         会让**所有游戏**都加载失败。
 
         * ``by=key`` （坐标键）→ 查 ``flow.json`` 的 keymap 坐标段
-        * ``by=press``（模拟器键位）→ 查 ``keymap.<游戏>.json`` 的动作名
+        * ``by=press``（模拟器键位）→ 查 ``keymap.<游戏>.json`` 的动作名，
+          外加引擎 keywindow 内置的那些键（esc/back/tab…不用配）
+
+        **占位符单独一条**：``<改成坐标表里的键名>`` 这类名字是 studio
+        自己塞进去提醒用户"这里还没填"的。对它说"不在坐标表里"等于
+        废话——答案直接是"去坐标表加一行，或把这块积木的键名改掉"。
         """
         where = f"积木 {block.label or block.key}"
         coord_names = set(self.keymap_coords())
         press_names = set(self.press_keys())
+        known_press = press_names | self.BUILTIN_PRESS_KEYS
+        reported: set[tuple[str, str]] = set()
         stack = list(block.steps)
         while stack:
             step = stack.pop()
@@ -2419,18 +2444,33 @@ class Game:
                           getattr(step, "expect", None)):
                 if match is None or not getattr(match, "key", ""):
                     continue
-                if match.by == "key" and match.key not in coord_names:
+                key = str(match.key)
+                if (match.by, key) in reported:
+                    continue
+                reported.add((match.by, key))
+                if is_placeholder_key(key):
+                    issues.append(Issue(
+                        "error", where,
+                        f"键名还是占位符「{key}」，没换成真名字——引擎会拒绝加载",
+                        "① 到「按键映射」页加一行（坐标键填 X/Y，模拟器键位填键盘键）；\n"
+                        "② 或者删掉这块积木——它现在只是让你记着该配这个键"))
+                elif match.by == "key" and key not in coord_names:
                     available = "、".join(sorted(coord_names)) or "（坐标表是空的）"
                     issues.append(Issue(
                         "error", where,
-                        f"坐标键「{match.key}」不在坐标表里。可用：{available}",
+                        f"坐标键「{key}」不在坐标表里。可用：{available}",
                         "到「按键映射」页把键名加进坐标表，或改成表里已有的名字"))
-                elif match.by == "press" and press_names and match.key not in press_names:
-                    available = "、".join(sorted(press_names))
+                elif match.by == "press" and known_press and key not in known_press:
+                    # "可用"里只列**这个游戏自己的键位**。把内置键
+                    # （back/del/esc/home/…）也堆进来，一串十几个名字反而
+                    # 淹没了真正该看的那几个。
+                    available = ("、".join(sorted(press_names))
+                                 or "（这个游戏还没配任何键盘键）")
                     issues.append(Issue(
                         "warn", where,
-                        f"按键「{match.key}」不在键位表里（会退回按坐标点）。可用：{available}",
-                        "到「按键映射」页把它配成键盘键，或确认 keymap 里有同名坐标"))
+                        f"按键「{key}」不在键位表里。这个游戏配好的键盘键：{available}",
+                        "到「按键映射」页把它配成键盘键，或确认 keymap 里有同名坐标；\n"
+                        "内置键（esc/back/home/enter/del/tab…）不用配，直接填就能按"))
 
     def validate(self) -> list[Issue]:
         issues: list[Issue] = []
@@ -2534,40 +2574,9 @@ class Game:
                             f"引用了不存在的片段：@{frag}",
                             "在「流程编排」里新建片段，或去掉这个引用"))
 
-        # 键位引用检查。
-        #
-        # 引擎的真实规则（vmharvest/rules.py::_check_known_keys）**只校验
-        # ``by: "key"`` 必须在 keymap 里**；``by: "press"`` 走的是模拟器的
-        # PC 键盘（esc/back/tab…由 keywindow 直接发），不受 keymap 约束。
-        # 所以这里只拦 key，press 只在键位表**声称**支持它却又没配坐标时提示。
-        press_actions = {k.action for k in self.keys if k.kind == "key"}
-        keymap_names = set(self.keymap_coords())
-        #: 引擎 keywindow 内置、无需用户配置就能按的键
-        BUILTIN_PRESS_KEYS = {
-            "esc", "back", "home", "enter", "del", "tab", "space",
-            "left", "up", "right", "down", "pgup", "pgdn", "end",
-        }
-        warned_press: set[str] = set()
-        for block in self.blocks:
-            for index, step in enumerate(block.steps):
-                for where_suffix, m in (("", step.match), ("（完成判定）", step.expect),
-                                        ("（前置条件）", step.when)):
-                    if m is None:
-                        continue
-                    if m.by == "key" and m.key not in keymap_names:
-                        issues.append(Issue(
-                            "error", f"积木 {block.label} · 步骤 {index + 1}{where_suffix}",
-                            f"keymap 里没有这个键位：{m.key}",
-                            "去「按键映射」页添加它的坐标"))
-                    if (m.by == "press" and m.key not in BUILTIN_PRESS_KEYS
-                            and m.key not in press_actions and m.key not in warned_press):
-                        warned_press.add(m.key)
-                        issues.append(Issue(
-                            "warn", f"积木 {block.label} · 步骤 {index + 1}{where_suffix}",
-                            f"按的是模拟器键位 {m.key}，但它不在键位表里",
-                            "若模拟器里确实没绑这个键，运行时会按不动；"
-                            "去「按键映射」页补一行 kind=键盘键 的键位即可"))
-
+        # 键位引用检查**统一在 _validate_known_keys 里做**（按积木粒度，
+        # 报错会带上"可用的名字"）。这里不再重复逐步骤报一遍，
+        # 否则同一个缺失会变成两条错误，用户以为有两个问题。
         if self.active_flow and self.active_flow not in flow_keys:
             issues.append(Issue("warn", "流程", f"默认流程 {self.active_flow} 不存在，推送时用第一个"))
 
