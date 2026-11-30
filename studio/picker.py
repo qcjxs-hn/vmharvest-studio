@@ -890,14 +890,35 @@ class PickSnapshot:
     框选识别必须拿**同一张图**去裁剪。事后再截一次游戏窗口不可靠——
     拾取器是置顶全屏窗口，它一关，studio 主窗口立刻恢复显示，
     这时 BitBlt 截到的可能是还没刷新或压着别的窗口的画面。
+
+    ``shot_width`` / ``shot_height`` 是这张图**截到时的真实像素尺寸**。
+    调用方拿它判断"这张图是不是废的"（0×0 / 1×1 的黑图、以及
+    "窗口和脚本声明的分辨率不一样"），所以必须一起带回来——
+    只有 image 的时候还得再量一次 ``image.width()``，容易漏。
     """
 
-    __slots__ = ("image", "shot_region", "game_key")
+    __slots__ = ("image", "shot_region", "game_key", "shot_width", "shot_height",
+                 "window_title")
 
-    def __init__(self, image, shot_region, game_key=""):
+    def __init__(self, image, shot_region, game_key="",
+                 shot_width: int = 0, shot_height: int = 0,
+                 window_title: str = "") -> None:
         self.image = image
         self.shot_region = shot_region
         self.game_key = game_key
+        if shot_width <= 0 or shot_height <= 0:
+            # 没给就自己量：宁可多算一次，也不能让调用方拿到 0
+            shot_width = shot_width or (image.width() if image is not None else 0)
+            shot_height = shot_height or (image.height() if image is not None else 0)
+        self.shot_width = int(shot_width)
+        self.shot_height = int(shot_height)
+        self.window_title = window_title
+
+    @property
+    def is_usable(self) -> bool:
+        """这张图能不能拿来框：没图、或者只剩 1×1（窗口最小化时的黑图）都不行。"""
+        return (self.image is not None and not self.image.isNull()
+                and self.shot_width > 4 and self.shot_height > 4)
 
 
 def pick_region_at_window_size(game_width: int, game_height: int,
@@ -981,7 +1002,10 @@ def pick_region_with_image(game_width: int, game_height: int,
         box = picker.region_shot()
         if box is None:
             return None
-        return PickSnapshot(capture.image, box, window_title)
+        return PickSnapshot(capture.image, box, window_title,
+                            shot_width=capture.shot_width,
+                            shot_height=capture.shot_height,
+                            window_title=window_title)
     finally:
         if picker is not None:
             picker.deleteLater()

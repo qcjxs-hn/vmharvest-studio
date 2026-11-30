@@ -1932,9 +1932,9 @@ def _ocr_region_text(game, dialog: QWidget | None = None) -> tuple[str, str]:
     if snap is None:
         # 用户取消，或者截图失败。两种都不该弹窗（截图失败极少见）
         return "", ""
-    if snap.image is None or snap.image.isNull() or snap.shot_width <= 1:
-        return "", ("抓到的画面是空的（窗口可能刚最小化/切换过）。\n"
-                    "把游戏窗口切到前台再点一次框选识别。")
+    if not snap.is_usable:
+        return "", ("抓到的画面是空的或只有 1×1（窗口可能刚最小化/切换过）。\n"
+                    "把游戏窗口切到前台、别最小化，再点一次框选识别。")
 
     from .ocr_probe import read_png_region_text
 
