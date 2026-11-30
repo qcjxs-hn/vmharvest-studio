@@ -616,6 +616,11 @@ class PublishPage(QWidget):
                           if self.game is not None and item.id == self.game.id), -1)
             if index >= 0:
                 self.f_push_game.setCurrentIndex(index)
+            elif self.game is None:
+                # 页面明确"没有当前游戏"（bind(ws, None)）时，**不许**顺手选中
+                # 第一个——那会让「校验结果」「执行速度」这些卡又冒出某个
+                # 游戏的内容，看起来像"没选游戏却还在报错"。
+                self.f_push_game.setCurrentIndex(-1)
             self.f_push_game.setEnabled(bool(games))
         finally:
             self._loading_games = False
@@ -954,13 +959,16 @@ class PublishPage(QWidget):
         不该因为换个推送目标就藏起来。目标用不上时在卡片里说明
         "推给桌面 exe 才生效"，比把卡片藏掉清楚得多。
         """
-        show = self.game is not None
+        # 以"页面正在编辑的那个游戏"为准：没有游戏时（bind(ws, None)）必须藏，
+        # 不能因为 self.game 上还挂着上一次的引用就显示出来。
+        game = self._game_being_pushed()
+        show = game is not None
         self.speed_card.setVisible(show)
         if not show:
             return
         target = self.current_target
         target_uses = target is not None and target.kind == "desktop"
-        setting = self.game.speed or SpeedSetting()
+        setting = game.speed or SpeedSetting()
         index = self.speed_preset.findData(setting.preset)
         self.speed_preset.blockSignals(True)
         self.speed_preset.setCurrentIndex(max(0, index))
@@ -1059,16 +1067,55 @@ class PublishPage(QWidget):
             self.version_hint.setText(f"（无法读取发布目录：{error}）")
 
     # ------------------------------------------------------------------
+    def _game_being_pushed(self) -> Game | None:
+        """当前要推的游戏：以顶部下拉为准，其次 ``self.game``。
+
+        为什么不能只用 ``self.game``：主窗口在"流程改了 / 积木改了 / 键位
+        改了"这些时机直接调 ``refresh_validation()``，**不会先更新
+        ``self.game``**。于是校验结果会停在上一个游戏上——改 A 游戏，
+        面板里显示的却是 B 的问题。下拉框是用户在页面上看得见的那个
+        "我要推这个"，以它为准才不会错位。
+        """
+        if self.ws is not None:
+            game_id = self.f_push_game.currentData() if hasattr(self, "f_push_game") else None
+            if game_id:
+                picked = next((g for g in self.ws.games if g.id == game_id), None)
+                if picked is not None:
+                    # 顺手把 self.game 对齐，避免后面别处再用到过期引用
+                    self.game = picked
+                    return picked
+            elif self.ws.games and not any(g.id == game_id for g in self.ws.games):
+                # 下拉框里没有游戏（bind(ws, None)）：这里必须返回 None，
+                # 不能退回 self.game——它可能还挂着上一个游戏的引用，
+                # 结果就是"没有游戏时校验面板还在报某个游戏的错"。
+                return None
+        return self.game
+
     def refresh_validation(self) -> None:
+        """校验结果：**只显示当前选中游戏的问题**。
+
+        以前这里是 ``self.game.validate()``，但有 5 个地方（流程改了、积木
+        改了、键位改了…）直接调它，那些地方**不会**先更新 ``self.game``——
+        于是改 A 游戏的时候，显示的是 B 游戏的问题。用户的原话：
+        "检测结果应该是每个游戏对应的"。
+
+        现在按页面顶部「推送哪个游戏」下拉里的 id 现取游戏，而不是用
+        可能过期的 ``self.game``；两处都拿不到才退回 ``self.game``。
+        """
         clear_layout(self.issues_layout)
-        if self.game is None:
+        game = self._game_being_pushed()
+        if game is None:
             self.issues_layout.addWidget(QLabel("未选择游戏"))
             self.btn_push.setEnabled(False)
             return
-        issues: list[Issue] = self.game.validate()
+        issues: list[Issue] = game.validate()
         errors = [i for i in issues if i.level == "error"]
         warnings = [i for i in issues if i.level == "warn"]
         head = QHBoxLayout()
+        # 写上是哪个游戏：同机多个游戏时，不看名字分不清这批问题是谁的
+        who = QLabel(game.name or game.key)
+        who.setObjectName("Muted")
+        head.addWidget(who)
         head.addWidget(Pill(f"{len(errors)} 错误", "#EF4444" if errors else "#22C55E"))
         head.addWidget(Pill(f"{len(warnings)} 提示", "#F59E0B" if warnings else "#8B9AB5"))
         head.addStretch(1)

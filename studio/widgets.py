@@ -312,6 +312,50 @@ class Separator(QFrame):
         self.setFixedHeight(1)
 
 
+def _recycle_bin(parent) -> QWidget | None:
+    """拿到（或新建）``parent`` 下面的一个隐藏容器，专门中转待回收的控件。
+
+    同一个父对象共用一个容器，标记属性避免重复创建。容器本身不可见、
+    不占布局，等 ``deleteLater`` 的控件被回收后它就是空的，开销可以忽略。
+    """
+    if parent is None:
+        return None
+    bin_ = getattr(parent, "_studio_recycle_bin", None)
+    try:
+        if bin_ is not None and bin_.parent() is parent:
+            return bin_
+    except RuntimeError:          # C++ 对象已被销毁
+        bin_ = None
+    bin_ = QWidget(parent)
+    bin_.setObjectName("RecycleBin")
+    bin_.hide()
+    bin_.setAttribute(Qt.WA_DontShowOnScreen, True)
+    parent._studio_recycle_bin = bin_
+    return bin_
+
+
+def sip_delete(widget) -> None:
+    """立刻销毁一个 Qt 控件（不等事件循环）。
+
+    ``deleteLater()`` 只是往事件队列投递一个 DeferredDelete，**没有事件循环
+    就不会执行**。反复重建界面时（同一轮里连续重建两次）旧控件会一直挂着，
+    父对象的子对象列表越来越长，``findChildren`` 还会把它们找出来。
+
+    PySide6 6.x 暴露的是 ``shiboken6.delete``（老版本叫 ``PySide6.sip``），
+    两个都试；都拿不到就什么都不做，让调用方退回 ``deleteLater`` 的老行为
+    ——不能让"立刻回收"变成一个可能抛异常的必需步骤。
+    """
+    for module_name in ("shiboken6", "PySide6.sip"):
+        try:
+            module = __import__(module_name, fromlist=["delete"])
+        except ImportError:
+            continue
+        remover = getattr(module, "delete", None)
+        if remover is not None:
+            remover(widget)
+            return
+
+
 def clear_layout(layout) -> None:
     """清空一个布局里所有控件，并且**保证它们真的会被回收**。
 
@@ -336,7 +380,27 @@ def clear_layout(layout) -> None:
         widget = item.widget()
         if widget is not None:
             widget.hide()
+            # 关键一步：把它挪到一个**一次性的隐藏容器**下面再 deleteLater。
+            #
+            # 为什么不能只是 hide()：控件虽然不显示，却仍然挂在原来的父对象
+            # 子对象树里，findChildren() 照样找得到。界面上"看起来清空了"，
+            # 实际上每次重建都在往父对象上堆一份——重复校验/反复切流程时
+            # 会越积越多，读到的还可能是上一轮留下的那个。
+            #
+            # 为什么不能 setParent(None)：那会把控件变成顶层窗口（拿到原生
+            # 句柄），Windows 上就是实打实的泄漏。所以给它一个隐藏的、
+            # 同样会被回收的中间父对象。
+            recycle = _recycle_bin(widget.parentWidget())
+            if recycle is not None:
+                widget.setParent(recycle)
+            # deleteLater 要等事件循环才会真的回收；没跑事件循环时（单元测试、
+            # 或者同一轮里连续重建两次）它们会一直挂在父对象上。
+            # 已经有中转容器兜着，直接 delete 也是安全的。
             widget.deleteLater()
+            try:
+                sip_delete(widget)
+            except Exception:      # noqa: BLE001 —— 拿不到 sip 就退回 deleteLater
+                pass
             continue
         child = item.layout()
         if child is not None:
