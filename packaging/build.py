@@ -227,7 +227,7 @@ def make_zip(version: str) -> Path:
     if target.exists():
         target.unlink()
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        for path in sorted(folder.rglob("*")):
+        for path in [folder / f"{APP_NAME}.exe", *sorted((folder / "_internal").rglob("*"))]:
             if path.is_file():
                 zf.write(path, Path(APP_NAME) / path.relative_to(folder))
     print(f"压缩包：{target}  ({target.stat().st_size / 1024 / 1024:.1f} MB)")

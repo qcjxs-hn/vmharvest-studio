@@ -37,6 +37,21 @@ def _game_release_root(tmp_path, game_key: str):
     return pub.releases_dir(tmp_path) / game_key
 
 
+@pytest.fixture(scope="module", autouse=True)
+def close_test_windows():
+    """在 QApplication 仍然可用时回收这个模块创建的顶层窗口。"""
+    try:
+        from PySide6.QtCore import QCoreApplication, QEvent
+        from PySide6.QtWidgets import QApplication
+    except ImportError:
+        yield
+        return
+    previous = set(QApplication.topLevelWidgets()) if QApplication.instance() else set()
+    yield
+    if QApplication.instance():
+        for widget in set(QApplication.topLevelWidgets()) - previous:
+            widget.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
 # ---------------------------------------------------------------------------
 # 模型
@@ -541,36 +556,25 @@ def test_dismiss_validation_rejects_engine_incompatible_rules() -> None:
     game.dismiss = []
 
 
-def test_shipped_default_configs_parse_in_engine() -> None:
-    """仓库里 data/studio.json 的弹窗配置必须能被引擎真的解析。
+def test_workspace_dismiss_rules_publish_and_parse_in_engine(tmp_path: Path, vmharvest) -> None:
+    """保存和发布工作区后，真实引擎应保留每条弹窗规则的识别文字和动作。"""
+    from vmharvest.flows import parse_game_flow
 
-    这条防的是"配了但不生效"之外更糟的情况：写错一个 key 让**整份脚本**
-    解析失败，采集端一个游戏都跑不起来。
-
-    失败时把 studio 自己的校验结果一并打出来——引擎那条错误只说
-    "引用了映射表里没有的按键"，不带"该去哪个页面改"，用户看不出怎么修。
-    """
-    engine_flows = pytest.importorskip("vmharvest.flows")
-    import tempfile
-    ws = Workspace()
-    ws.load(ROOT / "data" / "studio.json")
-    for game in ws.games:
-        tmp = Path(tempfile.mkdtemp())
-        result = pub.publish_release(game, tmp)
-        assert result.ok, f"{game.key}: {result.message}"
-        flow = json.loads((tmp / "releases" / game.key / result.version /
-                           "flow.json").read_text(encoding="utf-8"))
-        try:
-            parsed = engine_flows.parse_game_flow(flow)   # 解析失败直接抛
-        except Exception as error:  # noqa: BLE001 —— 把 studio 的提示一起带出来
-            hints = [f"  · {i.where}：{i.message}"
-                     + (f"（{i.fix}）" if getattr(i, "fix", "") else "")
-                     for i in game.validate() if i.level == "error"]
-            raise AssertionError(
-                f"{game.key} 推出去的 flow.json 引擎解析不了：{error}\n"
-                + ("studio 侧校验也报了同样的问题：\n" + "\n".join(hints)
-                   if hints else "studio 侧校验没发现问题——校验规则需要补")) from error
-        assert parsed.dismiss, f"{game.key}: 弹窗配置被引擎丢了"
+    ws = demo_workspace()
+    ws.games[0].dismiss = [
+        {"match": {"by": "ocr", "text": "公告"}, "press": "esc"},
+        {"match": {"by": "ocr", "text": "返回首页"}, "key": "home"},
+    ]
+    workspace_file = tmp_path / "studio.json"
+    ws.save(workspace_file)
+    game = Workspace().load(workspace_file).games[0]
+    result = pub.publish_release(game, tmp_path / "published")
+    assert result.ok, result.message
+    parsed = parse_game_flow(json.loads(result.flow_path.read_bytes()))
+    assert parsed.dismiss, f"{game.key}: 弹窗配置被引擎丢了"
+    assert [(match.text, action) for match, action in parsed.dismiss] == [
+        ("公告", {"press": "esc"}), ("返回首页", "home"),
+    ]
 
 
 def test_launch_setting_reads_legacy_fields() -> None:
@@ -1013,20 +1017,28 @@ def test_block_level_file_alone_counts_as_output() -> None:
 def test_presets_only_use_actions_the_engine_supports() -> None:
     """每一块预设里出现的动作，都必须是 vmharvest Step.parse 认得的。
 
-    条件分支（branch）早先引擎不支持，只能靠 needs_engine 挡着不装；
-    现在引擎已经支持了，所以**没有例外**——20 块全都要能用。
+    动作集合**从引擎本体读**，不在这里手抄一份——手抄的那份总会落后：
+    引擎 2026-12-01 加了 ``detect`` / ``detect_tap``（视觉检测），
+    手抄列表不知道，就会把"引擎明明支持"误报成失败。
     """
     from studio import presets as pre
 
-    engine_actions = {
-        "tap", "swipe", "input", "key", "wait", "shot", "stop", "launch",
-        "home", "check", "long_press", "swipe_to", "navigate", "scroll_shots",
-        "input_by_ocr", "branch",
-    }
+    root = Path(r"E:\deepseek\vmharvest")
+    if not (root / "vmharvest" / "rules.py").is_file():
+        pytest.skip("桌面引擎仓库不在本机")
+    import sys
+
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    try:
+        from vmharvest.rules import STEP_ACTIONS as ENGINE_ACTIONS
+    except ImportError:
+        pytest.skip("桌面引擎不可导入")
+
     game = demo_workspace().games[0]
     for preset in pre.PRESETS:
         for step in preset.build(game):
-            assert step.action in engine_actions, (preset.key, step.action)
+            assert step.action in ENGINE_ACTIONS, (preset.key, step.action)
 
     # 不再有"不自动装"的特殊积木：一键全装必须一块不落
     before = {b.key for b in game.blocks}

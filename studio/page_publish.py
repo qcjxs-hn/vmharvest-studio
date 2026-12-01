@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QScrollArea, QSizePolicy, QSpinBox, QVBoxLayout, QWidget)
 
 from . import publish as pub
-from .model import (Game, InputSetting, Issue, OcrSetting, SpeedSetting, Target,
+from .model import (Game, InputSetting, Issue, ModelSetting, OcrSetting, SpeedSetting, Target,
                     Workspace, new_id)
 from urllib.parse import urlsplit
 
@@ -90,7 +90,7 @@ class TargetCard(QFrame):
         layout.setContentsMargins(12, 8, 10, 8)
         layout.setSpacing(10)
         glyph = {"desktop": "monitor", "dispatcher": "cloud",
-                 "emulator": "layers", "app": "phone"}.get(target.kind, "monitor")
+                 "emulator": "layers", "app": "phone", "version_server": "cloud"}.get(target.kind, "monitor")
         color = {"desktop": "#5B8DEF", "dispatcher": "#22D3EE",
                  "emulator": "#F59E0B", "app": "#22C55E"}.get(target.kind, "#5B8DEF")
         badge = QLabel()
@@ -114,6 +114,7 @@ class TargetCard(QFrame):
                   "dispatcher": target.device_id or "未填设备编号",
                   "emulator": target.window_title or "未绑定窗口",
                   "app": target.publish_url or "exports/script-releases",
+                  "version_server": target.release_dir or "请选择服务器数据目录",
                   }.get(target.kind, target.kind)
         sub = QLabel(detail)
         sub.setObjectName("Dim")
@@ -121,7 +122,7 @@ class TargetCard(QFrame):
         column.addWidget(sub)
         layout.addLayout(column, 1)
         kind_label = {"desktop": "exe", "dispatcher": "云手机",
-                      "emulator": "键位", "app": "app"}.get(target.kind, target.kind)
+                      "emulator": "键位", "app": "app", "version_server": "版本服务器"}.get(target.kind, target.kind)
         layout.addWidget(Pill(kind_label, color))
         edit = QPushButton()
         edit.setObjectName("Ghost")
@@ -171,6 +172,7 @@ class TargetDialog(QDialog):
         self.f_kind = SafeComboBox()
         for label, value in (("桌面 exe（本机运行）", "desktop"),
                              ("脚本热更（手机 app 自动更新）", "app"),
+                             ("独立版本服务器（发布游戏脚本）", "version_server"),
                              ("调度器 / 云手机（派单）", "dispatcher"),
                              ("模拟器键位（写进按键映射）", "emulator")):
             self.f_kind.addItem(label, value)
@@ -185,6 +187,8 @@ class TargetDialog(QDialog):
         self.f_token = QLineEdit()
         self.f_token.setPlaceholderText("调度台登记时生成的设备令牌（≥16 位）")
         self.f_release = QLineEdit(self.target.release_dir)
+        self.pick_release = QPushButton("选择目录…")
+        self.pick_release.clicked.connect(self._choose_release_dir)
         self.f_release.setPlaceholderText(r"留空则用 exports\script-releases")
         self.f_publish = QLineEdit(self.target.publish_url)
         self.f_publish.setPlaceholderText("手机里填的地址，如 http://10.132.1.26:19010")
@@ -214,6 +218,8 @@ class TargetDialog(QDialog):
             cap.setObjectName("Muted")
             grid.addWidget(cap, row, 0)
             grid.addWidget(widget, row, 1)
+            if widget is self.f_release:
+                grid.addWidget(self.pick_release, row, 2)
             captions[id(widget)] = cap
         self._captions = captions
         grid.setColumnStretch(1, 1)
@@ -221,6 +227,7 @@ class TargetDialog(QDialog):
         layout.addWidget(dev)
         layout.addWidget(hint)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.save_button = buttons.button(QDialogButtonBox.Ok)
         buttons.button(QDialogButtonBox.Ok).setText("保存")
         buttons.button(QDialogButtonBox.Ok).setObjectName("Primary")
         buttons.button(QDialogButtonBox.Cancel).setText("取消")
@@ -228,7 +235,19 @@ class TargetDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
         self.f_kind.currentIndexChanged.connect(self._sync_rows)
+        self.f_release.textChanged.connect(self._update_save)
         self._sync_rows()
+
+    def _choose_release_dir(self) -> None:
+        selected = QFileDialog.getExistingDirectory(self, "选择独立版本服务器的数据目录或 releases 目录",
+                                                    self.f_release.text())
+        if selected:
+            self.f_release.setText(selected)
+
+    def _update_save(self) -> None:
+        directory = self.f_release.text().strip()
+        self.save_button.setEnabled(self.f_kind.currentData() != "version_server" or
+                                    bool(directory and "://" not in directory))
 
     #: 字段启用规则：目标类型 -> 哪些字段有意义
     _FIELD_RULES = (
@@ -239,12 +258,21 @@ class TargetDialog(QDialog):
         ("f_url", ("dispatcher",), "调度器地址，心跳用"),
         ("f_token", ("dispatcher",), "调度台签发的设备令牌"),
         # 桌面 exe（vmharvest-agent-pc）和手机 app 一样走 latest.json 热更
-        ("f_release", ("app", "desktop"), "热更发布目录，写 latest.json 的地方"),
-        ("f_publish", ("app", "desktop"), "采集端 / 手机里填的访问地址"),
+        ("f_release", ("app", "desktop", "version_server"), "热更发布目录，写 latest.json 的地方"),
+        ("f_publish", ("app", "desktop", "version_server"), "采集端 / 手机里填的访问地址"),
     )
 
     def _sync_rows(self) -> None:
         kind = self.f_kind.currentData()
+        independent = kind == "version_server"
+        self.pick_release.setVisible(independent)
+        self.f_release.setPlaceholderText("服务器上的数据目录，或其 releases 子目录" if independent
+                                          else r"留空则用 exports\script-releases")
+        self._captions[id(self.f_release)].setText("服务器数据目录" if independent else "发布目录")
+        self._captions[id(self.f_publish)].setText("采集端访问地址" if independent else "手机访问地址")
+        self.f_publish.setPlaceholderText("可选，采集端使用的独立版本服务器地址" if independent
+                                          else "手机里填的地址，如 http://10.132.1.26:19010")
+        self._update_save()
         disabled_names: list[str] = []
         for attr, kinds, purpose in self._FIELD_RULES:
             widget = getattr(self, attr)
@@ -258,7 +286,10 @@ class TargetDialog(QDialog):
                 disabled_names.append(f"· {caption.text() if caption else attr}"
                                       f"（{purpose}）")
         # 给一个统一说明，而不是让用户对着灰框猜
-        if disabled_names:
+        if independent:
+            self.hint.setText("可选已有的 script-releases 目录或共享目录。Studio 将签名游戏脚本写入 releases，"
+                              "独立服务器在 Studio 关闭后继续提供下载。")
+        elif disabled_names:
             self.hint.setText(
                 "当前类型的推送用不上下面这些字段，已置灰：\n"
                 + "\n".join(disabled_names)
@@ -305,7 +336,7 @@ class PublishPage(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(26, 22, 26, 18)
         outer.setSpacing(16)
-        self.header = PageHeader("发布推送", "校验 → 导出规则包 → 按目标下发（exe / 调度器 / 模拟器键位 / app）")
+        self.header = PageHeader("发布推送", "校验游戏配置，发布到版本服务器或指定采集目标")
         self.btn_new_target = QPushButton("＋ 新目标")
         self.btn_new_target.setObjectName("Ghost")
         self.btn_new_target.clicked.connect(self.add_target)
@@ -398,6 +429,58 @@ class PublishPage(QWidget):
         self.ocr_card.add(self.ocr_hint)
         self.ocr_card.setVisible(False)
         left.addWidget(self.ocr_card)
+
+        # --- 视觉检测（vision）：和 OCR 一套套路 ---------------------------
+        # 用户："studio 增加像 ocr 一样的开关，让 exe 引擎和 app 可改为远程或自带"
+        self.cv_card = Card("图像模型", "写进 flow.json 的 vision 段，exe 和 app 都认")
+        cv_mode_row = QHBoxLayout()
+        cv_mode_row.setSpacing(8)
+        self.cv_mode = SafeComboBox()
+        for value in ModelSetting.MODES:
+            self.cv_mode.addItem(ModelSetting.LABELS[value], value)
+        self.cv_mode.setToolTip(
+            "内置：用本地 ONNX 模型（设备数据目录/models/），完全离线\n"
+            "远程：调 http://主机:8000 的视觉服务，多台设备共用一份\n"
+            "自动：本地优先（快、离线），本地没模型或失败再退远程\n"
+            "关闭：不做图像检测（「图像匹配点击/判断」积木会直接失败）")
+        self.cv_mode.currentIndexChanged.connect(self._on_cv_mode_changed)
+        cv_mode_row.addWidget(self.cv_mode, 1)
+        self.btn_cv_probe = QPushButton("测远程")
+        self.btn_cv_probe.setObjectName("Ghost")
+        self.btn_cv_probe.clicked.connect(self._probe_cv)
+        cv_mode_row.addWidget(self.btn_cv_probe)
+        self.cv_card.add_layout(cv_mode_row)
+
+        self.cv_url = QLineEdit()
+        self.cv_url.setPlaceholderText("远程视觉服务地址，如 http://127.0.0.1:8000")
+        self.cv_url.editingFinished.connect(self._on_cv_edited)
+        self.cv_card.add(self.cv_url)
+
+        cv_spec_row = QHBoxLayout()
+        cv_spec_row.setSpacing(8)
+        cv_spec_row.addWidget(QLabel("置信度门槛"))
+        self.cv_score = QLineEdit()
+        self.cv_score.setPlaceholderText("0~1，默认 0.25")
+        self.cv_score.setFixedWidth(110)
+        self.cv_score.setToolTip(
+            "找到的目标低于这个分数就当没找到。\n"
+            "单个模型还能在自己的 manifest.json 里覆盖它。")
+        self.cv_score.editingFinished.connect(self._on_cv_score_edited)
+        cv_spec_row.addWidget(self.cv_score)
+        cv_spec_row.addSpacing(12)
+        cv_spec_row.addWidget(QLabel("模型目录"))
+        self.cv_models_dir = QLineEdit()
+        self.cv_models_dir.setPlaceholderText("默认 models（相对设备数据目录）")
+        self.cv_models_dir.editingFinished.connect(self._on_cv_models_edited)
+        cv_spec_row.addWidget(self.cv_models_dir, 1)
+        self.cv_card.add_layout(cv_spec_row)
+
+        self.cv_hint = QLabel("")
+        self.cv_hint.setObjectName("Dim")
+        self.cv_hint.setWordWrap(True)
+        self.cv_card.add(self.cv_hint)
+        self.cv_card.setVisible(False)
+        left.addWidget(self.cv_card)
 
         # --- 执行速度（写进 flow.json 的顶层 speed 段）----------------------
         self.speed_card = Card("执行速度", "写进 flow.json 的 speed 段，exe 认")
@@ -500,7 +583,7 @@ class PublishPage(QWidget):
         left.addWidget(self.serve_card)
 
 
-        version_card = Card("脚本热更（app 目标）", "推送时写 latest.json 用")
+        version_card = Card("脚本热更版本", "推送时写入游戏的 latest.json")
         vform = QHBoxLayout()
         vform.setSpacing(8)
         self.f_version = QLineEdit()
@@ -597,7 +680,7 @@ class PublishPage(QWidget):
         self.refresh_validation()
         self._refresh_version_hint()
         self._refresh_server_card()
-        self._refresh_ocr_card()
+        self._refresh_ocr_card(); self._refresh_cv_card()
         self._refresh_input_card()
         self._refresh_speed_card()
 
@@ -637,7 +720,7 @@ class PublishPage(QWidget):
         self._refresh_push_game_hint()
         self.refresh_validation()
         self._refresh_version_hint()
-        self._refresh_ocr_card()
+        self._refresh_ocr_card(); self._refresh_cv_card()
         self._refresh_input_card()
 
     def _refresh_push_game_hint(self) -> None:
@@ -713,7 +796,7 @@ class PublishPage(QWidget):
         self._rebuild_targets()
         self._refresh_version_hint()
         self._refresh_server_card()
-        self._refresh_ocr_card()
+        self._refresh_ocr_card(); self._refresh_cv_card()
         self._refresh_speed_card()
         self._refresh_input_card()
 
@@ -742,6 +825,9 @@ class PublishPage(QWidget):
 
     def _refresh_server_card(self) -> None:
         target = self.current_target
+        independent = target is not None and target.kind == "version_server"
+        self.chk_sync.setEnabled(not independent)
+        self.chk_keys.setEnabled(not independent)
         # app 和桌面 exe（vmharvest-agent-pc）都走 latest.json 热更，
         # 两者都需要这个服务；只有调度器 / 模拟器键位用不上。
         needs_serve = target is not None and target.kind in ("app", "desktop")
@@ -830,7 +916,7 @@ class PublishPage(QWidget):
     def _refresh_input_card(self) -> None:
         """只有 app / desktop 目标才显示（它们会读 flow.json 的 input 段）。"""
         target = self.current_target
-        show = target is not None and target.kind in ("app", "desktop")
+        show = target is not None and target.kind in ("app", "desktop", "version_server")
         self.input_card.setVisible(show)
         if self.game is None or not show:
             return
@@ -868,10 +954,130 @@ class PublishPage(QWidget):
         self._refresh_input_card()
         self.changed.emit()
 
-    def _refresh_ocr_card(self) -> None:
-        """只有 app / desktop 目标才显示（它们会读 flow.json 的 ocr 段）。"""
+    # ------------------------------------------------------------------
+    # 图像模型（GEES）：和 OCR 一个套路
+    # ------------------------------------------------------------------
+    def _refresh_cv_card(self) -> None:
+        """只有 app / desktop 目标才显示（它们会读 flow.json 的 cv 段）。"""
         target = self.current_target
-        show = target is not None and target.kind in ("app", "desktop")
+        show = target is not None and target.kind in ("app", "desktop", "version_server")
+        self.cv_card.setVisible(show)
+        game = self._game_being_pushed()
+        if game is None or not show:
+            return
+        setting = game.cv or ModelSetting()
+        index = self.cv_mode.findData(setting.mode)
+        self.cv_mode.blockSignals(True)
+        self.cv_mode.setCurrentIndex(max(0, index))
+        self.cv_mode.blockSignals(False)
+        self.cv_url.setText(setting.remote_url)
+        need_url = setting.mode in ("remote", "auto")
+        self.cv_url.setEnabled(need_url)
+        self.btn_cv_probe.setEnabled(need_url)
+        self.cv_score.setText("" if setting.score_min == 0.25 else f"{setting.score_min:g}")
+        self.cv_score.setPlaceholderText(f"0~1，默认 0.25（当前 {setting.score_min:g}）")
+        self.cv_models_dir.setText("" if setting.models_dir == "models" else setting.models_dir)
+        self.cv_models_dir.setPlaceholderText("默认 models（相对设备数据目录）")
+        self._render_cv_hint(setting, game)
+
+    def _render_cv_hint(self, setting: ModelSetting, game: Game) -> None:
+        parts = [f"当前：<b>{ModelSetting.LABELS.get(setting.mode, setting.mode)}</b>"]
+        if setting.mode == "off":
+            parts.append("「图像匹配点击 / 判断」积木会直接失败"
+                         "（vision_not_configured），其余积木不受影响。")
+        elif setting.mode == "builtin":
+            parts.append(f"用 <code>{setting.models_dir}/manifest.json</code> 里的本地 ONNX 模型，"
+                         "不联网、不依赖端口。")
+        elif setting.mode == "remote":
+            parts.append(f"推送后 exe/app 会 POST 到 <code>{setting.remote_url}/detect</code>；"
+                         "连不上就没有图像检测能力。")
+        else:
+            parts.append(f"先试本地 <code>{setting.models_dir}</code> 里的模型，"
+                         f"失败再退 <code>{setting.remote_url}</code>——多台机器共用一份时最省事。")
+        self.cv_hint.setText("<br>".join(parts))
+
+    def _on_cv_mode_changed(self, _index: int) -> None:
+        game = self._game_being_pushed()
+        if game is None:
+            return
+        mode = self.cv_mode.currentData() or "off"
+        setting = game.cv or ModelSetting()
+        setting.mode = mode
+        game.cv = setting
+        self._refresh_cv_card()
+        self.changed.emit()
+        self.notify.emit(f"图像模型已改为「{ModelSetting.LABELS.get(mode, mode)}」，"
+                         "推送后生效", "ok" if mode != "off" else "warn")
+
+    def _on_cv_score_edited(self) -> None:
+        game = self._game_being_pushed()
+        if game is None:
+            return
+        text = self.cv_score.text().strip()
+        setting = game.cv or ModelSetting()
+        if not text:
+            setting.score_min = 0.25
+        else:
+            try:
+                value = float(text)
+            except ValueError:
+                self.notify.emit("置信度门槛要填 0~1 的小数", "warn")
+                self._refresh_cv_card()
+                return
+            setting.score_min = min(1.0, max(0.0, value))
+        game.cv = setting
+        self._refresh_cv_card()
+        self.changed.emit()
+
+    def _on_cv_models_edited(self) -> None:
+        game = self._game_being_pushed()
+        if game is None:
+            return
+        setting = game.cv or ModelSetting()
+        setting.models_dir = self.cv_models_dir.text().strip() or "models"
+        game.cv = setting
+        self._refresh_cv_card()
+        self.changed.emit()
+
+    def _on_cv_edited(self) -> None:
+        game = self._game_being_pushed()
+        if game is None:
+            return
+        setting = game.cv or ModelSetting()
+        url = self.cv_url.text().strip().rstrip("/")
+        if url and url != setting.remote_url:
+            setting.remote_url = url
+            # 填了地址却还是"关闭"，等于白配——顺手切到远程，和 OCR 那边一致
+            if setting.mode == "off":
+                setting.mode = "remote"
+            game.cv = setting
+            self._refresh_cv_card()
+            self.changed.emit()
+            self.notify.emit(f"远程图像服务地址已改为 {url}", "ok")
+
+    def _probe_cv(self) -> None:
+        """测一下远程图像服务是否可达（本机测得通 ≠ 设备也通，会提示）。"""
+        from urllib import error as urlerror
+        from urllib import request as urlrequest
+
+        url = self.cv_url.text().strip().rstrip("/")
+        if not url:
+            self.notify.emit("先填远程图像服务地址", "warn")
+            return
+        try:
+            with urlrequest.urlopen(f"{url}/health", timeout=5) as response:
+                body = response.read(8192).decode("utf-8", "replace")
+            self.notify.emit(f"远程图像服务可达（HTTP {response.status}）", "ok")
+            self.log.log(f"✓ 图像服务健康检查：{url}/health → {body[:120]}", "ok")
+        except urlerror.HTTPError as error:
+            self.notify.emit(f"图像服务有响应但状态异常：HTTP {error.code}", "warn")
+        except (urlerror.URLError, OSError) as error:
+            self.notify.emit(f"连不上 {url}：{error}", "error")
+            self.log.log(f"✗ 图像服务 {url} 不可达：{error}", "error")
+
+    def _refresh_ocr_card(self) -> None:
+        target = self.current_target
+        show = target is not None and target.kind in ("app", "desktop", "version_server")
         self.ocr_card.setVisible(show)
         if self.game is None or not show:
             return
@@ -922,7 +1128,7 @@ class PublishPage(QWidget):
             else:
                 setting.detect = ("max", side)
         self.game.ocr = setting
-        self._refresh_ocr_card()
+        self._refresh_ocr_card(); self._refresh_cv_card()
         self.changed.emit()
         if setting.detect is None:
             self.notify.emit("OCR 检测精度：用默认值（识别最全，慢）", "info")
@@ -967,7 +1173,7 @@ class PublishPage(QWidget):
         if not show:
             return
         target = self.current_target
-        target_uses = target is not None and target.kind == "desktop"
+        target_uses = target is not None and target.kind in ("desktop", "version_server")
         setting = game.speed or SpeedSetting()
         index = self.speed_preset.findData(setting.preset)
         self.speed_preset.blockSignals(True)
@@ -1016,7 +1222,7 @@ class PublishPage(QWidget):
         setting = self.game.ocr or OcrSetting()
         setting.mode = mode
         self.game.ocr = setting
-        self._refresh_ocr_card()
+        self._refresh_ocr_card(); self._refresh_cv_card()
         self.changed.emit()
         self.notify.emit(f"OCR 模式已改为「{OcrSetting.LABELS.get(mode, mode)}」，"
                          "推送后生效", "ok")
@@ -1030,7 +1236,7 @@ class PublishPage(QWidget):
             setting.remote_url = url
             setting.mode = "remote"
             self.game.ocr = setting
-            self._refresh_ocr_card()
+            self._refresh_ocr_card(); self._refresh_cv_card()
             self.changed.emit()
             self.notify.emit(f"远程 OCR 地址已改为 {url}", "ok")
 
@@ -1057,7 +1263,14 @@ class PublishPage(QWidget):
     def _refresh_version_hint(self) -> None:
         """提示下一个自动版本号。"""
         try:
+            target = self.current_target
+            if target is not None and target.kind == "version_server" and not target.release_dir.strip():
+                self.version_hint.setText("请先选择独立版本服务器的数据目录")
+                return
             root = self._release_root()
+            game = self._game_being_pushed()
+            if target and target.kind == "version_server" and game:
+                root = pub.releases_dir(root) / game.key
             current = pub.read_latest_version(root)
             nxt = pub.next_version(current)
             self.version_hint.setText(
@@ -1108,7 +1321,7 @@ class PublishPage(QWidget):
             self.issues_layout.addWidget(QLabel("未选择游戏"))
             self.btn_push.setEnabled(False)
             return
-        issues: list[Issue] = game.validate()
+        issues: list[Issue] = pub.game_for_release(game).validate()
         errors = [i for i in issues if i.level == "error"]
         warnings = [i for i in issues if i.level == "warn"]
         head = QHBoxLayout()
@@ -1312,8 +1525,9 @@ class PublishPage(QWidget):
             self._tokens[target.id] = code
         self.current_target = target
         self._rebuild_targets()
+        self._refresh_version_hint()
         self.refresh_validation()
-        self._refresh_ocr_card()
+        self._refresh_ocr_card(); self._refresh_cv_card()
         self._refresh_input_card()
         self._refresh_speed_card()
         self._refresh_server_card()
@@ -1333,9 +1547,10 @@ class PublishPage(QWidget):
         if code:
             self._tokens[target.id] = code
         self._rebuild_targets()
+        self._refresh_version_hint()
         self.refresh_validation()
         # 目标类型可能被改了（比如从调度器改成桌面 exe）→ 各张卡的显隐要跟着重算
-        self._refresh_ocr_card()
+        self._refresh_ocr_card(); self._refresh_cv_card()
         self._refresh_input_card()
         self._refresh_speed_card()
         self._refresh_server_card()

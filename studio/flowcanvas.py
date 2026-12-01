@@ -1426,6 +1426,7 @@ class FlowTabs(QWidget):
             button.customContextMenuRequested.connect(
                 lambda pos, k=flow.key, b=button: self._menu(k, b.mapToGlobal(pos)))
             self.layout.addWidget(button)
+            button.show()
             group.append(button)
         add = QPushButton("＋ 新流程")
         add.setObjectName("Chip")

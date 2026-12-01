@@ -232,6 +232,11 @@ class HeroCard(QFrame):
         flow = game.active()
         if flow is not None:
             self.pill_flow.setText(f"默认流程 {flow.label}")
+            if flow.python_source is not None:
+                self.pill_steps.setText("Python 脚本")
+                self.pill_shots.setText("产出由脚本决定")
+                self.pill_shots.set_color("#22C55E")
+                return
             self.pill_steps.setText(f"{len(game.expanded_steps())} 步")
             shots = game.shots_of_flow(flow)
             self.pill_shots.setText(f"{len(shots)} 张业务图")
@@ -398,8 +403,11 @@ class OverviewPage(QWidget):
                 active = game.active() is not None and game.active().key == flow.key
                 state = "默认" if active else ("停用" if not flow.enabled else "可用")
                 color = "#22C55E" if active else ("#8B9AB5" if not flow.enabled else "#22D3EE")
+                detail = f"{total} 块 · {shots} 张图"
+                if flow.python_source is not None:
+                    detail = "Python 脚本 · 产出由脚本决定"
                 self.flows_layout.addWidget(
-                    FlowRow(flow.label, f"{total} 块 · {shots} 张图", state, color))
+                    FlowRow(flow.label, detail, state, color))
         self.probe_env()
 
     def probe_env(self) -> None:

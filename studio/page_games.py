@@ -859,6 +859,10 @@ class GamePage(QWidget):
         self.tile_steps.setText(f"{steps} 步")
         flow = game.active()
         if flow is not None:
+            if flow.python_source is not None:
+                self.tile_steps.setText("Python 脚本")
+                self.active_hint.setText(f"当前默认流程：{flow.label} · 产出由 Python 脚本决定")
+                return
             shots = game.shots_of_flow(flow)
             self.active_hint.setText(
                 f"当前默认流程：{flow.label} · 展开 {steps} 步 · 产出 {len(shots)} 张业务图")

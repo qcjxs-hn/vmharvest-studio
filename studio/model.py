@@ -48,7 +48,9 @@ DELIVERY_SHOT_RE = re.compile(r"[0-9]{2}_[a-z0-9_]+\.png")
 ACTIONS = ("tap", "long_press", "shot", "swipe", "swipe_to", "scroll_shots",
            "wait", "key", "input", "check", "navigate",
            # 拿文字去画面上找 → 命中跑 then / 没命中跑 else（两段都可嵌套）
-           "branch")
+           "branch",
+           # 图像模型（GEES 极验图标匹配）：认图标/图形再点，OCR 认不出的场景用它
+           "detect_tap", "detect")
 MATCH_KINDS = ("ocr", "coords", "key", "press", "id", "color")
 ON_MISSING = ("retry", "skip", "stop")
 DIRECTIONS = ("up", "down", "left", "right")
@@ -69,6 +71,8 @@ ACTION_LABELS: dict[str, tuple[str, str]] = {
     "check": ("检查", "只看不点：命中则继续，否则按 on_missing"),
     "navigate": ("返回导航", "连按返回直到回到目标画面"),
     "branch": ("条件分支", "拿文字去画面上找：命中走一段，没命中走另一段"),
+    "detect_tap": ("图像匹配点击", "让图像模型（GEES）认出图标该点哪，再点"),
+    "detect": ("图像匹配判断", "让图像模型看图，认得出来就继续，否则按 on_missing"),
 }
 
 MATCH_LABELS: dict[str, tuple[str, str]] = {
@@ -412,6 +416,17 @@ class Step:
     max_loops: int = 3
     #: 原脚本里写的 ``"//"`` 注释，原样保留（导入别人的脚本时别丢信息）
     comment: str = ""
+    #: 视觉检测步骤（``action == "detect"`` / ``"detect_tap"``），
+    #: 字段名和语义照 ``vmharvest-agent-pc/docs/studio-contract.md``：
+    #:
+    #: * ``vision_label``  —— 要找的类别名，对应模型清单里的 ``labels``。
+    #:   空 = 任何类别都算命中。**不是** ``match``：视觉检测不做 OCR 匹配。
+    #: * ``vision_region`` —— 只看这一块 ``[l,t,r,b]``。缩小范围能减误检、也更快。
+    #:
+    #: 用哪套模型（内置/远程、清单目录）在 ``flow.json`` 的 ``vision`` 段，
+    #: 步骤里**不重复写**——换模型只改一处。
+    vision_label: str = ""
+    vision_region: list[int] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {"name": self.name or self.action, "action": self.action}
@@ -466,6 +481,12 @@ class Step:
                 data["jump_to"] = self.jump_to.strip()
             if self.max_loops != 3:
                 data["max_loops"] = max(1, int(self.max_loops))
+        if self.action in ("detect_tap", "detect"):
+            # 照 studio-contract.md：找什么用顶层字段 label / region，
+            # 开关和模型清单在 flow.json 的 vision 段，这一步只写自己的东西。
+            data["label"] = self.vision_label
+            if self.vision_region:
+                data["region"] = [int(v) for v in self.vision_region]
         # timeout 是 vmharvest 的必填字段（默认 10.0），这里一律写出来，
         # 这样别人读到的脚本字段完整、和我们读回去的结果完全一样。
         data["timeout"] = round(float(self.timeout), 3)
@@ -534,6 +555,14 @@ class Step:
         step.then_to = str(raw.get("then_to") or "")
         step.else_to = str(raw.get("else_to") or "")
         step.max_loops = max(1, _int_or_zero(raw.get("max_loops")) or 3)
+        # 视觉检测：label / region 是顶层字段（不是 match），照 contract 写
+        step.vision_label = str(raw.get("label") or "")
+        raw_region = raw.get("region")
+        if isinstance(raw_region, (list, tuple)) and len(raw_region) == 4:
+            try:
+                step.vision_region = [int(v) for v in raw_region]
+            except (TypeError, ValueError):
+                step.vision_region = None
         step.comment = str(raw.get("//") or "")
         return step
 
@@ -696,6 +725,24 @@ class Flow:
     extends: str = ""
     #: 该流程产出的业务图文件名（按出现顺序推导，可在 GUI 里看）
     color: str = "#7B61FF"
+    # None 表示积木流程。空字符串保留为可保存、尚未完成的源码草稿。
+    python_source: str | None = None
+
+    def python_path(self) -> str:
+        if (not KEY_NAME_RE.fullmatch(self.key)
+                or self.key in {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)),
+                                *(f"lpt{i}" for i in range(1, 10))}):
+            raise ValueError(f"不能用作 Python 流程文件名的 key：{self.key!r}")
+        return f"python_flows/{self.key}.py"
+
+    def validate_python(self) -> None:
+        from .python_flow import validate_python_source
+
+        self.python_path()
+        validate_python_source(self.python_source, self.key)
+
+    def python_descriptor(self) -> dict[str, str]:
+        return {"path": self.python_path(), "runtime": "python-v1"}
 
     def block_keys(self) -> list[str]:
         return [str(i.get("block")) for i in self.items if i.get("kind") == "block"]
@@ -818,6 +865,8 @@ class Flow:
                 "description": self.description, "enabled": self.enabled,
                 "extends": self.extends,
                 "color": self.color, "items": copy.deepcopy(self.items), "_id": self.id}
+        if self.python_source is not None:
+            data["python_source"] = self.python_source
         if self.floating:
             data["_floating"] = copy.deepcopy(self.floating)
         if self.edges:
@@ -881,11 +930,18 @@ class Flow:
             edges=edges,
             extends=str(raw.get("extends") or ""),
             color=str(raw.get("color") or "#7B61FF"),
+            python_source=raw.get("python_source") if isinstance(raw.get("python_source"), str) else None,
         )
 
     def validate(self, where: str, issues: list[Issue], block_keys: set[str]) -> None:
         if not KEY_NAME_RE.fullmatch(self.key or ""):
             issues.append(Issue("error", where, f"流程 key 不合法：{self.key!r}"))
+        if self.python_source is not None:
+            try:
+                self.validate_python()
+            except ValueError as exc:
+                issues.append(Issue("error", where, str(exc), "修正源码后重新校验"))
+            return
         active = [i for i in self.items if not i.get("disabled")]
         if self.enabled and not active:
             issues.append(Issue("error", where, "流程里没有启用的项目", "从左侧积木库拖一块进来"))
@@ -1620,6 +1676,98 @@ class OcrSetting:
 
 
 @dataclass
+class ModelSetting:
+    """视觉检测开关：写进 ``flow.json`` 顶层的 ``vision`` 段。
+
+    和 :class:`OcrSetting` **同构**——OCR 怎么做文字识别，这里怎么做图像检测。
+    exe 和 app 都认这一段，推一次就生效。
+
+    契约照抄 ``vmharvest-agent-pc/docs/studio-contract.md``（2026-12-01）::
+
+        "vision": {
+          "mode": "auto",                   // auto | builtin | remote | off
+          "remote_url": "http://127.0.0.1:8000",
+          "timeout_ms": 30000,
+          "score_min": 0.25,
+          "models_dir": "models"
+        }
+
+    * ``off``     —— **默认**，关闭。不写这一段就是关的，老脚本行为不变
+    * ``auto``    —— 本地优先（快、离线），本地没模型/失败再退远程
+    * ``builtin`` —— 只用本地 ONNX（``<设备数据目录>/models/`` 下的 manifest）
+    * ``remote``  —— 只用远程 HTTP
+
+    注意引擎这边的 ``auto`` 是**内置优先**，和 OCR 的 ``auto``（远程优先）
+    方向相反——这个是引擎定的，studio 不要"统一"它。
+    """
+
+    mode: str = "off"
+    remote_url: str = "http://127.0.0.1:8000"
+    timeout_ms: int = 30000
+    #: 全局置信度门槛（每个模型还能在自己的 manifest 里覆盖）
+    score_min: float = 0.25
+    #: 模型目录，相对设备数据目录；空 = 用引擎默认的 ``models``
+    models_dir: str = "models"
+
+    MODES = ("auto", "builtin", "remote", "off")
+    LABELS = {
+        "auto": "自动（本地优先，失败退远程）",
+        "builtin": "软件内置（离线 ONNX）",
+        "remote": "远程服务",
+        "off": "关闭",
+    }
+
+    def as_dict(self) -> dict[str, Any]:
+        # 地址总是保留：切到 builtin 只是为了不调它，切回来时不该丢配置
+        return {
+            "mode": self.mode,
+            "remote_url": self.remote_url,
+            "timeout_ms": int(self.timeout_ms),
+            "score_min": round(float(self.score_min), 3),
+            "models_dir": self.models_dir or "models",
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> "ModelSetting":
+        raw = raw if isinstance(raw, dict) else {}
+        mode = str(raw.get("mode") or "").strip().lower()
+        if mode not in cls.MODES:
+            # 兼容 {"enabled": true} 这种简写
+            if isinstance(raw.get("enabled"), bool):
+                mode = "builtin" if raw["enabled"] else "off"
+            else:
+                mode = "off"
+        try:
+            timeout_ms = max(1000, int(raw.get("timeout_ms") or 30000))
+        except (TypeError, ValueError):
+            timeout_ms = 30000
+        try:
+            score_min = min(1.0, max(0.0, float(raw.get("score_min") or 0.25)))
+        except (TypeError, ValueError):
+            score_min = 0.25
+        return cls(
+            mode=mode,
+            remote_url=str(raw.get("remote_url") or "http://127.0.0.1:8000").rstrip("/"),
+            timeout_ms=timeout_ms,
+            score_min=score_min,
+            models_dir=str(raw.get("models_dir") or "models"),
+        )
+
+    def validate(self, issues: list[Issue], where: str = "视觉检测") -> None:
+        if self.mode not in self.MODES:
+            issues.append(Issue("error", where, f"模式 {self.mode!r} 不支持",
+                                "可选：auto / builtin / remote / off"))
+            return
+        if self.mode in ("remote", "auto") and not self.remote_url.strip():
+            issues.append(Issue("error", where,
+                                f"{self.LABELS[self.mode]} 模式必须填远程服务地址"))
+        # 关闭是**默认值**，不是用户做的选择——对它报警只会给每个新游戏
+        # 加一条永远消不掉的黄条。真的用了 detect 积木却没开，另外单独报。
+        if not 1000 <= self.timeout_ms <= 120000:
+            issues.append(Issue("error", where, "超时需在 1000~120000 毫秒"))
+
+
+@dataclass
 class KeyBinding:
     """一个键位的**两种操作手段**，可以同时都配。
 
@@ -1771,6 +1919,8 @@ class Game:
     input_mode: "InputSetting | None" = field(default_factory=InputSetting)
     #: 执行节奏（写进 flow.json 的顶层 speed 段；默认值 = 不写，老行为不变）
     speed: "SpeedSetting | None" = field(default_factory=SpeedSetting)
+    #: 图像模型（写进 flow.json 的 cv 段；模式跟 OCR 一个套路）
+    cv: "ModelSetting | None" = field(default_factory=ModelSetting)
     #: 突发失败策略（写进 failure.json，flow.json 里也带一份；None = 没配）
     failure: "FailureSetting | None" = field(default_factory=FailureSetting)
     #: 启动方式（按游戏记一份，推 launch.json 热更；**不写进 flow.json**）
@@ -2083,6 +2233,8 @@ class Game:
         **保留重复**：同名出现两次意味着后一张会覆盖前一张，调用方要能看见
         （``shots_of_flow`` 返回前会去重，而 ``validate`` 用未去重的列表判断）。
         """
+        if flow.python_source is not None:
+            return []  # Python 脚本在运行时决定截图。
         names: list[str] = []
 
         def emit_block(block_key: str, depth: int = 0,
@@ -2116,6 +2268,8 @@ class Game:
 
     def _raw_shots_of_flow(self, flow: "Flow") -> list[str]:
         """未去重的产出图清单（保留重复，用于校验重名）。"""
+        if flow.python_source is not None:
+            return self.shots_of_flow(flow)
         names: list[str] = []
 
         def emit_block(block_key: str, depth: int = 0,
@@ -2155,6 +2309,8 @@ class Game:
         if flow is None:
             flow = self.active()
         if flow is None:
+            return []
+        if flow.python_source is not None:
             return []
         result: list[Step] = []
         # 延迟导入：presets 依赖 model，模块级导入会成环
@@ -2297,6 +2453,7 @@ class Game:
             "ocr": self.ocr.as_dict() if self.ocr is not None else None,
             "input_mode": self.input_mode.as_dict() if self.input_mode is not None else None,
             "speed": self.speed.as_dict() if self.speed is not None else None,
+            "cv": self.cv.as_dict() if self.cv is not None else None,
             "failure": self.failure.as_dict() if self.failure is not None else None,
             "launch": self.launch.studio_dict() if self.launch is not None else None,
             "calibration": [a.as_dict() for a in self.calibration],
@@ -2336,6 +2493,8 @@ class Game:
                         if raw.get("input_mode") is not None else None),
             speed=(SpeedSetting.from_dict(raw["speed"])
                    if raw.get("speed") is not None else None),
+            cv=(ModelSetting.from_dict(raw["cv"])
+                if raw.get("vision") is not None else None),
             failure=(FailureSetting.from_dict(raw["failure"])
                      if raw.get("failure") is not None else None),
             launch=(LaunchSetting.from_dict(raw["launch"])
@@ -2472,6 +2631,38 @@ class Game:
                         "到「按键映射」页把它配成键盘键，或确认 keymap 里有同名坐标；\n"
                         "内置键（esc/back/home/enter/del/tab…）不用配，直接填就能按"))
 
+    def _validate_vision_usage(self, issues: list[Issue]) -> None:
+        """**流程真的用到** detect 积木、却没开视觉检测 → 提醒一句。
+
+        只在这个组合下提醒：光"视觉检测关着"是**默认状态**，不是错误。
+        引擎的报错是一句 ``vision_not_configured``，用户看不出"去发布页开一下"。
+
+        两条约束：
+        * 只算流程**引用到**的积木——装通用积木会把 detect 积木一起装进来，
+          装了不等于用了；
+        * 级别是 **warn 不是 error**——装个积木就让整个游戏不许推送，
+          比它想防的问题更糟。
+        """
+        if self.cv is not None and self.cv.mode != "off":
+            return
+        wired = {str(item.get("block") or "")
+                 for flow in self.flows for item in flow.items}
+        used: list[str] = []
+        stack: list[Step] = [s for b in self.blocks if b.key in wired for s in b.steps]
+        while stack:
+            step = stack.pop()
+            if step.action in ("detect", "detect_tap"):
+                used.append(step.name or step.action)
+            stack.extend(step.then_steps or [])
+            stack.extend(step.else_steps or [])
+        if not used:
+            return
+        issues.append(Issue(
+            "warn", "视觉检测",
+            f"流程里用了 {len(used)} 个图像匹配步骤（{'、'.join(used[:3])}…），"
+            "但视觉检测是关闭的——这些步骤会直接失败（vision_not_configured）",
+            "到「发布推送」页的「图像模型」里选「内置」或「远程」，再推一次"))
+
     def validate(self) -> list[Issue]:
         issues: list[Issue] = []
         if not GAME_KEY_RE.fullmatch(self.key or ""):
@@ -2492,9 +2683,12 @@ class Game:
         self._validate_dismiss(issues)
         if self.ocr is not None:
             self.ocr.validate(issues)
+        if self.cv is not None:
+            self.cv.validate(issues)
+        self._validate_vision_usage(issues)
         if self.failure is not None:
             self.failure.validate(issues)
-        if not self.blocks:
+        if not self.blocks and not any(f.python_source is not None for f in self.flows):
             issues.append(Issue("warn", "积木", "还没有任何积木，流程只能走内联步骤"))
 
         seen_actions: set[str] = set()
@@ -2630,7 +2824,7 @@ class Game:
                 "改其中一处的文件名，或在流程项参数里覆盖产出文件名"))
 
         flow = self.active()
-        if flow is not None and flow.enabled and not self.shots_of_flow(flow):
+        if flow is not None and flow.enabled and flow.python_source is None and not self.shots_of_flow(flow):
             issues.append(Issue("warn", "流程",
                                 f"流程「{flow.label}」没有产出任何业务图，调度器会拒收空成功单"))
 
@@ -2656,7 +2850,7 @@ class Target:
 
     id: str = field(default_factory=lambda: new_id())
     name: str = "本机"
-    kind: str = "desktop"          # desktop | dispatcher | emulator | app
+    kind: str = "desktop"          # desktop | dispatcher | emulator | app | version_server
     enabled: bool = True
     device_id: str = ""
     serial: str = ""

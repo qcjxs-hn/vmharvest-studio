@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import sys
 from pathlib import Path
@@ -87,7 +88,11 @@ def bundled_example() -> Path | None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = list(sys.argv[1:] if argv is None else argv)
+    parser = argparse.ArgumentParser(description="启动 VMHarvest Studio")
+    parser.add_argument("workspace", nargs="?", type=Path, help="工作区 JSON")
+    parser.add_argument("--resume-publish-target", metavar="ID",
+                        help="最小化启动，并恢复该目标已有版本的静态发布服务")
+    args = parser.parse_args(argv)
     # 打包成 --windowed exe 时没有控制台，任何启动期异常都会静默消失。
     # 这里兜底写一份日志到 exe 同级目录，方便排查。
     try:
@@ -103,7 +108,7 @@ def main(argv: list[str] | None = None) -> int:
         raise
 
 
-def _run(args: list[str]) -> int:
+def _run(args: argparse.Namespace) -> int:
     _setup_qt()
     from PySide6.QtGui import QFont
     from PySide6.QtWidgets import QApplication
@@ -129,10 +134,39 @@ def _run(args: list[str]) -> int:
     _install_faulthandler(log_path)
     _install_native_dumper(log_path)
 
-    workspace = Path(args[0]) if args else _default_workspace()
+    workspace = args.workspace or _default_workspace()
+    if args.resume_publish_target:
+        from .model import Workspace
+        # 后台恢复必须使用已有工作区，提前报错以免错误路径触发示例工作区或弹窗。
+        if not workspace or not workspace.is_file():
+            raise ValueError("恢复发布服务需要已有工作区")
+        saved = Workspace().load(workspace)
+        if not any(t.id == args.resume_publish_target and t.enabled and t.kind in ("app", "desktop")
+                   for t in saved.targets):
+            raise ValueError("工作区中没有启用的对应发布目标")
     window = MainWindow(workspace)
-    window.show()
-    _bring_to_front(window)
+    if args.resume_publish_target:
+        from PySide6.QtCore import Qt
+        page = window.publish_page
+        page.select_target(args.resume_publish_target)
+        ok, detail = page._ensure_server()
+        if not ok:
+            page.shutdown_servers()
+            raise RuntimeError(f"无法恢复发布服务：{detail}")
+        window.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        window.showMinimized()
+        if os.name == "nt":
+            # Qt 首次无激活显示可覆盖其最小化请求。两项状态都交给 Win32。
+            import ctypes
+            from ctypes import wintypes
+
+            show = ctypes.WinDLL("user32").ShowWindow
+            show.argtypes = [wintypes.HWND, ctypes.c_int]
+            show.restype = wintypes.BOOL
+            show(int(window.winId()), 7)  # SW_SHOWMINNOACTIVE
+    else:
+        window.show()
+        _bring_to_front(window)
     _install_modal_guard(window)
     return app.exec()
 

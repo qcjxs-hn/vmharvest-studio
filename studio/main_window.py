@@ -346,7 +346,7 @@ class MainWindow(QMainWindow):
             return
         try:
             raw = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-            game = publish.game_from_flow_json(raw, name=Path(path).parent.name)
+            game = publish.game_from_flow_json(raw, name=Path(path).parent.name, source_dir=Path(path).parent)
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "导入失败", str(error))
             return

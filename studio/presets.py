@@ -48,6 +48,7 @@ class PresetGroup:
 PRESET_GROUPS: tuple[PresetGroup, ...] = (
     PresetGroup("base", "通用积木", "等待 · 识别点击 · 等待变化，换游戏不用重做", "#22D3EE"),
     PresetGroup("keys", "模拟器按键", "按 MuMu 里配好的键位：最快，没配好自动退回点坐标", "#5B8DEF"),
+    PresetGroup("vision", "图像识别", "图标/图形由图像模型认（极验滑块题这类 OCR 认不出的）", "#F472B6"),
     PresetGroup("robust", "稳健性", "防漏点 · 防弹窗 · 防卡屏，真机上最省心的几块", "#F59E0B"),
     PresetGroup("list", "列表 & 循环", "滚动到底 · 列表循环，背包图鉴类通用", "#7B61FF"),
     PresetGroup("branch", "条件分支", "某段文字在不在 → 两条路走不同的积木", "#EC4899"),
@@ -281,7 +282,6 @@ def _press_with_fallback(game: Game) -> list[Step]:
 
 
 def _input_by_ocr(_game: Game) -> list[Step]:
-    # 输入框旁边有「手机号码」「短信验证码」这类提示文字时，用 OCR 定位更稳
     return [
         _step("点「手机号码」输入框", "tap",
               match=_ocr("手机号码", region=[160, 380, 560, 460]),
@@ -333,6 +333,37 @@ def _wait_text(_game: Game) -> list[Step]:
     # 反复识别（vmharvest runner.locate），等不到才失败。
     return [_step("等主界面出现", "check", match=_ocr("交易"), timeout=20.0,
                   on_missing="retry")]
+
+
+# ---------------------------------------------------------------------------
+# 图像模型（GEES 极验图标匹配）
+# ---------------------------------------------------------------------------
+#: 视觉检测的超时给得宽一些：远程要一次 HTTP 往返，内置要跑一遍 ONNX。
+#: 引擎 contract 里的默认值是 10 秒，这里保持一致。
+VISION_TIMEOUT = 10.0
+
+
+def _detect_tap(_game: Game) -> list[Step]:
+    """图像模型找到目标就点它的中心（引擎 ``action="detect_tap"``）。
+
+    字段照 ``studio-contract.md``：``label`` 是要找的类别名（对应模型清单里的
+    ``labels``），``region`` 限定只看哪一块。**不用 ``match``**——视觉检测
+    不做 OCR 文字匹配，填了引擎也不认。
+    """
+    step = _step("图像匹配点击", "detect_tap", timeout=VISION_TIMEOUT,
+                 on_missing="retry", after_wait=0.5)
+    step.vision_label = ""
+    step.vision_region = None
+    return [step]
+
+
+def _detect(_game: Game) -> list[Step]:
+    """只判断不动手：看得到就继续，看不到按 ``on_missing``（默认 skip）。"""
+    step = _step("图像匹配判断", "detect", timeout=VISION_TIMEOUT,
+                 on_missing="skip", after_wait=0.2)
+    step.vision_label = ""
+    step.vision_region = None
+    return [step]
 
 
 def _skip_if_missing(_game: Game) -> list[Step]:
@@ -482,6 +513,20 @@ PRESETS: tuple[Preset, ...] = (
            ("把 match.text「某某」换成要判断的文字",
             "想用调度器下发的值就写 {{server}}",
             "两段子步骤里各放一块实际要做的积木")),
+    # --- 图像识别 -----------------------------------------------------
+    Preset("detect_tap", "图像匹配点击", "vision", "◈",
+           "让视觉模型在画面上找目标（图标、按钮、标记），找到就点它的中心。\n"
+           "用来找「知道长什么样、但 OCR 认不出字」的东西。\n\n"
+           "用哪套模型在「发布推送」页的「图像模型」里配（内置 / 远程），\n"
+           "推一次就生效，这块积木本身不用改。\n"
+           "⚠ label 留空 = 任何类别都算命中；配合下面的 region 缩小范围更准。",
+           _detect_tap, ("到「发布推送」页把「图像模型」打开（内置或远程）",
+                         "把 match.label 改成模型清单里有的类别名")),
+    Preset("detect", "图像匹配判断", "vision", "◇",
+           "只判断不动手：看得到目标就继续，看不到按「找不到时」处理（默认跳过）。\n"
+           "用来先探一下「这个画面有没有这个东西」，没有就跳过整段。",
+           _detect, ("到「发布推送」页把「图像模型」打开",
+                     "把 label 改成模型清单里有的类别名")),
     # --- 稳健性 -------------------------------------------------------
     Preset("ocr_click_twice", "防漏点（点两次）", "robust", "⚡",
            "同一定位连点两次：第一次可能被加载遮罩吃掉。\n第二次落空不算失败。",

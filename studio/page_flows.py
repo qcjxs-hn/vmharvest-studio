@@ -6,10 +6,14 @@
 
 from __future__ import annotations
 
+import ast
+from pathlib import Path
+
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFormLayout,
+from PySide6.QtGui import QFontDatabase
+from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
                                QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
-                               QMessageBox, QPushButton, QScrollArea, QSizePolicy,
+                               QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
                                QSplitter, QStackedWidget, QVBoxLayout, QWidget)
 
 from . import themes
@@ -19,6 +23,26 @@ from .model import Flow, Game, Match, new_id, slugify, unique_key
 from .themes import KIND_COLORS
 from .widgets import (Card, clear_layout, EmptyState, hbox, PageHeader, Pill,
                       SafeComboBox, Separator)
+
+def _python_preview(source: str) -> str:
+    try:
+        tree = ast.parse(source.removeprefix("\ufeff"))
+    except (SyntaxError, ValueError, RecursionError):
+        return ""
+    entries = [f"{node.name}({', '.join(arg.arg for arg in node.args.args)})"
+               for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in {"main", "run"}]
+    for node in tree.body:
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Compare):
+            check = node.test
+            if (len(check.ops) == 1 and isinstance(check.ops[0], ast.Eq)
+                    and len(check.comparators) == 1
+                    and any(isinstance(name, ast.Name) and name.id == "__name__"
+                            and isinstance(value, ast.Constant) and value.value == "__main__"
+                            for name, value in [(check.left, check.comparators[0]),
+                                                (check.comparators[0], check.left)])):
+                entries.append("__main__")
+                break
+    return f"Python 入口 {'、'.join(entries) or '模块顶层'} · python-v1 · 需要 PC Agent 0.1.2 或更高版本"
 
 
 def _icon_button(text: str, glyph: str, primary: bool = False,
@@ -57,8 +81,8 @@ class FlowPage(QWidget):
         outer.setSpacing(16)
 
         self.header = PageHeader("流程编排",
-                                 "把积木拖进流程里组合；上下拖动卡片换执行顺序，双击卡片编辑积木")
-        self.btn_new_flow = _icon_button("＋ 新流程", "plus", primary=True)
+                                 "编排积木，或为当前游戏编写、导入 Python 采集流程")
+        self.btn_new_flow = _icon_button("新建积木流程", "plus", primary=True)
         self.btn_new_flow.setCursor(Qt.PointingHandCursor)
         self.btn_new_flow.clicked.connect(self.create_flow)
         self.btn_dup = _icon_button("复制当前流程", "copy")
@@ -66,6 +90,12 @@ class FlowPage(QWidget):
         self.btn_dup.setCursor(Qt.PointingHandCursor)
         self.btn_dup.clicked.connect(lambda: self.duplicate_flow(self._editing_flow))
         self.header.add(self.btn_dup)
+        self.btn_new_python = _icon_button("新建 Python 流程", "plus")
+        self.btn_new_python.clicked.connect(self.create_python_flow)
+        self.header.add(self.btn_new_python)
+        self.btn_import_python = QPushButton("导入 .py 流程")
+        self.btn_import_python.clicked.connect(self.import_python_flow)
+        self.header.add(self.btn_import_python)
         self.header.add(self.btn_new_flow)
         outer.addWidget(self.header)
 
@@ -223,7 +253,45 @@ class FlowPage(QWidget):
         splitter.setStretchFactor(1, 1)
         splitter.setStretchFactor(2, 0)
         splitter.setSizes([290, 700, 330])
-        outer.addWidget(splitter, 1)
+        self.editors = QStackedWidget()
+        self.editors.addWidget(splitter)
+        python_page = QWidget()
+        py_layout = QVBoxLayout(python_page)
+        self.python_title = QLabel()
+        self.python_title.setObjectName("CardTitle")
+        py_layout.addWidget(self.python_title)
+        controls = QHBoxLayout()
+        language = QLabel("可导入 Python 采集脚本，也可在 run(ctx) 中用 ctx.shot、ctx.tap 编写步骤。")
+        language.setWordWrap(True)
+        controls.addWidget(language, 1)
+        python_help = QPushButton("Python 流程帮助")
+        python_help.clicked.connect(self.show_python_help)
+        controls.addWidget(python_help)
+        reload_source = QPushButton("从 .py 重新载入")
+        reload_source.clicked.connect(lambda: self.import_python_flow(replace=True))
+        controls.addWidget(reload_source)
+        save_source = QPushButton("另存 .py 草稿")
+        save_source.clicked.connect(self.save_python_draft)
+        controls.addWidget(save_source)
+        validate = QPushButton("校验源码")
+        validate.clicked.connect(self.validate_python)
+        controls.addWidget(validate)
+        self.python_default = QPushButton("设为默认")
+        self.python_default.clicked.connect(self.set_as_default)
+        controls.addWidget(self.python_default)
+        py_layout.addLayout(controls)
+        self.python_editor = QPlainTextEdit()
+        self.python_editor.setAccessibleName("Python 流程源码")
+        self.python_editor.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
+        self.python_editor.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.python_editor.setTabStopDistance(self.python_editor.fontMetrics().horizontalAdvance(" ") * 4)
+        self.python_editor.textChanged.connect(self._python_edited)
+        py_layout.addWidget(self.python_editor, 1)
+        self.python_status = QLabel()
+        self.python_status.setWordWrap(True)
+        py_layout.addWidget(self.python_status)
+        self.editors.addWidget(python_page)
+        outer.addWidget(self.editors, 1)
 
         self._render_right()
 
@@ -231,10 +299,12 @@ class FlowPage(QWidget):
     def bind(self, game: Game | None) -> None:
         self.game = game
         enabled = game is not None
-        for widget in (self.btn_new_flow, self.btn_dup, self.btn_clear):
+        for widget in (self.btn_new_flow, self.btn_new_python, self.btn_import_python,
+                       self.btn_dup, self.btn_clear):
             widget.setEnabled(enabled)
         self.library.bind(game)
         if game is None:
+            self.editors.setCurrentIndex(0)
             self.tabs.bind(None, "")
             self.canvas.bind(None, None)
             self.flow_title.setText("流程")
@@ -267,6 +337,19 @@ class FlowPage(QWidget):
         if self.game is None:
             return
         flow = self.current_flow()
+        is_python = flow is not None and flow.python_source is not None
+        self.editors.setCurrentIndex(1 if is_python else 0)
+        if is_python:
+            self.python_title.setText(f"{self.game.name} / {flow.label or flow.key}  ·  {flow.key}.py")
+            self.python_default.setVisible(flow.key != self.game.active_flow)
+            self.python_editor.blockSignals(True)
+            try:
+                self.python_editor.setPlainText(flow.python_source)
+            finally:
+                self.python_editor.blockSignals(False)
+            self.python_status.setText(_python_preview(flow.python_source))
+            return
+
         if flow is not None and not self.game.active_flow:
             self._editing_flow = flow.key
         self.canvas.bind(self.game, flow)
@@ -365,6 +448,7 @@ class FlowPage(QWidget):
         form.addRow("描述", desc)
         form.addRow("状态", self.enable_box)
         self.right_layout.addWidget(form_widget)
+        form_widget.show()
         self.right_layout.addWidget(Separator())
 
         # 执行预览（当前编辑的流程，不是默认流程）
@@ -534,6 +618,112 @@ class FlowPage(QWidget):
             note += f"（{len(skipped)} 块已是最新）"
         self.notify.emit(note + " ——拖进流程即可，记得按提示改文字/文件名", "ok")
 
+    def _python_edited(self) -> None:
+        flow = self.current_flow()
+        if flow is None or flow.python_source is None:
+            return
+        flow.python_source = self.python_editor.toPlainText()
+        self.python_status.clear()
+        self.flowChanged.emit()
+
+    def validate_python(self) -> None:
+        flow = self.current_flow()
+        if flow is None or flow.python_source is None:
+            return
+        try:
+            flow.validate_python()
+        except ValueError as exc:
+            self.python_status.setText(str(exc))
+            return
+        self.python_status.setText("语法校验通过 · " + _python_preview(flow.python_source))
+
+    def show_python_help(self) -> None:
+        QMessageBox.information(
+            self, "Python 采集流程",
+            'def run(ctx):\n'
+            '    if ctx.visible("背包"):\n'
+            '        ctx.shot("01_bag.png")\n\n'
+            'PC Agent 为 run(ctx) 提供本次任务的会话。用 ctx.visible 和 ctx.check 检查画面，'
+            '用 ctx.tap、ctx.press、ctx.swipe、ctx.wheel 和 ctx.wait 操作或等待。\n\n'
+            'ctx.sections 提供本次任务选定的采集项，ctx.output_dir 指向本单的输出目录。'
+            'ctx.shot 拍下的业务图由该会话登记并随任务结果交付。\n\n'
+            '也可以导入含 main() 或 if __name__ == "__main__" 的独立脚本。'
+            'Studio 检查 Python 语法。发布后由 PC Agent 0.1.2 或更高版本在隔离进程中执行。')
+
+    def create_python_flow(self) -> None:
+        from .python_flow import DEFAULT_PYTHON_SOURCE
+
+        if self.game is not None:
+            self._new_python_flow("python_flow", f"Python 流程 {len(self.game.flows) + 1}",
+                                  DEFAULT_PYTHON_SOURCE)
+
+    def import_python_flow(self, *, replace: bool = False) -> None:
+        from .python_flow import MAX_SOURCE_BYTES
+
+        if self.game is None:
+            return
+        flow = self.current_flow()
+        if replace and (flow is None or flow.python_source is None):
+            return
+        filename, _ = QFileDialog.getOpenFileName(
+            self, "选择当前游戏的 Python 流程", "", "Python 流程 (*.py)")
+        if not filename:
+            return
+        path = Path(filename)
+        try:
+            with path.open("rb") as handle:
+                data = handle.read(MAX_SOURCE_BYTES + 1)
+            if len(data) > MAX_SOURCE_BYTES:
+                raise ValueError("源码超过 64 KiB")
+            source = data.decode("utf-8")
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "无法读取 Python 流程", str(exc))
+            return
+        if replace:
+            if flow.python_source != source and QMessageBox.question(
+                    self, "替换当前源码", f"使用 {path.name} 替换「{flow.label or flow.key}」的源码？"
+            ) != QMessageBox.Yes:
+                return
+            flow.python_source = source
+            self._refresh_canvas()
+            self.flowChanged.emit()
+        else:
+            self._new_python_flow(slugify(path.stem, "python_flow"), path.stem, source)
+        self.validate_python()
+
+    def save_python_draft(self) -> None:
+        from .publish import write_atomic
+
+        flow = self.current_flow()
+        if flow is None or flow.python_source is None:
+            return
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "另存 Python 流程草稿", f"{flow.key}.py", "Python 流程 (*.py)")
+        if not filename:
+            return
+        path = Path(filename)
+        if not path.suffix:
+            path = path.with_suffix(".py")
+        try:
+            write_atomic(path, flow.python_source.encode("utf-8"))
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "保存草稿失败", str(exc))
+            return
+        self.notify.emit(f"草稿已保存到 {path}", "ok")
+
+    def _new_python_flow(self, base_key: str, label: str, source: str) -> None:
+        # 为重复文件名的序号留出空间。
+        key = unique_key(base_key[:42], [f.key for f in self.game.flows])
+        flow = Flow(key=key, label=label, python_source=source)
+        self.game.flows.append(flow)
+        if self.game.flow_by_key(self.game.active_flow) is None:
+            self.game.active_flow = key
+        self._editing_flow = key
+        self.tabs.bind(self.game, key)
+        self._refresh_canvas()
+        self.python_editor.setFocus()
+        self.flowChanged.emit()
+
     def create_flow(self) -> None:
         if self.game is None:
             return
@@ -647,7 +837,7 @@ class FlowPage(QWidget):
             QMessageBox.information(self, "流程已停用",
                                     "这条流程被标记成停用了，先把它改回「启用」再设为默认。")
             return
-        if not self.game.shots_of_flow(flow):
+        if flow.python_source is None and not self.game.shots_of_flow(flow):
             box = QMessageBox(self)
             box.setWindowTitle("这条流程没有截图")
             box.setIcon(QMessageBox.Warning)
@@ -720,6 +910,8 @@ class FlowPage(QWidget):
         new_key = slugify(key_edit.text(), "flow")
         others = [f.key for f in self.game.flows if f is not flow]
         flow.key = new_key if new_key not in others else flow.key
+        if self.game.active_flow == key:
+            self.game.active_flow = flow.key
         self._editing_flow = flow.key
         self.tabs.bind(self.game, flow.key)
         self._refresh_canvas()

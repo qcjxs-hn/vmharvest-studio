@@ -186,9 +186,12 @@ vmharvest 当天改了三处，studio 已对齐：
 | 目标 | 产物 | 给谁用 |
 | --- | --- | --- |
 | **app**（脚本热更） | `releases/<版本>/flow.json` + `releases/latest.json` | 手机 app 自动热更新 |
+| **独立版本服务器** | `releases/<游戏>/latest.json`、`latest.json.sig` 和版本文件 | 采集端从独立服务获取游戏脚本 |
 | **桌面 exe** | `flow.json` + `<游戏>.flow.json` + `config.local.json` + `run.bat` | 本机 vmharvest |
 | **调度器 / 云手机** | 同上 + 一次真实心跳 | Capture-Dispatcher |
 | **模拟器键位** | 动作 → 键位表写进 MuMu/雷电/夜神（先备份） | 模拟器按键映射 |
+
+在「发布推送 → 新目标」选择「独立版本服务器（发布游戏脚本）」，通过「选择目录…」指定服务器使用的数据目录或其 `releases` 子目录。已有 `exports/script-releases` 可以直接作为数据目录。本机或共享盘需要对 Studio 发布者开放写入权限。配置 Ed25519 发布密钥后，选择游戏并推送，独立服务即可在 Studio 关闭后继续提供下载。
 
 ### OCR 模式（内置 / 远程 / 关闭，随推送生效）
 
@@ -233,6 +236,18 @@ agent-pc 的 `OcrSettings.from_flow()` 按此读取；手机 app 只校验 `late
 * `game_key` 等于 `flow.json` 的 `game.key`（不一致会**拒绝发布**，因为 app 会报 `game_mismatch`）；
 * **旧版本目录不删**（app 回滚、排查要用）；
 * 发布后会按 app 的规则**回读校验**一遍，结果写进推送日志。
+
+### Windows 发布机的 Ed25519 签名
+
+在正式 Studio 源目录使用发布者自己的 Windows 账户运行一次。按实际位置填写工作区和包含根级 `latest.json` 的目录。
+
+```powershell
+python -m studio.signing_setup --workspace data/studio.json --releases exports/script-releases/releases
+```
+
+工具在发布锁内核对工作区中已发布游戏的版本、所引用文件的长度和 SHA-256，以及根入口对应的游戏清单。校验通过后，它为各活动入口生成 64 字节的 `latest.json.sig`。已有相符签名可重复验证。若发现签名、密钥或文件内容不匹配，命令会报错。
+
+私钥保存在当前用户本机的 `%LOCALAPPDATA%\VMHarvest-Studio-Signing`，受 Windows 访问权限和中完整性标签保护。工具会写入当前用户的 `VMHARVEST_STUDIO_SIGNING_KEY`，供后续 Studio 发布使用。将输出的 `public_key_base64` 和 `public_key_raw_sha256` 交给负责采集端配置的管理员，分别用于安装和核对公钥。
 
 ### 内置发布服务（推完手机才拉得到）
 

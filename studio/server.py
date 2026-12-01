@@ -57,6 +57,27 @@ class _Handler(BaseHTTPRequestHandler):
             candidate.relative_to(self.releases_root.resolve())
         except ValueError:
             return None      # 目录穿越，拒绝
+        if any(part.startswith(".") for part in Path(relative).parts):
+            return None
+        from .publish import signing_key_setting
+        try:
+            signing_key = signing_key_setting()
+        except (OSError, ValueError):
+            return None
+        if signing_key and candidate == Path(signing_key).expanduser().resolve():
+            return None
+        # 兼容 /releases/latest.json 对应的 /releases/<version>/... 下载地址。
+        parts = Path(relative).parts
+        if len(parts) >= 2 and (self.releases_root / parts[0] / "latest.json") != candidate:
+            try:
+                latest = json.loads((self.releases_root / "latest.json").read_bytes())
+                filename = "/".join(parts[1:])
+                if latest["version"] == parts[0] and any(item.get("path") == filename for item in latest["files"]):
+                    alias = (self.releases_root / latest["game_key"] / relative).resolve()
+                    if alias.is_relative_to(self.releases_root.resolve()) and alias.is_file():
+                        return alias
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                pass
         return candidate if candidate.is_file() else None
 
     def do_HEAD(self) -> None:  # noqa: N802
