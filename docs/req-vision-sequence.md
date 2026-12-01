@@ -2,8 +2,18 @@
 
 > 提出方：vmharvest-studio（配置端）+ `gee_project`（模型侧）
 > 接收方：vmharvest-agent-pc（`vmharvest_agent_pc/vision.py`）与 vmharvest 桌面引擎（`vmharvest/runner.py`）
-> 状态：**引擎待实现**。studio 侧已能配开关和 `detect`/`detect_tap` 积木，
-> 本需求要补的是「一次返回 3 个有序点」这一种能力。
+> 状态：**引擎侧已实现**（2026-12-01）。studio 侧还差「图像有序选择点击」积木。
+>
+> 已落地（引擎侧，实测通过）：
+> * `rules.py`：`vision_sequence` 进 `STEP_ACTIONS`，解析 `task` / `per_point_wait`
+> * `runner.py`：`_run_vision_sequence` —— 按 `order` 逐个点，点不动立刻停
+> * `vision.py`：`ModelSpec.kind/task/question_rect/background_rect`、
+>   `SequenceHit`、`Vision.select()`、`RemoteVision.select()`（响应里的 `sequences`）
+> * `vision` 段新增可选键 `selector`（指定用哪个选择器模型）
+> * 本地 `select()` **明确报"还没有 ONNX 模型"**，不假装成功
+>
+> 测试：桌面引擎 385 passed；agent-pc 1072 passed（含新增 18 条有序选择测试，
+> 用一个假远程服务把 runner → Vision → HTTP 整条链跑通）。
 
 ---
 

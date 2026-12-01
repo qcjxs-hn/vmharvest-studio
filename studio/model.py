@@ -50,7 +50,7 @@ ACTIONS = ("tap", "long_press", "shot", "swipe", "swipe_to", "scroll_shots",
            # 拿文字去画面上找 → 命中跑 then / 没命中跑 else（两段都可嵌套）
            "branch",
            # 图像模型（GEES 极验图标匹配）：认图标/图形再点，OCR 认不出的场景用它
-           "detect_tap", "detect")
+           "detect_tap", "detect", "vision_sequence")
 MATCH_KINDS = ("ocr", "coords", "key", "press", "id", "color")
 ON_MISSING = ("retry", "skip", "stop")
 DIRECTIONS = ("up", "down", "left", "right")
@@ -427,6 +427,11 @@ class Step:
     #: 步骤里**不重复写**——换模型只改一处。
     vision_label: str = ""
     vision_region: list[int] | None = None
+    #: 有序多点（``action == "vision_sequence"``）：跑哪种任务。
+    #: 目前只有 ``ordered_match``（极验"按 1/2/3 点对应的 3 张贴纸"）。
+    vision_task: str = "ordered_match"
+    #: 两个点之间等多久——第一下点完界面要反应，太快会点在还没换好的一屏上。
+    per_point_wait: float = 0.35
 
     def as_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {"name": self.name or self.action, "action": self.action}
@@ -487,6 +492,12 @@ class Step:
             data["label"] = self.vision_label
             if self.vision_region:
                 data["region"] = [int(v) for v in self.vision_region]
+        if self.action == "vision_sequence":
+            # 有序多点：**不写 label/region**——引擎的 vision_sequence 不读它们，
+            # 要点的位置和候选区都在模型清单里（question_rect / background_rect）。
+            data["task"] = self.vision_task.strip() or "ordered_match"
+            if abs(self.per_point_wait - 0.35) > 1e-6:
+                data["per_point_wait"] = round(float(self.per_point_wait), 3)
         # timeout 是 vmharvest 的必填字段（默认 10.0），这里一律写出来，
         # 这样别人读到的脚本字段完整、和我们读回去的结果完全一样。
         data["timeout"] = round(float(self.timeout), 3)
@@ -563,6 +574,13 @@ class Step:
                 step.vision_region = [int(v) for v in raw_region]
             except (TypeError, ValueError):
                 step.vision_region = None
+        # 有序多点
+        step.vision_task = str(raw.get("task") or "ordered_match")
+        try:
+            step.per_point_wait = max(0.0, min(5.0,
+                                             float(raw.get("per_point_wait") or 0.35)))
+        except (TypeError, ValueError):
+            step.per_point_wait = 0.35
         step.comment = str(raw.get("//") or "")
         return step
 

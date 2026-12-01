@@ -357,6 +357,22 @@ def _detect_tap(_game: Game) -> list[Step]:
     return [step]
 
 
+def _vision_sequence(_game: Game) -> list[Step]:
+    """一次算出**一组有顺序**的点，按顺序逐个点（引擎 ``vision_sequence``）。
+
+    和「图像匹配点击」的区别：那个是"在一堆无顺序的框里挑一个"，
+    这个是"按题目给的顺序点三下"——极验那种「看图选图标」的题属于后者。
+
+    要点的位置和候选区都在模型清单里
+    （``question_rect`` / ``background_rect``），这一步只选任务和节奏。
+    """
+    step = _step("图像有序选择点击", "vision_sequence", timeout=15.0,
+                 on_missing="retry", after_wait=0.4)
+    step.vision_task = "ordered_match"
+    step.per_point_wait = 0.35
+    return [step]
+
+
 def _detect(_game: Game) -> list[Step]:
     """只判断不动手：看得到就继续，看不到按 ``on_missing``（默认 skip）。"""
     step = _step("图像匹配判断", "detect", timeout=VISION_TIMEOUT,
@@ -527,6 +543,15 @@ PRESETS: tuple[Preset, ...] = (
            "用来先探一下「这个画面有没有这个东西」，没有就跳过整段。",
            _detect, ("到「发布推送」页把「图像模型」打开",
                      "把 label 改成模型清单里有的类别名")),
+    Preset("vision_sequence", "图像有序选择点击", "vision", "◉",
+           "一次算出**一组有顺序**的点，按 1→2→3 逐个点。\n"
+           "典型用途：极验「看图选图标」——上方 3 个题面图标，下方打乱放着贴纸，\n"
+           "要按题面顺序点对应的贴纸。\n\n"
+           "要点的位置和候选区在**模型清单**里（question_rect / background_rect），\n"
+           "换分辨率要改清单，不是改这块积木。\n"
+           "⚠ 目前本地还没有 ONNX 选择器，要把「图像模型」设成「远程服务」。",
+           _vision_sequence, ("到「发布推送」页把「图像模型」选成「远程服务」",
+                              "把模型清单里的 question_rect / background_rect 按本机实测改")),
     # --- 稳健性 -------------------------------------------------------
     Preset("ocr_click_twice", "防漏点（点两次）", "robust", "⚡",
            "同一定位连点两次：第一次可能被加载遮罩吃掉。\n第二次落空不算失败。",

@@ -200,6 +200,94 @@ def test_engine_reads_the_section():
 
 
 def test_desktop_engine_parses_detect_steps():
+    """把导出的 detect 步骤喂给桌面引擎的 Step.parse，验证 label/region 落点。"""
+    import sys
+    from pathlib import Path
+
+    root = Path(r"E:\deepseek\vmharvest")
+    if not (root / "vmharvest" / "rules.py").is_file():
+        pytest.skip("桌面引擎仓库不在本机")
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    try:
+        from vmharvest.rules import Step as EngineStep
+    except ImportError:
+        pytest.skip("桌面引擎不可导入")
+
+    game = _game()
+    install_presets(game, keys=["detect_tap"])
+    step = game.block_by_key("detect_tap").steps[0]
+    step.vision_label = "bag_icon"
+    step.vision_region = [1180, 60, 1280, 140]
+    raw = game_to_flow_json(game)["blocks"]["detect_tap"]["steps"][0]
+    parsed = EngineStep.parse(raw, "detect_tap.steps[0]")
+    assert parsed.action == "detect_tap"
+    assert parsed.detect_label == "bag_icon"
+    assert parsed.detect_region is not None
+    assert (parsed.detect_region.left, parsed.detect_region.top) == (1180, 60)
+
+
+def test_vision_sequence_preset_exports_what_the_engine_reads():
+    """有序多点积木：导出形状要跟引擎 Step.parse 对得上。
+
+    ``vision_sequence`` **不写 label/region**——引擎不读它们，
+    要点的位置和候选区都在模型清单（question_rect / background_rect）里。
+    """
+    game = _game()
+    install_presets(game, keys=["vision_sequence"])
+    exported = game_to_flow_json(game)["blocks"]["vision_sequence"]["steps"][0]
+    assert exported["action"] == "vision_sequence"
+    assert exported["task"] == "ordered_match"
+    assert "label" not in exported and "region" not in exported
+
+
+def test_desktop_engine_parses_vision_sequence():
+    """把 studio 导出的步骤喂给桌面引擎，验证 task / per_point_wait 落点。"""
+    import sys
+    from pathlib import Path
+
+    root = Path(r"E:\deepseek\vmharvest")
+    if not (root / "vmharvest" / "rules.py").is_file():
+        pytest.skip("桌面引擎仓库不在本机")
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    try:
+        from vmharvest.rules import STEP_ACTIONS, Step as EngineStep
+    except ImportError:
+        pytest.skip("桌面引擎不可导入")
+
+    assert "vision_sequence" in STEP_ACTIONS
+    game = _game()
+    install_presets(game, keys=["vision_sequence"])
+    raw = game_to_flow_json(game)["blocks"]["vision_sequence"]["steps"][0]
+    parsed = EngineStep.parse(raw, "vision_sequence.steps[0]")
+    assert parsed.action == "vision_sequence"
+    assert parsed.vision_task == "ordered_match"
+    assert parsed.per_point_wait == pytest.approx(0.35)
+
+
+def test_engine_vision_module_has_select():
+    """采集端 Vision 要有 select()，runner 的 vision_sequence 才跑得起来。"""
+    import sys
+    from pathlib import Path
+
+    root = Path(r"E:\deepseek\vmharvest-agent-pc")
+    if not (root / "vmharvest_agent_pc" / "vision.py").is_file():
+        pytest.skip("采集端仓库不在本机")
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    try:
+        from vmharvest_agent_pc import vision as V
+    except ImportError:
+        pytest.skip("采集端 vision 不可导入")
+
+    assert hasattr(V, "SequenceHit")
+    assert hasattr(V.Vision, "select")
+    assert hasattr(V.RemoteVision, "select")
+    # vision 段能带 selector 键
+    settings = V.VisionSettings.from_flow({"vision": {"mode": "remote",
+                                                      "selector": "gee_pair"}})
+    assert settings.selector == "gee_pair"
     """把导出的步骤喂给桌面引擎的 Step.parse，验证 label/region 落点。"""
     import sys
     from pathlib import Path
