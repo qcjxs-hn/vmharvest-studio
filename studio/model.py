@@ -1704,7 +1704,7 @@ class ModelSetting:
 
         "vision": {
           "mode": "auto",                   // auto | builtin | remote | off
-          "remote_url": "http://127.0.0.1:8000",
+          "remote_url": "http://127.0.0.1:8020",
           "timeout_ms": 30000,
           "score_min": 0.25,
           "models_dir": "models"
@@ -1720,7 +1720,7 @@ class ModelSetting:
     """
 
     mode: str = "off"
-    remote_url: str = "http://127.0.0.1:8000"
+    remote_url: str = "http://127.0.0.1:8020"
     timeout_ms: int = 30000
     #: 全局置信度门槛（每个模型还能在自己的 manifest 里覆盖）
     score_min: float = 0.25
@@ -1790,7 +1790,7 @@ class ModelSetting:
             score_min = 0.25
         return cls(
             mode=mode,
-            remote_url=str(raw.get("remote_url") or "http://127.0.0.1:8000").rstrip("/"),
+            remote_url=str(raw.get("remote_url") or "http://127.0.0.1:8020").rstrip("/"),
             timeout_ms=timeout_ms,
             score_min=score_min,
             models_dir=str(raw.get("models_dir") or "models"),
