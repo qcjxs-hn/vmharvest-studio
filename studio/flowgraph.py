@@ -1268,7 +1268,10 @@ class FlowGraphView(QWidget):
         painter.setPen(Qt.NoPen)
         painter.setBrush(QBrush(QColor("#131A28")))
         painter.drawPath(path)
-        pen = QPen(QColor("#7B61FF") if selected else
+        # 节点自己的颜色：和积木库里那块积木同色（见 _node_color）。
+        # 选中时用它画边框，一眼能看出选中的是哪一类积木。
+        node_color = QColor(self._node_color(item))
+        pen = QPen(node_color if selected else
                    (QColor("#3C4A6B") if hovered else QColor("#26314A")))
         pen.setWidthF(2.0 if selected else 1.2)
         painter.setPen(pen)
@@ -1288,7 +1291,7 @@ class FlowGraphView(QWidget):
         width = max(22.0, QFontMetrics(font).horizontalAdvance(label) + 12.0)
         badge = QRectF(rect.left() + 10, rect.top() + 10, width, 22)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QBrush(QColor("#7B61FF") if not disabled else QColor("#3A4358")))
+        painter.setBrush(QBrush(node_color if not disabled else QColor("#3A4358")))
         painter.drawRoundedRect(badge, 11, 11)
         painter.setPen(QColor("#FFFFFF"))
         painter.drawText(badge, Qt.AlignCenter, label)
@@ -1503,6 +1506,50 @@ class FlowGraphView(QWidget):
     # ------------------------------------------------------------------
     # 标签
     # ------------------------------------------------------------------
+    #: 没有分组信息时的兜底色（就是原来的紫色）。
+    _NODE_COLOR_FALLBACK = "#7B61FF"
+
+    def _node_color(self, item: dict) -> str:
+        """这个流程节点该用什么颜色——和积木库里那块积木**保持一致**。
+
+        以前画布上所有节点的序号圆圈都是同一个紫色，看不出哪块是
+        「稳健性」、哪块是「截图产出」。积木库那边明明按分组上了色
+        （``PRESET_GROUPS`` 的 ``color``），画布却不用，同一个东西两副面孔。
+
+        取值顺序：
+
+        1. 积木自己的 ``color``（预设安装时写进 ``Block.color`` 的，
+           和积木库图标底色同源）；
+        2. 该积木的 key 对上某个预设 → 用那个预设所属分组的颜色
+           （用户复制积木后 key 会变 ``xxx_2``，这条兜底还能认出来）；
+        3. 都没有 → 原来的紫色。
+
+        备注/碎片不是积木，单独给一组中性色，别和真积木混在一起。
+        """
+        from .presets import PRESET_GROUPS, PRESETS
+
+        kind = str(item.get("kind") or "block")
+        if kind == "note":
+            return "#6B7A90"
+        if kind == "fragment":
+            return "#5D6B85"
+
+        key = str(item.get("block") or "")
+        block = self.game.block_by_key(key) if self.game is not None else None
+        if block is not None:
+            own = str(getattr(block, "color", "") or "").strip()
+            if own.startswith("#") and len(own) in (4, 7):
+                return own
+        # 复制出来的积木 key 会带 _2/_3 后缀，按前缀对一次
+        base_key = key.split("_2")[0] if "_2" in key else key
+        preset = next((p for p in PRESETS if p.key == key), None) or \
+            next((p for p in PRESETS if p.key == base_key), None)
+        if preset is not None:
+            group = next((g for g in PRESET_GROUPS if g.key == preset.group), None)
+            if group is not None and group.color:
+                return group.color
+        return self._NODE_COLOR_FALLBACK
+
     def _label_of(self, item: dict) -> tuple[str, str]:
         kind = item.get("kind", "block")
         if kind == "note":
