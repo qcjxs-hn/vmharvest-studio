@@ -6,6 +6,9 @@ import os
 import sys
 from pathlib import Path
 
+_workspace_home = None
+_dll_handles = []
+
 
 def _setup_qt() -> None:
     """在创建 QApplication 之前设定高分屏策略。"""
@@ -61,6 +64,15 @@ def user_data_dir() -> Path:
     便携版判定：exe 同级存在 ``portable.flag``、``data\\`` 目录，或者整个
     目录本身不可写（例如放在只读共享盘上）。
     """
+    if _workspace_home is not None:
+        return _workspace_home
+    if os.name == "nt" and getattr(sys, "frozen", False):
+        if (app_dir() / "portable.flag").is_file() or (app_dir() / "data").is_dir():
+            home = app_dir() / "data"
+            home.mkdir(exist_ok=True)
+            return home
+        from .update_runtime import data_dir, state_root
+        return data_dir(state_root())
     base = app_dir()
     marker = base / "portable.flag"
     data_dir = base / "data"
@@ -74,7 +86,7 @@ def user_data_dir() -> Path:
     except OSError:
         pass
     local = os.environ.get("LOCALAPPDATA") or str(Path.home())
-    return Path(local) / "vmharvest-studio"
+    return Path(local) / "VMHarvest-Studio-Business" / "workspace"
 
 
 def bundled_example() -> Path | None:
@@ -87,11 +99,55 @@ def bundled_example() -> Path | None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    global _workspace_home
     args = list(sys.argv[1:] if argv is None else argv)
     # 打包成 --windowed exe 时没有控制台，任何启动期异常都会静默消失。
     # 这里兜底写一份日志到 exe 同级目录，方便排查。
     try:
-        return _run(args)
+        if os.name == "nt" and getattr(sys, "frozen", False):
+            import ctypes
+            if not ctypes.windll.kernel32.SetDefaultDllDirectories(0x1000):
+                raise OSError("无法设置 Studio DLL 搜索路径")
+            for directory in (bundle_root(), bundle_root() / "PySide6"):
+                if directory.is_dir():
+                    _dll_handles.append(os.add_dll_directory(str(directory)))
+        from . import __version__, component_update, update_runtime
+        if args == ["--check-bundle"]:
+            import tempfile
+            import shutil
+            os.environ["QT_QPA_PLATFORM"] = "offscreen"
+            with tempfile.TemporaryDirectory(prefix="studio-business-check-") as tmp:
+                _workspace_home = Path(tmp)
+                example = bundled_example()
+                if example is None:
+                    raise RuntimeError("发行包缺少示例工作区")
+                workspace = _workspace_home / "studio.json"
+                shutil.copyfile(example, workspace)
+                return _run([str(workspace)], check_bundle=True)
+        ticket = None
+        if args[:1] == ["--business-update-start"]:
+            if len(args) != 2:
+                raise ValueError("新版本启动参数无效")
+            ticket, workspace, _workspace_home = update_runtime.receive(update_runtime.state_root(), args[1])
+            args = [str(workspace)] if workspace else []
+        elif getattr(sys, "frozen", False) and os.name == "nt":
+            # 原来的 exe/快捷方式仍然有效。新版启动失败时直接打开原来的程序。
+            try:
+                root = update_runtime.state_root()
+                active = component_update.active_release(root)
+                if active and component_update.version_tuple(active.version) > component_update.version_tuple(__version__):
+                    workspace = Path(args[0]).absolute() if args else _default_workspace()
+                    update_runtime.switch(root, active, workspace, user_data_dir())
+                    return 0
+            except Exception:
+                pass
+        if getattr(sys, "frozen", False) and os.name == "nt":
+            if args:
+                args[0] = str(Path(args[0]).absolute())
+            home = user_data_dir()
+            home.mkdir(parents=True, exist_ok=True)
+            os.chdir(home)
+        return _run(args, ticket)
     except BaseException:  # noqa: BLE001
         import traceback
         try:
@@ -103,7 +159,7 @@ def main(argv: list[str] | None = None) -> int:
         raise
 
 
-def _run(args: list[str]) -> int:
+def _run(args: list[str], ticket=None, check_bundle=False) -> int:
     _setup_qt()
     from PySide6.QtGui import QFont
     from PySide6.QtWidgets import QApplication
@@ -112,8 +168,8 @@ def _run(args: list[str]) -> int:
     from .themes import app_icon
 
     app = QApplication.instance() or QApplication(sys.argv[:1])
-    app.setApplicationName("vmharvest-studio")
-    app.setApplicationDisplayName("vmharvest-studio")
+    app.setApplicationName("vmharvest-studio-business")
+    app.setApplicationDisplayName("VMHarvest Studio 普通采集版")
     app.setOrganizationName("vmharvest")
     app.setStyle("Fusion")
     font = QFont("Microsoft YaHei UI")
@@ -125,15 +181,45 @@ def _run(args: list[str]) -> int:
     log_path = Path(__file__).resolve().parents[1] / "studio-error.log"
     if getattr(sys, "frozen", False):
         log_path = Path(sys.executable).resolve().parent / "studio-error.log"
-    _install_excepthook(log_path)
-    _install_faulthandler(log_path)
-    _install_native_dumper(log_path)
+    if not check_bundle:
+        _install_excepthook(log_path)
+        _install_faulthandler(log_path)
+        _install_native_dumper(log_path)
 
     workspace = Path(args[0]) if args else _default_workspace()
-    window = MainWindow(workspace)
-    window.show()
-    _bring_to_front(window)
-    _install_modal_guard(window)
+    if ticket is not None and workspace is not None:
+        from .model import Workspace
+        Workspace().load(workspace)
+    window = MainWindow(workspace, probe_environment=ticket is None and not check_bundle)
+    app.aboutToQuit.connect(window.overview.shutdown)
+    app.aboutToQuit.connect(window.publish_page.shutdown)
+    if check_bundle:
+        from PySide6.QtCore import QTimer
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        from . import component_update, update_ui
+        import base64
+        Ed25519PublicKey.from_public_bytes(base64.b64decode(component_update.PUBLIC_KEY))
+        if not window.winId() or not window.btn_update or not update_ui.UpdateController:
+            raise RuntimeError("普通采集版窗口初始化失败")
+        QTimer.singleShot(0, app.quit)
+        return app.exec()
+    def show():
+        if ticket is not None:
+            window.overview.probes_enabled = True
+            window.overview.probe_env()
+        if os.name == "nt":
+            from .update_ui import UpdateController
+            window.software_updates = UpdateController(window)
+        window.show()
+        _bring_to_front(window)
+        _install_modal_guard(window)
+    if ticket is None:
+        show()
+    else:
+        from .update_runtime import wait_for_commit
+        # 创建原生窗口和布局，确认真正的 Qt 平台插件可用。
+        window.winId()
+        wait_for_commit(window, ticket, show)
     return app.exec()
 
 
@@ -370,7 +456,25 @@ def _default_workspace() -> Path | None:
     saved = user_data_dir() / "studio.json"
     if saved.is_file():
         return saved
-    return bundled_example()
+    example = bundled_example()
+    if not example:
+        return None
+    # 先复制示例到用户数据目录，后续保存不修改签名安装文件。
+    import tempfile
+    import shutil
+    saved.parent.mkdir(parents=True, exist_ok=True)
+    fd, raw = tempfile.mkstemp(dir=saved.parent)
+    try:
+        with os.fdopen(fd, "wb") as dest, example.open("rb") as src:
+            shutil.copyfileobj(src, dest)
+        if not saved.exists():
+            try:
+                os.rename(raw, saved)
+            except FileExistsError:
+                pass
+    finally:
+        Path(raw).unlink(missing_ok=True)
+    return saved
 
 
 if __name__ == "__main__":

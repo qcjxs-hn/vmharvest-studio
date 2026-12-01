@@ -1,4 +1,10 @@
-# vmharvest-studio
+# VMHarvest Studio 普通采集版
+
+Windows 首包为 `vmharvest-studio-business-1.2.0-win64.zip`。解压完整目录，双击 `vmharvest-studio-business.exe`。首次打开会把示例工作区复制到当前用户的 `VMHarvest-Studio-Business\workspace`。如需把工作区和程序一起携带，在首次启动前于 exe 旁新建空文件 `portable.flag`，工作区将保存在同级 `data` 目录。
+
+Studio 启动后会检查软件更新，运行期间每 30 分钟检查一次，也可点击顶栏「检查更新」。发现已签名的新版后，点击「更新」。如当前工作区有修改，可选择保存或取消。新版会打开同一工作区；如果启动失败，旧版继续运行。以后仍可用原来的 exe 或快捷方式启动。
+
+默认版本服务为 `http://127.0.0.1:19011`。在启动 Studio 前设置 `VMHARVEST_COMPONENT_BASE_URL` 可改用部署的服务地址。软件更新使用单独的 `business-studio` 组件和内置 Ed25519 公钥，校验通过后才会使用发行包。以普通用户权限使用更新功能。
 
 游戏采集脚本的**可视化配置应用**（PySide6）。一个窗口里完成「配游戏 → 拖流程 →
 改键位 → 发布」，发布出去的就是手机 app 直接热更新、vmharvest 直接执行的
@@ -19,7 +25,7 @@
 ## 快速开始
 
 ```bash
-cd E:\deepseek\vmharvest-studio
+cd E:\deepseek\vmharvest-studio-business
 python run.py                    # 需要 Python 3.10+ 与 PySide6
 python run.py 我的配置.json       # 打开已有工作区
 ```
@@ -353,12 +359,14 @@ vmharvest-studio/
 
 ```bash
 pip install pyinstaller
-python packaging/build.py          # 默认：目录版 → dist\vmharvest-studio\
+python packaging/build.py          # 默认目录版完成后会离屏验证主窗口并生成 ZIP
 python packaging/build.py --onefile  # 单文件版（部分环境会启动失败，见上）
 ```
 
-目录版运行：双击 `dist\vmharvest-studio\vmharvest-studio.exe`（`_internal`
+目录版运行：双击 `dist\vmharvest-studio-business\vmharvest-studio-business.exe`（`_internal`
 要一起带走）。
+
+在本地执行 `python packaging/verify_exe.py` 可重新离屏验证目录版。也可在解压后的目录运行 `vmharvest-studio-business.exe --check-bundle`。自检会在临时工作区创建主窗口、加载更新依赖并运行 Qt 事件循环，成功时退出码为 0。
 
 ## 出错了怎么查
 

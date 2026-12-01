@@ -94,15 +94,20 @@ class Sidebar(QFrame):
             layout.addWidget(button)
         layout.addStretch(1)
 
-        self.version = QLabel("v1.0 · 独立项目")
+        from . import __version__
+        self.version = QLabel(f"普通采集版 · v{__version__}")
         self.version.setObjectName("BrandSub")
         self.version.setAlignment(Qt.AlignCenter)
         layout.addWidget(self.version)
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, workspace_path: Path | None = None) -> None:
+    def __init__(self, workspace_path: Path | None = None, *, probe_environment=True) -> None:
         super().__init__()
+        self._closing = False
+        self._close_retry = QTimer(self)
+        self._close_retry.setSingleShot(True)
+        self._close_retry.timeout.connect(self.close)
         self.ws = Workspace()
         self.dirty = False
         self.current_page = "overview"
@@ -111,6 +116,7 @@ class MainWindow(QMainWindow):
         self.resize(1440, 900)
         self.setMinimumSize(1180, 740)
         self._build()
+        self.overview.probes_enabled = probe_environment
         self._install_workspace(workspace_path)
 
     # ------------------------------------------------------------------
@@ -152,6 +158,10 @@ class MainWindow(QMainWindow):
         btn_new_game.clicked.connect(self._new_game)
         top_layout.addWidget(btn_new_game)
         top_layout.addStretch(1)
+        self.btn_update = QPushButton("检查更新")
+        self.btn_update.setObjectName("Ghost")
+        self.btn_update.hide()
+        top_layout.addWidget(self.btn_update)
         self.btn_help = QPushButton("  功能说明")
         self.btn_help.setObjectName("Ghost")
         self.btn_help.setCursor(Qt.PointingHandCursor)
@@ -697,7 +707,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         # 先问「要不要保存」，用户可能点取消——那就不该停服务。
-        if self.dirty and self.ws.path is not None:
+        if not self._closing and self.dirty:
             answer = QMessageBox.question(
                 self, "还没保存", "有未保存的改动，保存后退出？",
                 QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)
@@ -706,17 +716,19 @@ class MainWindow(QMainWindow):
                 return
             if answer == QMessageBox.Save:
                 self.save_workspace(quiet=True)
-        elif self.dirty and self.ws.path is None:
-            answer = QMessageBox.question(
-                self, "还没保存", "工作区还没有保存到文件，现在保存吗？",
-                QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)
-            if answer == QMessageBox.Cancel:
-                event.ignore()
-                return
-            if answer == QMessageBox.Save:
-                self.save_workspace(quiet=True)
+                if self.dirty:
+                    event.ignore()
+                    return
         # 确定要退出了才停后台：发布服务、设备轮询都跟着本进程走，
         # 关掉软件就一起关，不留孤儿进程占着 19010。
-        self.overview.shutdown()
-        self.publish_page.shutdown()
+        self._closing = True
+        self._save_timer.stop()
+        overview_done = self.overview.shutdown(0)
+        publish_done = self.publish_page.shutdown(0)
+        if not (overview_done and publish_done):
+            self.centralWidget().setEnabled(False)
+            self.statusBar().showMessage("后台操作结束后将关闭工作区…")
+            event.ignore()
+            self._close_retry.start(100)
+            return
         super().closeEvent(event)

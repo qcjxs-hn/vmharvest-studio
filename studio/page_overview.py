@@ -32,6 +32,8 @@ class EnvWorker(QThread):
         self.done.emit(result)
 
     def _run(self, result: dict[str, dict]) -> None:
+        if self.isInterruptionRequested():
+            return
         adb = self.ws.settings.adb_path or "adb"
         ok, message, rows = pub.list_adb_devices(adb)
         result["adb"] = {"ok": ok, "message": message if ok else message,
@@ -39,6 +41,8 @@ class EnvWorker(QThread):
                          "rows": rows}
         from urllib import request as urlrequest
         from urllib import error as urlerror
+        if self.isInterruptionRequested():
+            return
         url = (self.ws.settings.ocr_url or "").rstrip("/")
         if url:
             try:
@@ -49,6 +53,8 @@ class EnvWorker(QThread):
                 result["ocr"] = {"ok": False, "message": "连不上", "detail": str(error)[:110]}
         else:
             result["ocr"] = {"ok": False, "message": "未配置", "detail": ""}
+        if self.isInterruptionRequested():
+            return
         base = (self.ws.settings.dispatcher_url or "").rstrip("/")
         if base:
             try:
@@ -294,6 +300,7 @@ class OverviewPage(QWidget):
         self.ws: Workspace | None = None
         self.game: Game | None = None
         self.worker: EnvWorker | None = None
+        self.probes_enabled = True
         self._build()
 
     def _build(self) -> None:
@@ -403,7 +410,7 @@ class OverviewPage(QWidget):
         self.probe_env()
 
     def probe_env(self) -> None:
-        if self.ws is None:
+        if self.ws is None or not self.probes_enabled:
             return
         if self.worker is not None and self.worker.isRunning():
             return
@@ -413,12 +420,16 @@ class OverviewPage(QWidget):
         self.worker.done.connect(self._on_env)
         self.worker.start()
 
-    def shutdown(self, wait_ms: int = 3000) -> None:
+    def shutdown(self, wait_ms: int | None = None) -> bool:
         """关窗前调用，避免线程还在跑时对象被销毁。"""
+        self.probes_enabled = False
         worker = self.worker
-        if worker is not None and worker.isRunning():
-            worker.wait(wait_ms)
+        if worker is not None:
+            worker.requestInterruption()
+            if not (worker.wait() if wait_ms is None else worker.wait(wait_ms)):
+                return False
         self.worker = None
+        return True
 
     def _on_env(self, result: dict) -> None:
         for key, row in self.env_rows.items():

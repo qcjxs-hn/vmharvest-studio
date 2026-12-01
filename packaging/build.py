@@ -9,9 +9,9 @@
 
 产物在 ``dist/``：
 
-* 目录版 ``dist/vmharvest-studio/vmharvest-studio.exe``
-* 单文件 ``dist/vmharvest-studio-<版本>-onefile.exe``
-* 压缩包 ``dist/vmharvest-studio-<版本>-win64.zip``（目录版的 zip，给用户直接拷）
+* 目录版 ``dist/vmharvest-studio-business/vmharvest-studio-business.exe``
+* 单文件 ``dist/vmharvest-studio-business-<版本>-onefile.exe``
+* 压缩包 ``dist/vmharvest-studio-business-<版本>-win64.zip``
 
 为什么默认 **目录版**：单文件（``--onefile``）每次启动都要把自身解压到
 ``%TEMP%\\_MEIxxxx``。一旦当前用户建不了临时目录、或策略禁止从 ``%TEMP%``
@@ -34,14 +34,14 @@ BUILD = ROOT / "build"
 PACKAGING = ROOT / "packaging"
 ICON = PACKAGING / "studio.ico"
 EXAMPLE = PACKAGING / "example-workspace.json"
-APP_NAME = "vmharvest-studio"
+APP_NAME = "vmharvest-studio-business"
 
 ENTRY = """# -*- mode: python ; coding: utf-8 -*-
 import traceback as _tb
 try:
     from studio.__main__ import main
-    main()
-except BaseException:
+    sys_exit = main()
+except Exception:
     try:
         import pathlib, sys
         _p = pathlib.Path(sys.executable).resolve().parent / "entry-crash.log"
@@ -49,6 +49,8 @@ except BaseException:
     except BaseException:
         pass
     raise
+else:
+    raise SystemExit(sys_exit)
 """
 
 HIDDEN = [
@@ -87,12 +89,12 @@ VSVersionInfo(
       StringTable(
         u'080404B0',
         [StringStruct(u'CompanyName', u'vmharvest'),
-         StringStruct(u'FileDescription', u'vmharvest 脚本配置工具'),
+         StringStruct(u'FileDescription', u'VMHarvest Studio 普通采集版'),
          StringStruct(u'FileVersion', u'{version}'),
          StringStruct(u'InternalName', u'{name}'),
          StringStruct(u'LegalCopyright', u'vmharvest'),
          StringStruct(u'OriginalFilename', u'{name}.exe'),
-         StringStruct(u'ProductName', u'vmharvest-studio'),
+         StringStruct(u'ProductName', u'VMHarvest Studio 普通采集版'),
          StringStruct(u'ProductVersion', u'{version}')])
     ]),
     VarFileInfo([VarStruct(u'Translation', [2052, 1200])])
@@ -196,29 +198,17 @@ def build(onefile: bool, clean: bool) -> Path | None:
     return exe
 
 
-def smoke_test(exe: Path, seconds: float = 12.0) -> bool:
-    """启动一次，确认进程能活过启动期（Qt 窗口创建失败会立刻退出）。"""
-    print(f"启动自检：{exe} …")
-    proc = subprocess.Popen([str(exe)], cwd=str(exe.parent))
-    deadline = time.time() + seconds
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            print(f"  ✗ 进程提前退出，退出码 {proc.returncode}")
-            crash = exe.parent / "studio-crash.log"
-            err = exe.parent / "studio-error.log"
-            for path in (crash, err):
-                if path.exists():
-                    print(f"  --- {path.name} ---")
-                    print(path.read_text(encoding="utf-8", errors="replace")[-4000:])
-            return False
-        time.sleep(0.5)
-    print(f"  ✓ 进程存活 {seconds:.0f}s，窗口已创建")
-    proc.terminate()
+def smoke_test(exe: Path, seconds: float = 60.0) -> bool:
+    """在独立工作区创建离屏主窗口，检查冻结包依赖并退出。"""
+    print(f"离屏启动自检：{exe}")
     try:
-        proc.wait(10)
+        result = subprocess.run([str(exe), "--check-bundle"], cwd=exe.parent,
+                                timeout=seconds, check=False)
     except subprocess.TimeoutExpired:
-        proc.kill()
-    return True
+        print("发行包自检超时")
+        return False
+    print(f"发行包自检退出码 {result.returncode}")
+    return result.returncode == 0
 
 
 def make_zip(version: str) -> Path:
@@ -227,7 +217,7 @@ def make_zip(version: str) -> Path:
     if target.exists():
         target.unlink()
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        for path in sorted(folder.rglob("*")):
+        for path in [folder / (APP_NAME + ".exe"), *sorted((folder / "_internal").rglob("*"))]:
             if path.is_file():
                 zf.write(path, Path(APP_NAME) / path.relative_to(folder))
     print(f"压缩包：{target}  ({target.stat().st_size / 1024 / 1024:.1f} MB)")

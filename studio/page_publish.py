@@ -1220,7 +1220,6 @@ class PublishPage(QWidget):
         self.btn_cancel.setEnabled(False)
         self.status_pill.setText("推送成功" if ok else "推送失败")
         self.status_pill.set_color("#22C55E" if ok else "#EF4444")
-        self.worker = None
         self._last_result = result
         if result is not None and getattr(result, "directory", None):
             self._render_files(result)
@@ -1290,13 +1289,14 @@ class PublishPage(QWidget):
         self.btn_cancel.setEnabled(False)
         self.log.log("已请求停止（当前步骤结束后不再继续）", "warn")
 
-    def shutdown(self, wait_ms: int = 5000) -> None:
+    def shutdown(self, wait_ms: int | None = None) -> bool:
         """关窗前调用：停线程 + 停发布服务，避免对象被销毁时还占着端口。"""
         worker = self.worker
-        if worker is not None and worker.isRunning():
-            worker.wait(wait_ms)
+        if worker is not None and not (worker.wait() if wait_ms is None else worker.wait(wait_ms)):
+            return False
         self.worker = None
         self.shutdown_servers()
+        return True
 
     # ------------------------------------------------------------------
     def add_target(self) -> None:
