@@ -1,0 +1,123 @@
+"""「按键盘键」在流程项对话框里能选键，而且**按键盘上印的名字显示**。
+
+两个用户反馈：
+1. "没有用哪个键" —— 对话框只给 press/key 定位的积木建按键控件，
+   ``action="key"`` 的 match 是 None，控件根本没建，那一行永不出现。
+2. "我键盘上的只有 abcd，我不知道对应的数字" —— 下拉项不能摆 keycode 数字，
+   要显示 ESC / ENTER / TAB 这些键盘上印着的字。
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("PySide6")
+
+from PySide6.QtWidgets import QApplication, QFormLayout  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from studio import keychoices, presets  # noqa: E402
+from studio.model import Game  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+def _dialog():
+    from studio.dialogs import FlowItemDialog
+
+    game = Game(key="t", name="t", width=1280, height=720)
+    presets.install_presets(game)
+    return FlowItemDialog(game, {"id": "i1", "block": "keyboard_key"}, None)
+
+
+def test_key_row_is_present(app):
+    """用户反馈 1：这一行必须出现在表单里。"""
+    dialog = _dialog()
+    form = dialog.findChild(QFormLayout)
+    labels = []
+    for i in range(form.rowCount()):
+        item = form.itemAt(i, QFormLayout.LabelRole)
+        if item and item.widget():
+            labels.append(item.widget().text())
+    assert any("本次按键" in text for text in labels), labels
+
+
+def test_dropdown_shows_key_names_not_numbers(app):
+    """用户反馈 2：选项必须是人能对上的键名，不能是裸数字。"""
+    dialog = _dialog()
+    box = dialog.box_ovr_key
+    texts = [box.itemText(i) for i in range(1, box.count())]
+    assert texts, "没有可选项"
+    assert not [t for t in texts if t.strip().isdigit()], f"出现裸数字：{texts}"
+    joined = " ".join(texts)
+    for expected in ("ESC", "HOME", "ENTER", "TAB"):
+        assert expected in joined, f"缺少 {expected}：{texts}"
+
+
+def test_choosing_a_named_key_saves_its_value(app):
+    dialog = _dialog()
+    box = dialog.box_ovr_key
+    box.setCurrentIndex(box.findText("ENTER / 回车"))
+    assert dialog.overrides_patch()["key"] == "enter"
+
+
+def test_typing_a_keycode_saves_as_int(app):
+    """手输数字要变成 int —— 引擎对 action="key" 保留原始类型。"""
+    dialog = _dialog()
+    dialog.box_ovr_key.setEditText("66")
+    value = dialog.overrides_patch()["key"]
+    assert value == 66 and isinstance(value, int)
+
+
+def test_typing_a_bare_alias_still_works(app):
+    dialog = _dialog()
+    dialog.box_ovr_key.setEditText("home")
+    assert dialog.overrides_patch()["key"] == "home"
+
+
+def test_not_specified_means_no_override(app):
+    dialog = _dialog()
+    dialog.box_ovr_key.setCurrentIndex(0)
+    assert "key" not in dialog.overrides_patch()
+
+
+def test_dialog_follows_block_group_color(app):
+    """弹窗也按分组上色，不要全是黑的。"""
+    from studio.presets import block_color
+
+    dialog = _dialog()
+    block = dialog.game.block_by_key("keyboard_key")
+    assert dialog._accent.upper() == block_color(block).upper()
+    assert dialog._accent.upper() in dialog.styleSheet().upper()
+    assert dialog._accent.upper() in dialog._accent_bar.styleSheet().upper()
+
+
+def test_canvas_and_dialog_share_one_color_rule(app):
+    """画布和弹窗必须用同一套规则——两套早晚会不一致。"""
+    from studio.flowgraph import FlowGraphView
+    from studio.presets import block_color
+
+    game = Game(key="t", name="t", width=1280, height=720)
+    presets.install_presets(game)
+    view = FlowGraphView()
+    view.game = game
+    for block in game.blocks:
+        expected = block_color(block).upper()
+        assert view._node_color({"block": block.key, "kind": "block"}).upper() == expected
+
+
+def test_every_listed_key_is_accepted_by_engine():
+    """清单里每一项都得是引擎认的值，否则选了也存不进去。"""
+    pytest.importorskip("vmharvest")
+    from vmharvest import rules
+
+    for label, value in keychoices.SYSTEM_KEYS:
+        raw = {"name": "k", "action": "key", "key": int(value) if value.isdigit() else value}
+        rules.Step.parse(raw, "t")   # 不抛就算通过

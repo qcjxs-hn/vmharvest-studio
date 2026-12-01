@@ -1516,39 +1516,18 @@ class FlowGraphView(QWidget):
         「稳健性」、哪块是「截图产出」。积木库那边明明按分组上了色
         （``PRESET_GROUPS`` 的 ``color``），画布却不用，同一个东西两副面孔。
 
-        取值顺序：
-
-        1. 积木自己的 ``color``（预设安装时写进 ``Block.color`` 的，
-           和积木库图标底色同源）；
-        2. 该积木的 key 对上某个预设 → 用那个预设所属分组的颜色
-           （用户复制积木后 key 会变 ``xxx_2``，这条兜底还能认出来）；
-        3. 都没有 → 原来的紫色。
-
-        备注/碎片不是积木，单独给一组中性色，别和真积木混在一起。
+        规则本身在 :func:`presets.block_color`——**参数弹窗也用那一份**，
+        两边各写一套很容易只跟上一处。
         """
-        from .presets import PRESET_GROUPS, PRESETS
+        from .presets import block_color
 
         kind = str(item.get("kind") or "block")
         if kind == "note":
             return "#6B7A90"
         if kind == "fragment":
             return "#5D6B85"
-
-        key = str(item.get("block") or "")
-        block = self.game.block_by_key(key) if self.game is not None else None
-        if block is not None:
-            own = str(getattr(block, "color", "") or "").strip()
-            if own.startswith("#") and len(own) in (4, 7):
-                return own
-        # 复制出来的积木 key 会带 _2/_3 后缀，按前缀对一次
-        base_key = key.split("_2")[0] if "_2" in key else key
-        preset = next((p for p in PRESETS if p.key == key), None) or \
-            next((p for p in PRESETS if p.key == base_key), None)
-        if preset is not None:
-            group = next((g for g in PRESET_GROUPS if g.key == preset.group), None)
-            if group is not None and group.color:
-                return group.color
-        return self._NODE_COLOR_FALLBACK
+        return block_color(self.game.block_by_key(str(item.get("block") or ""))
+                           if self.game is not None else None)
 
     def _label_of(self, item: dict) -> tuple[str, str]:
         kind = item.get("kind", "block")

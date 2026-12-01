@@ -731,6 +731,44 @@ def preset_by_key(key: str) -> Preset | None:
     return next((p for p in PRESETS if p.key == key), None)
 
 
+#: 拿不到颜色时的兜底（原来的紫色）。
+FALLBACK_COLOR = "#7B61FF"
+
+
+def block_color(block) -> str:
+    """这块积木该用什么颜色——**画布节点和参数弹窗共用这一份**。
+
+    取值顺序：
+
+    1. 积木自己的 ``color``（预设安装时写进去的，积木库图标用的就是它）；
+    2. 积木 key 对上某个预设 → 用那个预设所属分组的颜色
+       （复制积木后 key 会变 ``xxx_2``，这条兜底还能认出来）；
+    3. 都没有 → :data:`FALLBACK_COLOR`。
+
+    拆成公共函数是因为之前画布和弹窗各写一套，很容易只有一处跟上了分组色、
+    另一处还是黑的。**同一个东西必须同一个颜色**。
+    """
+    if block is None:
+        return FALLBACK_COLOR
+    own = str(getattr(block, "color", "") or "").strip()
+    if own.startswith("#") and len(own) in (4, 7):
+        return own
+    key = str(getattr(block, "key", "") or "")
+    preset = preset_by_key(key)
+    if preset is None and "_" in key:
+        # 副本：detect_tap_2 → detect_tap（按下划线逐段退，别只退一级后缀）
+        parts = key.split("_")
+        for cut in range(len(parts) - 1, 0, -1):
+            preset = preset_by_key("_".join(parts[:cut]))
+            if preset is not None:
+                break
+    if preset is not None:
+        group = next((g for g in PRESET_GROUPS if g.key == preset.group), None)
+        if group is not None and group.color:
+            return group.color
+    return FALLBACK_COLOR
+
+
 # ---------------------------------------------------------------------------
 # 这块积木「这一次」能调什么 —— 与引擎 blocks.OVERRIDABLE 保持一致
 # ---------------------------------------------------------------------------

@@ -983,6 +983,30 @@ class FlowItemDialog(QDialog):
     界面上把「积木本身是什么」显式写出来，避免误以为在改积木。
     """
 
+    #: 系统键下拉里"不覆盖"那一项的文本。存盘时要认出来跳过，
+    #: 不能把这句提示当成键名写进 overrides。
+    _KEY_UNSET_TEXT = "（不改，用积木里的）"
+
+    def _apply_accent(self) -> None:
+        """把分组色应用到整个弹窗：标题条、输入框焦点、下拉高亮。
+
+        只覆盖需要的几个选择器，其余仍走全局样式表——整套重写一遍
+        很容易把主题切换弄坏。
+        """
+        self.setStyleSheet(f"""
+            QDialog {{ background: #0B0F17; }}
+            QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{
+                border: 1px solid {self._accent};
+            }}
+            QComboBox::drop-down {{ border-left: 1px solid {self._accent}40; }}
+            QPushButton#Primary {{
+                background: {self._accent};
+                border: none;
+                color: #FFFFFF;
+            }}
+            QPushButton#Primary:hover {{ background: {self._accent}D0; }}
+        """)
+
     def __init__(self, game: Game, item: dict, parent: QWidget | None = None,
                  flow=None) -> None:
         super().__init__(parent)
@@ -996,9 +1020,25 @@ class FlowItemDialog(QDialog):
         self.setWindowTitle(f"流程项参数 · {origin}")
         self.setMinimumWidth(500)
 
+        # 弹窗跟随积木的分组色（和画布节点、积木库图标同一个颜色）。
+        # 全局样式表把所有 QDialog 都刷成 bg 那种深黑，一打开分不出
+        # 这是哪一类积木的弹窗；用分组色画一条标题条 + 强调输入框焦点，
+        # 至少一眼知道在处理「稳健性」还是「截图产出」。
+        from .presets import block_color
+
+        self._accent = block_color(self.block)
+        self._apply_accent()
+
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 16, 18, 14)
         layout.setSpacing(12)
+
+        # 顶部一条分组色的细线：暗色主题里最省地方又看不丢的标记
+        self._accent_bar = QFrame(self)
+        self._accent_bar.setFixedHeight(3)
+        self._accent_bar.setStyleSheet(
+            f"background:{self._accent}; border-radius:1px;")
+        layout.addWidget(self._accent_bar)
 
         title = QLabel(f"「{origin}」在本流程里的参数")
         title.setObjectName("CardTitle")
@@ -1105,12 +1145,42 @@ class FlowItemDialog(QDialog):
         self.box_ovr_key: SafeComboBox | None = None
         self._ovr_key_kind = ""
         press_match = None
+        literal_key = ""          # action="key"（系统键）时，键名在 step.key 上
         for step in (self.block.steps if self.block else []):
+            if getattr(step, "action", "") == "key":
+                literal_key = str(getattr(step, "key", "") or "")
+                break
             m = getattr(step, "match", None)
             if m is not None and m.by in ("press", "key"):
                 press_match = m
                 break
-        if press_match is not None:
+        if literal_key:
+            # 系统键：按**键名**显示（ESC / ENTER / TAB…），不摆 keycode 数字。
+            # 键盘上印的是字母，没人记得住 82 是菜单键。
+            # 仍然可编辑：特殊键可以直接填数字，或者填 alias。
+            from .keychoices import SYSTEM_KEYS, describe
+
+            self._ovr_key_kind = "system"
+            box = SafeComboBox()
+            box.setEditable(True)
+            box.addItem(self._KEY_UNSET_TEXT, "")
+            for label, value in SYSTEM_KEYS:
+                box.addItem(label, value)
+            current = str(ovr.get("key") or "")
+            if current:
+                index = box.findData(current)
+                if index >= 0:
+                    box.setCurrentIndex(index)
+                else:
+                    # 自定义 keycode：用**说明**显示，别只甩一个数字
+                    box.setEditText(describe(current))
+            else:
+                box.setCurrentIndex(0)
+            box.setToolTip(
+                "选键盘上那个键就行；也可以直接填数字（Android keycode）。\n"
+                "当前积木默认按：" + describe(literal_key))
+            self.box_ovr_key = box
+        elif press_match is not None:
             from .presets import coord_key_options, press_key_options
 
             self._ovr_key_kind = press_match.by
@@ -1542,6 +1612,36 @@ class FlowItemDialog(QDialog):
         data, width, height = grabbed
         return text_block_centre(data, width, height, text, region)
 
+    def _chosen_key(self):
+        """当前选的按键。系统键手输数字要转成 **int**，别写成字符串。
+
+        引擎 ``_apply_overrides`` 对 ``action="key"`` 的落点保留原始类型，
+        ``str("82")`` 会被 rules.py 白名单拒掉（白名单只认别名或整数）。
+        模拟器键位/坐标表的键名则一律保持字符串。
+        """
+        box = self.box_ovr_key
+        if box is None:
+            return ""
+        if self._ovr_key_kind == "system" and box.isEditable():
+            text = box.currentText().strip()
+            if not text:
+                return ""
+            # 「（不改，用积木里的）」那一项的文本就是这句提示，别当键名存。
+            # 注意不能用 currentIndex()==0 判断：setEditText 之后索引还是 0，
+            # 手输的内容会被误判成"没填"。
+            if text == self._KEY_UNSET_TEXT:
+                return ""
+            from .keychoices import value_of
+
+            # 手输的可能是键名（ENTER）、alias（enter）或数字（66），都认
+            text = value_of(text)
+            try:
+                return int(text)
+            except ValueError:
+                return text
+        chosen = box.currentData()
+        return "" if chosen in (None, "") else str(chosen)
+
     def overrides_patch(self) -> dict:
         """本次要覆盖的参数（engine 的 ``BlockCall.overrides``）。
 
@@ -1589,9 +1689,9 @@ class FlowItemDialog(QDialog):
         # 换按键：引擎按定位方式落到 match.key（press/key）或 step.key
         # （字面动作 key）。空字符串 = 不改，不写进 overrides。
         if self.box_ovr_key is not None:
-            chosen = self.box_ovr_key.currentData()
-            if chosen:
-                ovr["key"] = str(chosen)
+            chosen = self._chosen_key()
+            if chosen not in (None, ""):
+                ovr["key"] = chosen
         seconds_text = self.edit_ovr_seconds.text().strip()
         if seconds_text:
             try:
