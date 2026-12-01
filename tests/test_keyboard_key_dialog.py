@@ -50,22 +50,55 @@ def test_key_row_is_present(app):
 
 
 def test_dropdown_shows_key_names_not_numbers(app):
-    """用户反馈 2：选项必须是人能对上的键名，不能是裸数字。"""
+    """用户反馈 2：选项必须是人能对上的键名，不能是裸 keycode。
+
+    0-9 那十项**显示名本来就是数字**（那就是键盘上的键），是正当的；
+    要挡的是 "82"、"187" 这种 keycode 编码——用户在键盘上找不到。
+    """
     dialog = _dialog()
     box = dialog.box_ovr_key
-    texts = [box.itemText(i) for i in range(1, box.count())]
+    texts = [box.itemText(i) for i in range(1, box.count()) if box.itemText(i)]
     assert texts, "没有可选项"
-    assert not [t for t in texts if t.strip().isdigit()], f"出现裸数字：{texts}"
-    joined = " ".join(texts)
-    for expected in ("ESC", "HOME", "ENTER", "TAB"):
+    digits = {t for t in texts if t.strip().isdigit()}
+    assert digits == set("0123456789"), f"出现了非数字键位的裸 keycode：{digits - set('0123456789')}"
+    joined = " ".join(texts).upper()
+    for expected in ("ESC", "HOME", "ENTER", "TAB", "CTRL", "A"):
         assert expected in joined, f"缺少 {expected}：{texts}"
 
 
 def test_choosing_a_named_key_saves_its_value(app):
     dialog = _dialog()
     box = dialog.box_ovr_key
-    box.setCurrentIndex(box.findText("ENTER / 回车"))
+    index = next(i for i in range(box.count()) if box.itemText(i).startswith("ENTER"))
+    box.setCurrentIndex(index)
     assert dialog.overrides_patch()["key"] == "enter"
+
+
+def test_letters_are_available(app):
+    """用户："按键盘支持 abcdefg 吗" —— 字母必须能在列表里直接选到。"""
+    dialog = _dialog()
+    box = dialog.box_ovr_key
+    for letter in "abcdefgxyz":
+        index = box.findData(letter)
+        assert index >= 0, f"列表里没有 {letter.upper()}"
+        box.setCurrentIndex(index)
+        assert dialog.overrides_patch()["key"] == letter
+
+
+def test_combo_can_be_picked(app):
+    dialog = _dialog()
+    box = dialog.box_ovr_key
+    index = next(i for i in range(box.count())
+                 if box.itemText(i).startswith("Ctrl + A"))
+    box.setCurrentIndex(index)
+    assert dialog.overrides_patch()["key"] == ["ctrl", "a"]
+
+
+def test_combo_can_be_typed(app):
+    """手打 Ctrl+Shift+S 也要认，且统一转小写（引擎别名表全小写）。"""
+    dialog = _dialog()
+    dialog.box_ovr_key.setEditText("Ctrl+Shift+S")
+    assert dialog.overrides_patch()["key"] == ["ctrl", "shift", "s"]
 
 
 def test_typing_a_keycode_saves_as_int(app):

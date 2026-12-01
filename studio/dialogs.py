@@ -987,6 +987,22 @@ class FlowItemDialog(QDialog):
     #: 不能把这句提示当成键名写进 overrides。
     _KEY_UNSET_TEXT = "（不改，用积木里的）"
 
+    #: 常见组合键：``(显示名, 值列表)``。放最前面，选一下就有。
+    #: 值是**列表**，存进 flow.json 是 ``["ctrl", "a"]``，
+    #: 引擎按 ``input keyevent 113 29`` 一次发出去。
+    COMMON_COMBOS: tuple[tuple[str, list[str]], ...] = (
+        ("Ctrl + A（全选）", ["ctrl", "a"]),
+        ("Ctrl + C（复制）", ["ctrl", "c"]),
+        ("Ctrl + V（粘贴）", ["ctrl", "v"]),
+        ("Ctrl + X（剪切）", ["ctrl", "x"]),
+        ("Ctrl + Z（撤销）", ["ctrl", "z"]),
+        ("Ctrl + S（保存）", ["ctrl", "s"]),
+        ("Ctrl + F（查找）", ["ctrl", "f"]),
+        ("Shift + Tab（反向切换）", ["shift", "tab"]),
+        ("Alt + Tab（切换窗口）", ["alt", "tab"]),
+        ("Ctrl + Enter（提交）", ["ctrl", "enter"]),
+    )
+
     def _apply_accent(self) -> None:
         """把分组色应用到整个弹窗：标题条、输入框焦点、下拉高亮。
 
@@ -1164,10 +1180,21 @@ class FlowItemDialog(QDialog):
             box = SafeComboBox()
             box.setEditable(True)
             box.addItem(self._KEY_UNSET_TEXT, "")
+            # 常用组合键放最前面：Ctrl+A 这类在模拟器里很常见
+            self._key_combo: list[str] = []
+            for label, value in self.COMMON_COMBOS:
+                box.addItem(label, value)
+            box.insertSeparator(box.count())
             for label, value in SYSTEM_KEYS:
                 box.addItem(label, value)
-            current = str(ovr.get("key") or "")
-            if current:
+            raw_key = ovr.get("key")
+            if isinstance(raw_key, (list, tuple)) and raw_key:
+                combo = "+".join(str(part) for part in raw_key)
+                box.setEditText(describe(raw_key))
+                # 记下组合键的原始形态，保存时原样写回（别退化成字符串）
+                self._key_combo = [str(part) for part in raw_key]
+            elif raw_key not in (None, ""):
+                current = str(raw_key)
                 index = box.findData(current)
                 if index >= 0:
                     box.setCurrentIndex(index)
@@ -1177,7 +1204,9 @@ class FlowItemDialog(QDialog):
             else:
                 box.setCurrentIndex(0)
             box.setToolTip(
-                "选键盘上那个键就行；也可以直接填数字（Android keycode）。\n"
+                "单键：选键盘上那个键就行。\n"
+                "组合键：选「Ctrl+A」这类，或者手打 Ctrl+A / ctrl+a。\n"
+                "也可以直接填数字（Android keycode）。\n"
                 "当前积木默认按：" + describe(literal_key))
             self.box_ovr_key = box
         elif press_match is not None:
@@ -1631,9 +1660,23 @@ class FlowItemDialog(QDialog):
             # 手输的内容会被误判成"没填"。
             if text == self._KEY_UNSET_TEXT:
                 return ""
+            from .keychoices import parse_combo
+
+            # 选中项是组合键（data 是 list）就用它——**但只当用户没改过文字时**。
+            # setEditText("Ctrl+Shift+S") 之后 currentData 仍是上一次选中的
+            # ['ctrl','a']，直接信 data 会把用户手打的内容悄悄盖掉。
+            data = box.currentData()
+            selected_text = box.itemText(box.currentIndex()) if box.currentIndex() >= 0 else ""
+            text_changed = text != selected_text.strip()
+            if isinstance(data, (list, tuple)) and data and not text_changed:
+                return [str(part) for part in data]
+            # 手打 "Ctrl+A"：按 + 拆成组合键
+            if "+" in text:
+                parts = parse_combo(text)
+                return parts if len(parts) > 1 else (parts[0] if parts else "")
+            # 手输的可能是键名（ENTER）、alias（enter）或数字（66），都认
             from .keychoices import value_of
 
-            # 手输的可能是键名（ENTER）、alias（enter）或数字（66），都认
             text = value_of(text)
             try:
                 return int(text)
