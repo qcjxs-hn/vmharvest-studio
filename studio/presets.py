@@ -495,6 +495,27 @@ def _shot_one(_game: Game) -> list[Step]:
                   on_missing="skip", after_wait=0.5, file="00_shot.png")]
 
 
+def _shot_generic(_game: Game) -> list[Step]:
+    """**文件名自定义**的通用截图：认一段字，确认在就截。
+
+    和上面「截一张业务图（通用）」的区别：那块写死了认「背包」、写死
+    ``00_shot.png``，换个游戏得改积木定义（而积木定义是跨流程共用的，
+    改一处所有流程都变）。这块：
+
+    * 认的文字是中性占位符 ``截图目标``，流程项里改成实际要认的字即可
+    * 文件名叫 ``01_capture.png``，流程项里能改成任意 ``NN_xxx.png``
+      （引擎 ``OVERRIDABLE["shot"]`` 本来就允许覆盖 ``file``）
+    * ``on_missing="skip"`` 保持不变：认不到目标就不该硬截一张废图
+
+    ``file`` 不能写占位符、也不能写中文——引擎的 ``SHOT_NAME`` 正则是
+    ``[A-Za-z0-9_.\\-]+\\.png``，大括号和汉字都进不去（实测中文文件名
+    会被 RuleError 拒掉，整个脚本都加载不了）。所以文件名只能用 ASCII，
+    要改在流程项里改。
+    """
+    return [_step("截通用业务图", "shot", match=_ocr("截图目标"), timeout=10.0,
+                  on_missing="skip", after_wait=0.5, file="01_capture.png")]
+
+
 PRESETS: tuple[Preset, ...] = (
     # --- 通用 ---------------------------------------------------------
     Preset("wait_seconds", "等待 N 秒", "base", "◔",
@@ -651,6 +672,16 @@ PRESETS: tuple[Preset, ...] = (
            "走 OCR 确认在目标界面后截一张，文件名进上报清单。\n"
            "记得改成 NN_xxx.png（两位数字前缀 + 小写）。",
            _shot_one, ("把 file「00_shot.png」改成 01_inventory.png 之类",)),
+    Preset("shot_generic", "截一张图（文件名自定）", "shot", "◫",
+           "**通用版截图**：认一段字，确认在这个界面就截一张，文件名自己定。\n"
+           "和上面那块的区别：那块写死认「背包」、写死 00_shot.png，\n"
+           "换游戏就得改积木定义（会影响所有流程）；这块认的文字和文件名\n"
+           "都在**流程项**里改，积木本身不用动。\n"
+           "文件名只能用字母数字和下划线（如 01_capture.png），\n"
+           "中文和大括号引擎不认。",
+           _shot_generic,
+           ("把 file「01_capture.png」改成你要的名字（ASCII）",
+            "把 match.text「截图目标」换成确认界面用的那段字")),
     Preset("scroll_shots", "滚动连拍（到底自动停）", "shot", "❏",
            "边滑边截，连续 2 帧画面相同即认为到底。\n"
            "文件名用 {n} 占位，自动编号从 1 开始。",
