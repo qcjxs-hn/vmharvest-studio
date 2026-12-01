@@ -32,7 +32,9 @@ def test_press_group_is_registered():
     keys_group = next(g for g in PRESET_GROUPS if g.key == "keys")
     assert keys_group.label and keys_group.hint and keys_group.color
     members = [p.key for p in PRESETS if p.group == "keys"]
-    assert members == ["press_key", "coord_key", "press_with_fallback"]
+    # 前三块是"按坐标点"，keyboard_key 是"真发键"，但同属按键一组
+    assert members == ["press_key", "coord_key", "press_with_fallback",
+                       "keyboard_key"]
 
 
 def test_press_key_uses_press_match():
@@ -109,10 +111,13 @@ def test_fallback_warns_when_no_coordinate_fallback_exists():
 def test_all_three_are_idempotent():
     game = _game()
     first = install_presets(game, groups=["keys"])
-    assert sorted(first["added"]) == ["coord_key", "press_key", "press_with_fallback"]
+    assert sorted(first["added"]) == ["coord_key", "keyboard_key", "press_key",
+                                      "press_with_fallback"]
     again = install_presets(game, groups=["keys"])
     assert again["added"] == []
-    assert len(again["skipped"]) == 3, "已装过的不能覆盖用户改过的"
+    # 按组内实际数量算，别写死 3——加积木时这里不该再改
+    assert len(again["skipped"]) == len([p for p in PRESETS if p.group == "keys"]), \
+        "已装过的不能覆盖用户改过的"
 
 
 def test_presets_are_described_and_clickable():

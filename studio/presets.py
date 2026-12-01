@@ -248,6 +248,33 @@ def _press_key(game: Game) -> list[Step]:
                   timeout=6.0, after_wait=0.8)]
 
 
+def _keyboard_key(_game: Game) -> list[Step]:
+    """**直接按键盘键**（``{"action": "key", "key": ...}``）。
+
+    和上面三块的关键区别：它们 ``action`` 都是 ``tap``，走的是"在画面上
+    按坐标点击"；这块是 ``action="key"``，引擎走
+    ``runner._run_step`` 里的 ``session.channel.key(step.key)``，
+    发的是 ``adb input keyevent``——**真正的系统按键，不点屏幕**。
+
+    键名可以是别名（``back`` / ``home`` / ``enter`` / ``del``），
+    也可以是任意 Android keycode 整数（0~300）。常用的：
+
+    ====  ======  ==========
+    数字  键名    说明
+    ====  ======  ==========
+    82    menu    菜单
+    187   appswitch  最近任务
+    24 / 25   音量加减
+    26    power   电源
+    3 / 4 / 66 / 67   主页 / 返回 / 回车 / 退格
+    ====  ======  ==========
+
+    换了哪个键在**流程项**里改 key 即可，不用复制积木。
+    """
+    return [_step("按键盘键 back", "key", key="back", timeout=6.0,
+                  after_wait=0.8)]
+
+
 def _coord_key(game: Game) -> list[Step]:
     """按坐标表里的键名取坐标再点（``{"by": "key", "key": ...}``）。
 
@@ -565,6 +592,17 @@ PRESETS: tuple[Preset, ...] = (
            _press_with_fallback,
            ("键位表里给这个动作配一个键盘键",
             "坐标表里给同名动作配一个坐标")),
+    Preset("keyboard_key", "按键盘键", "keys", "⌨",
+           "**直接发键盘按键**（adb input keyevent），不点屏幕。\n\n"
+           "和上面三块的区别：上面三块 action 都是 tap，本质是"
+           "「在画面上按坐标点一下」；\n这块是真的发一个系统按键——"
+           "不看画面在哪，也不依赖模拟器映射。\n\n"
+           "key 填别名（back/home/enter/del）或任意 Android keycode 数字：\n"
+           "  82 菜单 · 187 最近任务 · 24/25 音量 · 26 电源 · 3/4/66/67 主页/返回/回车/退格\n"
+           "在**流程项**里改 key，不用复制积木。",
+           _keyboard_key,
+           ("把 key 改成要按的键：别名或数字都行",
+            "常用：82 菜单、187 最近任务、24/25 音量、26 电源")),
     # --- 条件分支 -----------------------------------------------------
     Preset("branch_if_text", "如果画面有某段字", "branch", "⑃",
            "拿一段文字去画面上找：找得到走「命中」，找不到走「没命中」。\n"
