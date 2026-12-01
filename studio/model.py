@@ -624,9 +624,18 @@ class Step:
                 issues.append(Issue("error", where, "条件分支需要一段要认的文字",
                                     "可以写死，也可以写 {{server}} 这类占位符，"
                                     "由采集端替换成调度器下发的值"))
+            # 两段都空：**只是警告**，不拦推送。
+            #
+            # 为什么不是 error：「只判断有没有某段字」这块积木的模板本来
+            # 两段就是空的——它是给用户在流程里填内容的起点。报 error 会
+            # 让这块积木一装进游戏就把整个流程判成推不出去。
+            # 引擎那边空分段也只是提示一句就继续（runner._run_branch），
+            # 所以推到设备上不会崩，只是这一步什么都没做——够得上提醒，
+            # 够不上拦住。
             if not self.then_steps and not self.else_steps:
-                issues.append(Issue("error", where, "条件分支两段都是空的",
-                                    "至少给「命中」或「没命中」一边填点步骤"))
+                issues.append(Issue("warn", where, "条件分支两段都是空的",
+                                    "这一步只会判断、不会做任何事；"
+                                    "往「命中」或「没命中」里放要做的事"))
             if not 1 <= int(self.max_loops) <= 50:
                 issues.append(Issue("error", where, "最多循环次数需在 1~50"))
             # 子步骤递归校验，嵌套再深也要查

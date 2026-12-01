@@ -1092,7 +1092,9 @@ def test_branch_preset_counts_toward_total() -> None:
     total = sum(counts[f"{g.key}_total"] for g in pre.PRESET_GROUPS)
     # 分母必须等于预设总数——加新积木时这里自动跟上，不用改测试
     assert total == len(pre.PRESETS)
-    assert counts["branch"] == 1 and counts["branch_total"] == 1
+    branch = [p for p in pre.PRESETS if p.group == "branch"]
+    # 按组内实际数量算，别写死 1——加积木时这里不该再改
+    assert counts["branch"] == len(branch) and counts["branch_total"] == len(branch)
 
 
 def test_preset_counters_cover_every_preset() -> None:
@@ -1114,7 +1116,7 @@ def test_preset_counters_cover_every_preset() -> None:
     counts = pre.preset_counts(game)
     total = sum(counts[f"{g.key}_total"] for g in pre.PRESET_GROUPS)
     assert total == len(pre.PRESETS), "分母应该是全部预设"
-    assert counts["branch_total"] == 1
+    assert counts["branch_total"] == len([p for p in pre.PRESETS if p.group == "branch"])
     assert any(p.group == "branch" for p in pre.PRESETS)
 
 
@@ -1132,7 +1134,9 @@ def test_install_by_group_still_works() -> None:
     game.blocks = []
     result = pre.install_presets(game, groups=["branch"])
     assert "branch_if_text" in result["added"], result
-    assert pre.preset_counts(game).get("branch") == 1
+    # 按组内实际数量算，别写死 1——加积木时这里不该再改
+    assert pre.preset_counts(game).get("branch") == len(
+        [p for p in pre.PRESETS if p.group == "branch"])
 
     # 普通分组也要能补装
     result = pre.install_presets(game, groups=["base"])
