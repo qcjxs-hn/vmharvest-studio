@@ -242,6 +242,39 @@ class ReleaseServer:
                 pass
         self._thread = None
 
+    def probe_existing(self, timeout: float = 1.5) -> str:
+        """端口上是否**已经有可用的发布服务**（不管是不是本对象起的）。
+
+        为什么需要这个：``_servers`` 只记本进程新建的 server。用
+        ``--resume-publish-target`` 恢复时，服务可能已经在跑了，但界面查不到
+        这个对象 → 状态灯显示"未启动" → 用户去点"启动服务" → bind 撞上自己
+        （WinError 10048）→ 失败 → 还是"未启动"。看起来就是"点了没反应"。
+
+        返回：能连上就返回一个说明串（空串 = 没人应答）。
+        只 GET 一次 ``latest.json``，200 且是 JSON 才算数；端口上挂着别的
+        不相干的东西不算。
+        """
+        from urllib import error as urlerror
+        from urllib import request as urlrequest
+
+        url = f"{self.base_url}/releases/latest.json"
+        try:
+            with urlrequest.urlopen(url, timeout=timeout) as response:
+                body = response.read(64 * 1024).decode("utf-8", "replace")
+        except (urlerror.HTTPError, urlerror.URLError, OSError, TimeoutError):
+            return ""
+        try:
+            served = json.loads(body)
+        except ValueError:
+            return ""
+        if not isinstance(served, dict):
+            return ""
+        version = str(served.get("version") or "") or "（无版本号）"
+        game = str(served.get("game_key") or "")
+        owner = _port_owner(self.port)
+        return (f"{version}" + (f"（{game}）" if game else "")
+                + (f"，占用者 {owner}" if owner else ""))
+
     def local_check(self, expect_version: str = "") -> tuple[bool, str]:
         """自己 GET 一次 latest.json，确认**取到的是本次发布的那一版**。
 

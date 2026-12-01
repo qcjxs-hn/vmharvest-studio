@@ -856,11 +856,20 @@ class PublishPage(QWidget):
         port = self._server_port()
         running = self._servers.get(port)
         active = running is not None and running.running
+        # 本进程没建 server，但端口上确实有个能应答的服务（--resume 恢复的、
+        # 或另一个实例）——如实显示"运行中"，否则用户会一直去点启动，
+        # 每次都撞上自己报 WinError 10048，看起来就是"点了没反应"。
+        external = "" if active else self._existing_server(port)
         if active:
             self.serve_pill.setText("运行中")
             self.serve_pill.set_color("#22C55E")
             self.btn_serve.setText("停止服务")
             self.btn_serve.setObjectName("Danger")
+        elif external:
+            self.serve_pill.setText("运行中（已有服务）")
+            self.serve_pill.set_color("#22C55E")
+            self.btn_serve.setText("已在运行")
+            self.btn_serve.setObjectName("Ghost")
         else:
             # 端口上可能还有别人的服务（上次没关干净的 http.server 之类）
             self.serve_pill.setText("未启动")
@@ -914,9 +923,30 @@ class PublishPage(QWidget):
             server.stop()
             self.log.log(f"发布服务已停止（端口 {port}）", "warn")
         else:
+            # 端口上可能已经有服务在跑（上次 restore 起来的、或别的实例）。
+            # 先去点一下：能连上就直接认，别去 bind —— 那只会撞上自己报 10048。
+            existing = self._existing_server(port)
+            if existing:
+                self.log.log(
+                    f"✓ 端口 {port} 上已经有一个发布服务在跑（{existing}），"
+                    "不用再启动。要换端口请在目标里改。", "ok")
+                self._refresh_server_card()
+                return
             ok, message = self._ensure_server()
             self.log.log(f"{'✓' if ok else '✗'} {message}", "ok" if ok else "error")
         self._refresh_server_card()
+
+    def _existing_server(self, port: int) -> str:
+        """端口上已有可用服务就返回说明串，否则空串。"""
+        from .server import ReleaseServer
+
+        server = self._servers.get(port)
+        if server is None:
+            server = ReleaseServer(self._release_root(), host="0.0.0.0", port=port)
+        try:
+            return server.probe_existing()
+        except Exception:  # noqa: BLE001 - 探测失败就当没有
+            return ""
 
     def shutdown_servers(self) -> None:
         for server in list(self._servers.values()):
