@@ -475,6 +475,25 @@ class PublishPage(QWidget):
         cv_spec_row.addWidget(self.cv_models_dir, 1)
         self.cv_card.add_layout(cv_spec_row)
 
+        # 随脚本分发模型文件：填了才会拷进 releases/<game>/<version>/models/
+        publish_row = QHBoxLayout()
+        publish_row.setSpacing(8)
+        publish_row.addWidget(QLabel("随脚本分发"))
+        self.cv_publish = QLineEdit()
+        self.cv_publish.setPlaceholderText("模型文件路径，多个用 ; 分隔（留空 = 不发布）")
+        self.cv_publish.setToolTip(
+            "填了之后推送时会把这些文件拷到 models/ 并登记进 latest.json，\n"
+            "exe 和 app 同步脚本时一并拉取。\n"
+            "不含 manifest.json 时按文件名自动生成一份最小清单；\n"
+            "要指定 input_size / labels / kind 就把自己的 manifest.json 一起填进来。")
+        self.cv_publish.editingFinished.connect(self._on_cv_publish_edited)
+        publish_row.addWidget(self.cv_publish, 1)
+        self.btn_cv_publish = QPushButton("选择…")
+        self.btn_cv_publish.setObjectName("Ghost")
+        self.btn_cv_publish.clicked.connect(self._pick_cv_publish)
+        publish_row.addWidget(self.btn_cv_publish)
+        self.cv_card.add_layout(publish_row)
+
         self.cv_hint = QLabel("")
         self.cv_hint.setObjectName("Dim")
         self.cv_hint.setWordWrap(True)
@@ -978,6 +997,7 @@ class PublishPage(QWidget):
         self.cv_score.setPlaceholderText(f"0~1，默认 0.25（当前 {setting.score_min:g}）")
         self.cv_models_dir.setText("" if setting.models_dir == "models" else setting.models_dir)
         self.cv_models_dir.setPlaceholderText("默认 models（相对设备数据目录）")
+        self.cv_publish.setText("; ".join(setting.publish_files))
         self._render_cv_hint(setting, game)
 
     def _render_cv_hint(self, setting: ModelSetting, game: Game) -> None:
@@ -994,6 +1014,10 @@ class PublishPage(QWidget):
         else:
             parts.append(f"先试本地 <code>{setting.models_dir}</code> 里的模型，"
                          f"失败再退 <code>{setting.remote_url}</code>——多台机器共用一份时最省事。")
+        if setting.publish_files:
+            parts.append(f"随脚本分发 <b>{len(setting.publish_files)}</b> 个模型文件，"
+                         "推送时拷到 <code>models/</code> 并登记进 latest.json，"
+                         "exe/app 同步脚本时一并拉取。")
         self.cv_hint.setText("<br>".join(parts))
 
     def _on_cv_mode_changed(self, _index: int) -> None:
@@ -1038,6 +1062,35 @@ class PublishPage(QWidget):
         game.cv = setting
         self._refresh_cv_card()
         self.changed.emit()
+
+    def _on_cv_publish_edited(self) -> None:
+        game = self._game_being_pushed()
+        if game is None:
+            return
+        setting = game.cv or ModelSetting()
+        raw = self.cv_publish.text().replace("；", ";")
+        files = [part.strip() for part in raw.split(";") if part.strip()]
+        setting.publish_files = files
+        game.cv = setting
+        self._refresh_cv_card()
+        self.changed.emit()
+        if files:
+            self.notify.emit(f"推送时会随脚本分发 {len(files)} 个模型文件", "ok")
+
+    def _pick_cv_publish(self) -> None:
+        """选模型文件；多选，追加到已有列表后面（不覆盖，免得丢配置）。"""
+        current = [p for p in self.cv_publish.text().replace("；", ";").split(";") if p.strip()]
+        chosen, _ = QFileDialog.getOpenFileNames(
+            self, "选择要随脚本分发的模型文件", "",
+            "模型与清单 (*.onnx *.pt *.json);;所有文件 (*)")
+        if not chosen:
+            return
+        merged = list(current)
+        for path in chosen:
+            if path not in merged:
+                merged.append(path)
+        self.cv_publish.setText("; ".join(p.strip() for p in merged))
+        self._on_cv_publish_edited()
 
     def _on_cv_edited(self) -> None:
         game = self._game_being_pushed()

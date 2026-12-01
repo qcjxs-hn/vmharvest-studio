@@ -61,6 +61,9 @@ LogFn = Callable[[str], None]
 #: 协议版本（latest.json 的 schema）
 SYNC_SCHEMA = 1
 VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+#: 模型文件（``models/`` 前缀）单独的名额，不占脚本那 32 个。
+#: 采集端按**前缀**分流，两边的额度也分开算。
+MAX_MODEL_FILES = 16
 
 
 # ---------------------------------------------------------------------------
@@ -366,6 +369,40 @@ def has_launch_config(game: Game) -> bool:
     return bool(game.launch is not None and game.launch.as_dict())
 
 
+# --- 模型文件随脚本分发 ---------------------------------------------------
+def model_files(game: Game) -> list[tuple[str, bytes]]:
+    """读 ``vision.publish_files``，返回要发出去的 ``(相对路径, 内容)``。
+
+    相对路径统一是 ``models/<文件名>``。用户如果自己也放了一份
+    ``manifest.json``，原样发布；没放就按文件名生成一份最小清单
+    （只登记 name/file/enabled，**不猜** input_size/labels/kind——
+    猜错了会静默认错目标，比缺失更糟）。
+    """
+    setting = game.cv
+    paths = [Path(p) for p in (getattr(setting, "publish_files", []) or [])] if setting else []
+    if not paths:
+        return []
+    out: list[tuple[str, bytes]] = []
+    names: list[str] = []
+    for path in paths:
+        name = path.name
+        if not name or "/" in name or "\\" in name:
+            raise ValueError(f"模型文件名不合法：{path}")
+        out.append((f"models/{name}", path.read_bytes()))
+        names.append(name)
+    if "manifest.json" not in names:
+        # 顺序稳定，方便 diff 两次发布的产物
+        models = [{"name": Path(n).stem, "file": n, "enabled": True} for n in sorted(names)]
+        body = json.dumps({"models": models}, ensure_ascii=False, indent=2) + "\n"
+        out.insert(0, ("models/manifest.json", body.encode("utf-8")))
+    return out
+
+
+def has_model_files(game: Game) -> bool:
+    setting = game.cv
+    return bool(setting is not None and setting.publish_files)
+
+
 # --- 从已有 flow.json 反向导入（接手别人发出去的脚本） ---------------------
 def game_from_flow_json(raw: dict[str, Any], name: str = "",
                         source_dir: Path | None = None) -> Game:
@@ -476,6 +513,8 @@ class ReleaseResult:
     flow_path: Path | None = None
     failure_path: Path | None = None
     launch_path: Path | None = None
+    #: 随包发布的模型文件相对路径（``models/...``）；空 = 这次没发模型
+    model_paths: list[str] = field(default_factory=list)
     sha256: str = ""
     size: int = 0
     message: str = ""
@@ -687,10 +726,17 @@ def _publish_release(game: Game, root: Path, version: str,
     if not VERSION_RE.fullmatch(version):
         return ReleaseResult(False, message=f"版本号不合法：{version!r}（字母数字开头，可含 . _ -）")
 
+    # 模型文件：先读出来。读不到（文件被删/没权限）要在**写版本目录之前**失败，
+    # 否则会留下一个"版本目录建好了但没有模型"的半成品。
+    try:
+        models = model_files(game)
+    except (OSError, ValueError) as exc:
+        return ReleaseResult(False, message=f"模型文件读不出来：{exc}")
+
     count = (1 + sum(f.python_source is not None for f in game.flows) + bool(has_failure_config(game))
-             + bool(has_launch_config(game)) + bool(has_press_keys(game)))
-    if count > 32:
-        return ReleaseResult(False, message=f"发布文件共 {count} 个，超过采集端支持的 32 个")
+             + bool(has_launch_config(game)) + bool(has_press_keys(game)) + len(models))
+    if count > 32 + MAX_MODEL_FILES:
+        return ReleaseResult(False, message=f"发布文件共 {count} 个，超过采集端支持的上限")
     work = game_root / version
     work.mkdir(parents=True, exist_ok=True)
     flow_path = work / "flow.json"
@@ -746,6 +792,18 @@ def _publish_release(game: Game, root: Path, version: str,
             "sha256": hashlib.sha256(kdata).hexdigest(),
             "required": False,
         })
+    # 模型文件：models/<文件名>。required=False —— 模型是可选能力，
+    # 下载失败应该降级成"这台设备没有模型"，**不能**连带脚本一起同步失败。
+    for relative, blob in models:
+        target = work / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(target, blob)
+        files.append({
+            "path": relative,
+            "size": len(blob),
+            "sha256": hashlib.sha256(blob).hexdigest(),
+            "required": False,
+        })
     latest = {
         "schema": SYNC_SCHEMA,
         "version": version,
@@ -768,13 +826,17 @@ def _publish_release(game: Game, root: Path, version: str,
         message += "；另附 failure.json（弹窗/失败策略可单独热更）"
     if launch_path is not None:
         message += "；另附 launch.json（启动方式可单独热更）"
+    if models:
+        total_kb = sum(len(blob) for _, blob in models) // 1024
+        message += f"；随包发布 {len(models)} 个模型文件（{total_kb} KB）"
     if not game.dispatcher_game_id:
         # 不填也能跑（采集端按名字猜 + 内置表兜底），但装到远程机上会不稳
         message += "；没填调度器 game_id，采集端只能按游戏名猜"
     return ReleaseResult(True, version=version, latest_path=latest_path, flow_path=flow_path,
                          sha256=digest, size=len(data),
                          message=message, latest=latest, failure_path=failure_path,
-                         launch_path=launch_path)
+                         launch_path=launch_path,
+                         model_paths=[relative for relative, _ in models])
 
 
 def verify_release(releases_root: Path, base_url: str = "",

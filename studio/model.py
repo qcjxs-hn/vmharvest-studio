@@ -1726,8 +1726,21 @@ class ModelSetting:
     score_min: float = 0.25
     #: 模型目录，相对设备数据目录；空 = 用引擎默认的 ``models``
     models_dir: str = "models"
+    #: 要随脚本一起发布的**本地模型文件**（路径，可绝对可相对）。
+    #:
+    #: 空 = 不发布模型，设备沿用已有的。这是「模型文件随脚本分发」的入口：
+    #: 填了之后 studio 会把它们拷到 ``releases/<game>/<version>/models/``，
+    #: 并在 ``latest.json`` 里登记 size/sha256，采集端据此拉取。
+    #: 细节见 ``docs/req-model-distribution.md``。
+    publish_files: list[str] = field(default_factory=list)
 
     MODES = ("auto", "builtin", "remote", "off")
+
+    #: 单个模型文件上限，和采集端 ``MAX_MODEL_BYTES`` **必须一致**——
+    #: 放行比设备宽，用户看到的就是一次莫名其妙的同步失败。
+    MAX_MODEL_BYTES = 32 * 1024 * 1024
+    #: 模型总量上限：移动网络下同步一次不至于几十分钟。
+    MAX_MODEL_TOTAL_BYTES = 64 * 1024 * 1024
     LABELS = {
         "auto": "自动（本地优先，失败退远程）",
         "builtin": "软件内置（离线 ONNX）",
@@ -1744,6 +1757,18 @@ class ModelSetting:
             "score_min": round(float(self.score_min), 3),
             "models_dir": self.models_dir or "models",
         }
+
+    def studio_dict(self) -> dict[str, Any]:
+        """studio 自己那份（``studio.json``）：``as_dict()`` + 要发布的模型文件。
+
+        拆成两个方法而不是一个：``as_dict()`` 的产物**直接推给采集端**，
+        ``publish_files`` 是 studio 发布时用来找本机文件的，设备上毫无意义。
+        参考 :meth:`LaunchSetting.studio_dict`。
+        """
+        data = self.as_dict()
+        if self.publish_files:
+            data["publish_files"] = list(self.publish_files)
+        return data
 
     @classmethod
     def from_dict(cls, raw: Any) -> "ModelSetting":
@@ -1769,6 +1794,7 @@ class ModelSetting:
             timeout_ms=timeout_ms,
             score_min=score_min,
             models_dir=str(raw.get("models_dir") or "models"),
+            publish_files=[str(x) for x in (raw.get("publish_files") or []) if str(x).strip()],
         )
 
     def validate(self, issues: list[Issue], where: str = "视觉检测") -> None:
@@ -1783,6 +1809,50 @@ class ModelSetting:
         # 加一条永远消不掉的黄条。真的用了 detect 积木却没开，另外单独报。
         if not 1000 <= self.timeout_ms <= 120000:
             issues.append(Issue("error", where, "超时需在 1000~120000 毫秒"))
+        self._validate_publish_files(issues, where)
+
+    def _validate_publish_files(self, issues: list[Issue], where: str) -> None:
+        """模型文件在**发布前**就要报错，别等设备上同步失败才发现。
+
+        这里只查"能不能发出去"：文件在不在、多大、重不重名。模型内容
+        对不对（输入尺寸、类别）不在这里判断——那是 manifest 的事。
+        """
+        if not self.publish_files:
+            return
+        seen: set[str] = set()
+        total = 0
+        for raw in self.publish_files:
+            name = Path(raw).name
+            if not name:
+                issues.append(Issue("error", where, f"模型路径 {raw!r} 没有文件名"))
+                continue
+            if "/" in name or "\\" in name or name.startswith("."):
+                issues.append(Issue("error", where, f"模型文件名 {name!r} 不合法",
+                                    "会作为设备上的文件名，不能含路径分隔符"))
+                continue
+            if name in seen:
+                issues.append(Issue("error", where, f"模型文件重名：{name}",
+                                    "两个不同路径的文件会被写成同一个名字"))
+                continue
+            seen.add(name)
+            path = Path(raw)
+            try:
+                size = path.stat().st_size
+            except OSError:
+                # studio 可能在另一台机器上编辑，文件不在这儿也能发——
+                # 但那样就发布不了，所以要报出来。
+                issues.append(Issue("error", where, f"模型文件读不到：{raw}"))
+                continue
+            if size > self.MAX_MODEL_BYTES:
+                issues.append(Issue(
+                    "error", where, f"{name} 有 {size // 1024 // 1024} MB，超过单文件上限 "
+                                    f"{self.MAX_MODEL_BYTES // 1024 // 1024} MB"))
+            total += size
+        if total > self.MAX_MODEL_TOTAL_BYTES:
+            issues.append(Issue(
+                "error", where,
+                f"模型合计 {total // 1024 // 1024} MB，超过上限 "
+                f"{self.MAX_MODEL_TOTAL_BYTES // 1024 // 1024} MB"))
 
 
 @dataclass
@@ -1890,6 +1960,14 @@ def _parse_calibration(raw: Any) -> list:
         if anchor.text:
             anchors.append(anchor)
     return anchors
+
+
+def _cv_section(raw: dict[str, Any]) -> Any:
+    """``Game.from_dict`` 里取图像模型那段：优先 ``cv``（现在写的），
+    再退 ``vision``（早期/手改存档可能用这个名字）。"""
+    if raw.get("cv") is not None:
+        return raw["cv"]
+    return raw.get("vision")
 
 
 @dataclass
@@ -2471,7 +2549,7 @@ class Game:
             "ocr": self.ocr.as_dict() if self.ocr is not None else None,
             "input_mode": self.input_mode.as_dict() if self.input_mode is not None else None,
             "speed": self.speed.as_dict() if self.speed is not None else None,
-            "cv": self.cv.as_dict() if self.cv is not None else None,
+            "cv": self.cv.studio_dict() if self.cv is not None else None,
             "failure": self.failure.as_dict() if self.failure is not None else None,
             "launch": self.launch.studio_dict() if self.launch is not None else None,
             "calibration": [a.as_dict() for a in self.calibration],
@@ -2511,8 +2589,11 @@ class Game:
                         if raw.get("input_mode") is not None else None),
             speed=(SpeedSetting.from_dict(raw["speed"])
                    if raw.get("speed") is not None else None),
-            cv=(ModelSetting.from_dict(raw["cv"])
-                if raw.get("vision") is not None else None),
+            # 存的是 "cv"（as_dict 写的就是这个），读的时候以前错查了 "vision"，
+            # 导致 studio.json 里的图像模型设置**从来没被读回来过**——界面永远
+            # 显示默认值，改完重开就丢。这里两个键都认，兼容可能存在的旧档。
+            cv=(ModelSetting.from_dict(_cv_section(raw))
+                if _cv_section(raw) is not None else None),
             failure=(FailureSetting.from_dict(raw["failure"])
                      if raw.get("failure") is not None else None),
             launch=(LaunchSetting.from_dict(raw["launch"])
