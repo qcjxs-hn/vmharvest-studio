@@ -32,6 +32,7 @@
 from __future__ import annotations
 
 import sys
+import time
 from dataclasses import dataclass
 
 from PySide6.QtCore import QPoint, QRect, QRectF, Qt, QTimer, Signal
@@ -307,6 +308,33 @@ def window_client_rect(hwnd: int) -> tuple[int, int, int, int] | None:
             max(1, rect.right - rect.left), max(1, rect.bottom - rect.top))
 
 
+def _looks_blank(bgra: bytes, stride: int = 400) -> bool:
+    """这张 BGRA 图是不是"基本全黑"——失焦抓到的空帧就是这样。
+
+    和 :func:`is_iconic` 互补：最小化时窗口尺寸会变成 0×0/1×1，一看就知道；
+    但模拟器「失去焦点就最小化」是在失焦**瞬间**把画面收掉，
+    ``GetClientRect`` 还报着正常尺寸，BitBlt 却抓到一帧黑的。
+    纯尺寸检查放它过去，用户就拿到一张黑图去框。
+
+    按**像素**抽样（``stride * 4`` 字节一取），不是按字节——
+    按字节取会落到 G/B 通道上，判断就不准了。
+    真画面里亮像素比例远高于 0.5%，纯黑帧几乎全是 0。
+    """
+    if not bgra or len(bgra) < 4:
+        return True
+    step = max(4, stride * 4)
+    total = 0
+    bright = 0
+    for i in range(0, len(bgra) - 3, step):
+        b, g, r = bgra[i], bgra[i + 1], bgra[i + 2]
+        total += 1
+        if b > 20 or g > 20 or r > 20:
+            bright += 1
+    if not total:
+        return True
+    return bright / total < 0.005
+
+
 def is_iconic(hwnd: int) -> bool:
     """窗口是不是最小化了。
 
@@ -447,6 +475,19 @@ def grab_screen(game_width: int, game_height: int,
         # **尺寸以实际抓到的像素为准**：窗口可能刚被拖拽缩放，
         # GetClientRect 返回的值和实际像素可能差一帧。
         grabbed = grab_client_bytes(hwnd)
+        if grabbed is not None and _looks_blank(grabbed[0]):
+            # 抓到全黑：典型是模拟器「失去焦点就最小化」（MuMu 这类）。
+            # 失焦瞬间画面被收掉，BitBlt 拿到黑帧，但 GetClientRect 还报
+            # 正常尺寸，所以纯尺寸检查放它过去了——用户看到黑图、点哪都错。
+            # 先还原窗口再抓一次；还是黑就返回 None，让上层提示用户
+            # 把游戏窗口打开，而不是拿一张黑图让他框。
+            restore_window(hwnd)
+            # 用 time.sleep 而不是 QThread.msleep：这里跑在抓图线程上，
+            # 不是 Qt 事件循环，别引入 QThread 依赖。
+            time.sleep(0.26)
+            grabbed = grab_client_bytes(hwnd)
+            if grabbed is None or _looks_blank(grabbed[0]):
+                return None
         if grabbed is not None:
             data, shot_w, shot_h = grabbed
             return Capture(
