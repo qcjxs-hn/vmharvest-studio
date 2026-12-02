@@ -351,15 +351,42 @@ def is_iconic(hwnd: int) -> bool:
 
 
 def restore_window(hwnd: int) -> None:
-    """把最小化的窗口还原并提到前面，好截一张正常尺寸的画面。"""
+    """把最小化的窗口还原到**正常尺寸**，但**不抢前台焦点**。
+
+    三条路依次试，最后一条才是真正管用的：
+    --------------------------------
+    1. ``ShowWindow(SW_SHOWNOACTIVATE)``——对普通窗口够用，不抢焦点；
+    2. ``ShowWindow(SW_RESTORE)``——补一刀，覆盖部分不认 4 的窗口；
+    3. **``PostMessage(WM_SYSCOMMAND, SC_RESTORE)``**——把"还原"当成
+       菜单命令**发给窗口自己处理**。
+
+    为什么需要第 3 条（实测鹿鼎记这类游戏客户端）：它们对 ``ShowWindow``
+    直接返回失败，``GetLastError`` 是 **5（拒绝访问）**——进程有保护，
+    跨进程调窗口 API 会被拒。"最小化时客户区是 0×0"就是这么来的。
+
+    但 ``PostMessage`` 是**投递消息**而不是直接调 API，不受这个限制：
+    实测同一个窗口，``ShowWindow(SW_RESTORE)`` 无效，``SC_RESTORE``
+    立刻从 ``(0,0)`` 恢复成 ``(960,720)``。
+
+    全程不用 ``SetForegroundWindow``：有些游戏一失焦就最小化，
+    抢焦点会和拾取来回拉锯（用户看到的就是"点不了"）。
+    """
     if sys.platform != "win32" or not hwnd:
         return
     import ctypes
 
     user32 = ctypes.WinDLL("user32", use_last_error=True)
+    # 1 + 2：普通窗口
+    for code in (4, 9):        # SW_SHOWNOACTIVATE, SW_RESTORE
+        try:
+            user32.ShowWindow(hwnd, code)
+        except OSError:
+            pass
+    # 3：有保护的窗口（游戏客户端）只认这条
     try:
-        user32.ShowWindow(hwnd, 9)      # SW_RESTORE
-        user32.SetForegroundWindow(hwnd)
+        WM_SYSCOMMAND = 0x0112
+        SC_RESTORE = 0xF120
+        user32.PostMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0)
     except OSError:
         pass
 
