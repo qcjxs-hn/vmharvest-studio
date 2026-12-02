@@ -773,6 +773,15 @@ class Flow:
     #: 只在 studio.json 里存；推进 flow.json 时按它决定顺序——
     #: 从上往下沿着连线走，走不到的（没接上的）就不推。
     edges: list[list[str]] = field(default_factory=list)
+    #: **用户手动指定的起点**（流程项 id）。空 = 自动挑。
+    #:
+    #: 自动挑的规则是「没有入线的节点里排在 items 最前的那个」。但有环的时候
+    #: 每个节点都有入线，自动挑就退化成 items[0]，用户没法表达"从中间那块开始"。
+    #: 图上那个绿点画的就是这个起点，右键「设为起点」写这里。
+    #:
+    #: 只在 studio.json 里存，不导出——导出的是 run_order() 走出来的最终顺序，
+    #: 起点已经体现在那份顺序里了。
+    start_id: str = ""
     #: extends：继承另一个流程（原样透传；本应用里编辑 items 就是最终结果）
     extends: str = ""
     #: 该流程产出的业务图文件名（按出现顺序推导，可在 GUI 里看）
@@ -871,8 +880,27 @@ class Flow:
         self.edges.append([src, dst, side] if side else [src, dst])
         return True
 
+    def start_node_id(self) -> str:
+        """执行起点是哪一块。用户指定过就用指定那块（还在才认）。
+
+        指定的那块如果被删了、或者跑到 floating 里去了，就退回自动规则，
+        不能让一个指向空气的 start_id 把整条流程卡成空。
+        """
+        ids = {str(i.get("id") or "") for i in self.items}
+        want = str(self.start_id or "")
+        if want and want in ids:
+            return want
+        if not self.items:
+            return ""
+        incoming: set[str] = set()
+        for edge in self.link_edges():
+            incoming.add(edge[1])
+        starts = [str(i.get("id") or "") for i in self.items
+                  if str(i.get("id") or "") not in incoming]
+        return starts[0] if starts else str(self.items[0].get("id") or "")
+
     def run_order(self) -> list[dict[str, Any]]:
-        """从第一项开始**沿着连线往下走**，得到真正会执行的那串积木。
+        """从起点开始**沿着连线往下走**，得到真正会执行的那串积木。
 
         走不到的（没接上的）不执行——这就是"没接上的流程不运行"。
         同一个节点可能出现多次（循环连线），加了次数上限防止死循环。
@@ -882,14 +910,10 @@ class Flow:
         if not by_id:
             return []
         outgoing: dict[str, list[str]] = {}
-        incoming: set[str] = set()
         for edge in self.link_edges():
             outgoing.setdefault(edge[0], []).append(edge[1])
-            incoming.add(edge[1])
-        # 起点：没有任何入线的节点里排在最前面的那个
-        starts = [str(i.get("id") or "") for i in self.items
-                  if str(i.get("id") or "") not in incoming]
-        start = starts[0] if starts else str(self.items[0].get("id") or "")
+        # 起点：用户右键「设为起点」指定过的优先，否则自动挑
+        start = self.start_node_id()
 
         order: list[dict[str, Any]] = []
         seen: dict[str, int] = {}
@@ -923,6 +947,8 @@ class Flow:
             data["_floating"] = copy.deepcopy(self.floating)
         if self.edges:
             data["_edges"] = [list(p) for p in self.edges]
+        if self.start_id:
+            data["_start"] = self.start_id
         return data
 
     @classmethod
@@ -980,6 +1006,7 @@ class Flow:
             items=items,
             floating=floating,
             edges=edges,
+            start_id=str(raw.get("_start") or ""),
             extends=str(raw.get("extends") or ""),
             color=str(raw.get("color") or "#7B61FF"),
             python_source=raw.get("python_source") if isinstance(raw.get("python_source"), str) else None,

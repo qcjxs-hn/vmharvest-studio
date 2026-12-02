@@ -443,10 +443,11 @@ class FlowGraphView(QWidget):
         """
         import copy
         if self.flow is None:
-            return {"items": [], "floating": [], "edges": []}
+            return {"items": [], "floating": [], "edges": [], "start_id": ""}
         return {"items": copy.deepcopy(self.flow.items),
                 "floating": copy.deepcopy(self.flow.floating),
-                "edges": copy.deepcopy(self.flow.edges)}
+                "edges": copy.deepcopy(self.flow.edges),
+                "start_id": self.flow.start_id}
 
     def _push_undo(self) -> None:
         if self.flow is None:
@@ -460,6 +461,7 @@ class FlowGraphView(QWidget):
         self.flow.items = snap.get("items", [])
         self.flow.floating = snap.get("floating", [])
         self.flow.edges = snap.get("edges", [])
+        self.flow.start_id = snap.get("start_id", "")
         self._reload_positions()
 
     def undo(self) -> None:
@@ -729,6 +731,33 @@ class FlowGraphView(QWidget):
                 item["disabled"] = not bool(item.get("disabled"))
         self.update()
         self.changed.emit()
+
+    def set_selection_as_start(self) -> bool:
+        """把选中的那一块设成执行起点（图上绿点会挪过去）。
+
+        只认单选、只认流程内的积木：多选的时候"设哪个"没有意义，游离积木
+        还没接进流程、当起点等于让整条流程从一块不存在的节点开始跑。
+        """
+        if self.flow is None or len(self.selection) != 1:
+            return False
+        item_id = self.selection[0]
+        if item_id not in {str(i.get("id") or "") for i in self._items()}:
+            return False
+        self._push_undo()
+        self.flow.start_id = item_id
+        self.update()
+        self.changed.emit()
+        return True
+
+    def clear_start(self) -> bool:
+        """取消手动起点，退回自动规则（没有入线的第一块）。"""
+        if self.flow is None or not self.flow.start_id:
+            return False
+        self._push_undo()
+        self.flow.start_id = ""
+        self.update()
+        self.changed.emit()
+        return True
 
     def rename(self, item_id: str, label: str) -> None:
         item = self._by_id(item_id)
@@ -1016,15 +1045,18 @@ class FlowGraphView(QWidget):
             for start in starts:
                 painter.drawPath(self._link_path(start, self._link_to))
 
-        # 起点圆点（挂在列表第一个节点上）
-        items = self._items()
-        if items:
-            rect = self._rect_of(str(items[0].get("id") or ""))
-            start = QPointF(rect.left() - 22, rect.center().y())
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(QBrush(QColor("#22C55E")))
-            painter.drawEllipse(start, 7, 7)
-            painter.setBrush(Qt.NoBrush)
+        # 起点圆点：画在**真正会先跑的那块**左边。
+        # 以前画在 items[0] 上，但 run_order 是从"没有入线的第一块"开始的，
+        # 两者可以不是同一块——那样绿点就指错了地方。
+        if self.flow is not None and self._items():
+            start_id = self.flow.start_node_id()
+            rect = self._rect_of(start_id) if start_id else None
+            if rect is not None:
+                start = QPointF(rect.left() - 22, rect.center().y())
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QBrush(QColor("#22C55E")))
+                painter.drawEllipse(start, 7, 7)
+                painter.setBrush(Qt.NoBrush)
 
         # 编号按**执行顺序**（run_order），不是列表下标——见 _exec_numbers。
         exec_no = self._exec_numbers()
@@ -2460,6 +2492,23 @@ class FlowGraphView(QWidget):
                         menu.addAction("接上和上一块积木之间的连线",
                                        lambda: self.restore_link(self.selection[0]))
                 menu.addAction("移出流程（变成游离积木）", self._detach_selection)
+                # 起点：绿点画在那块左边，流程就从它开始沿连线往下跑。
+                # 自动规则是"没有入线的第一块"，有环的时候挑不出来，得能手点。
+                _cur_start = self.flow.start_node_id() if self.flow else ""
+                _picked = str(self.flow.start_id or "") if self.flow else ""
+                if len(self.selection) == 1:
+                    if self.selection[0] == _cur_start:
+                        _mark = menu.addAction("✓ 已经是起点（从这里开始执行）")
+                        _mark.setEnabled(False)
+                    else:
+                        menu.addAction("设为起点（从这里开始执行）",
+                                       self.set_selection_as_start)
+                    if _picked:
+                        _cur_item = self._by_id(_cur_start)
+                        _cur_name = (self._label_of(_cur_item)[0]
+                                     if _cur_item else _cur_start)
+                        menu.addAction(f"取消手动起点（回到自动：「{_cur_name}」）",
+                                       self.clear_start)
             menu.addSeparator()
         if count >= 1:
             menu.addAction(f"复制 ({count})", self.duplicate_selection)
