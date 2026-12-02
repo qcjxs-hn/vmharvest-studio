@@ -350,45 +350,132 @@ def is_iconic(hwnd: int) -> bool:
     return bool(user32.IsIconic(hwnd))
 
 
-def restore_window(hwnd: int) -> None:
-    """把最小化的窗口还原到**正常尺寸**，但**不抢前台焦点**。
-
-    三条路依次试，最后一条才是真正管用的：
-    --------------------------------
-    1. ``ShowWindow(SW_SHOWNOACTIVATE)``——对普通窗口够用，不抢焦点；
-    2. ``ShowWindow(SW_RESTORE)``——补一刀，覆盖部分不认 4 的窗口；
-    3. **``PostMessage(WM_SYSCOMMAND, SC_RESTORE)``**——把"还原"当成
-       菜单命令**发给窗口自己处理**。
-
-    为什么需要第 3 条（实测鹿鼎记这类游戏客户端）：它们对 ``ShowWindow``
-    直接返回失败，``GetLastError`` 是 **5（拒绝访问）**——进程有保护，
-    跨进程调窗口 API 会被拒。"最小化时客户区是 0×0"就是这么来的。
-
-    但 ``PostMessage`` 是**投递消息**而不是直接调 API，不受这个限制：
-    实测同一个窗口，``ShowWindow(SW_RESTORE)`` 无效，``SC_RESTORE``
-    立刻从 ``(0,0)`` 恢复成 ``(960,720)``。
-
-    全程不用 ``SetForegroundWindow``：有些游戏一失焦就最小化，
-    抢焦点会和拾取来回拉锯（用户看到的就是"点不了"）。
-    """
+def _hwnd_alive(hwnd: int) -> bool:
     if sys.platform != "win32" or not hwnd:
-        return
+        return False
     import ctypes
 
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    # 1 + 2：普通窗口
-    for code in (4, 9):        # SW_SHOWNOACTIVATE, SW_RESTORE
-        try:
-            user32.ShowWindow(hwnd, code)
-        except OSError:
-            pass
-    # 3：有保护的窗口（游戏客户端）只认这条
+    return bool(ctypes.WinDLL("user32", use_last_error=True).IsWindow(hwnd))
+
+
+def _client_size(hwnd: int) -> tuple[int, int]:
+    if sys.platform != "win32" or not hwnd:
+        return (0, 0)
+    import ctypes
+    from ctypes import wintypes
+
+    rect = wintypes.RECT()
     try:
-        WM_SYSCOMMAND = 0x0112
-        SC_RESTORE = 0xF120
-        user32.PostMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0)
+        ctypes.WinDLL("user32", use_last_error=True).GetClientRect(hwnd, ctypes.byref(rect))
+    except OSError:
+        return (0, 0)
+    return (max(0, rect.right - rect.left), max(0, rect.bottom - rect.top))
+
+
+def _restored(hwnd: int, min_size: int = 16) -> bool:
+    """窗口现在是不是**正常尺寸**（不是最小化的空壳）。"""
+    if not _hwnd_alive(hwnd):
+        return False
+    width, height = _client_size(hwnd)
+    return width >= min_size and height >= min_size
+
+
+def _level_noactivate(hwnd: int) -> None:
+    """第 1 级：显示但不激活。最温和，绝不抢焦点。"""
+    import ctypes
+
+    try:
+        ctypes.WinDLL("user32", use_last_error=True).ShowWindow(hwnd, 4)   # SW_SHOWNOACTIVATE
     except OSError:
         pass
+
+
+def _level_restore(hwnd: int) -> None:
+    """第 2 级：SW_RESTORE。多数普通窗口认这条，也不强行抢焦点。"""
+    import ctypes
+
+    try:
+        ctypes.WinDLL("user32", use_last_error=True).ShowWindow(hwnd, 9)   # SW_RESTORE
+    except OSError:
+        pass
+
+
+def _level_sc_restore(hwnd: int) -> None:
+    """第 3 级：把"还原"当菜单命令投递给窗口自己处理。
+
+    为什么这条对游戏客户端有效（实测鹿鼎记）：它们有进程保护，
+    ``ShowWindow`` 直接返回失败（``GetLastError`` = 5 拒绝访问）。
+    ``PostMessage`` 是**投递消息**、由目标窗口自己处理，不受这个限制。
+    代价是窗口可能被激活——所以放在第 3 级，前两级不行才用。
+    """
+    import ctypes
+
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.PostMessageW(hwnd, 0x0112, 0xF120, 0)      # WM_SYSCOMMAND, SC_RESTORE
+    except OSError:
+        pass
+
+
+def _level_force_foreground(hwnd: int) -> None:
+    """第 4 级：强行拉到前台再还原。
+
+    最后一招，专门对付"不激活就不还原"的客户端（有些 DirectX 游戏
+    在后台时拒绝恢复渲染，抓到的是黑帧）。**副作用明显**：会抢焦点，
+    而"一失焦就最小化"的游戏会因此和拾取来回拉锯——所以只在前三级
+    全失败时才用，且调用方要尽快把焦点还回去。
+    """
+    import ctypes
+
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.ShowWindow(hwnd, 9)
+        user32.SetForegroundWindow(hwnd)
+    except OSError:
+        pass
+
+
+#: 还原窗口的分级策略：**从最温和往上试**，不预设哪个游戏吃哪套。
+#:
+#: 为什么不写死一种：不同客户端差别很大——
+#: * 普通窗口（记事本、多数模拟器）第 1 级就够，也不需要焦点；
+#: * 有进程保护的游戏（鹿鼎记）前两级返回"拒绝访问"，只认第 3 级的消息；
+#: * 个别 DirectX 游戏在后台不渲染，必须真激活一次（第 4 级）。
+#:
+#: 每级都验证「客户区是不是真的恢复正常尺寸」再决定要不要继续，
+#: 所以同一套代码能自动适配不同游戏，不用给每个游戏配开关。
+RESTORE_LEVELS = (
+    ("noactivate", _level_noactivate, 0.10),
+    ("restore", _level_restore, 0.10),
+    ("sc_restore", _level_sc_restore, 0.20),
+    ("foreground", _level_force_foreground, 0.25),
+)
+
+
+def restore_window(hwnd: int, min_size: int = 16) -> str:
+    """把最小化的窗口还原到**正常尺寸**，返回**实际用上的那一级**。
+
+    按 :data:`RESTORE_LEVELS` 从温和到强硬逐级尝试，每级之后检查
+    客户区是否真的恢复正常尺寸，恢复就立刻返回——**不会**为了保险
+    把后面的招数也打一遍（那等于每次都抢一次焦点）。
+
+    返回 ``"already_ok"`` / ``"noactivate"`` / ``"restore"`` /
+    ``"sc_restore"`` / ``"foreground"`` / ``"failed"``，调用方可以据此
+    判断这次是不是抢过焦点（抢过就要记得还回去）。
+    """
+    if sys.platform != "win32" or not hwnd or not _hwnd_alive(hwnd):
+        return "failed"
+    if _restored(hwnd, min_size):
+        return "already_ok"
+    for name, action, wait in RESTORE_LEVELS:
+        try:
+            action(hwnd)
+        except OSError:
+            continue
+        time.sleep(wait)
+        if _restored(hwnd, min_size):
+            return name
+    return "failed"
 
 
 def grab_client_bytes(hwnd: int) -> tuple[bytes, int, int] | None:
@@ -503,15 +590,15 @@ def grab_screen(game_width: int, game_height: int,
         # GetClientRect 返回的值和实际像素可能差一帧。
         grabbed = grab_client_bytes(hwnd)
         if grabbed is not None and _looks_blank(grabbed[0]):
-            # 抓到全黑：典型是模拟器「失去焦点就最小化」（MuMu 这类）。
-            # 失焦瞬间画面被收掉，BitBlt 拿到黑帧，但 GetClientRect 还报
-            # 正常尺寸，所以纯尺寸检查放它过去了——用户看到黑图、点哪都错。
-            # 先还原窗口再抓一次；还是黑就返回 None，让上层提示用户
-            # 把游戏窗口打开，而不是拿一张黑图让他框。
-            restore_window(hwnd)
-            # 用 time.sleep 而不是 QThread.msleep：这里跑在抓图线程上，
-            # 不是 Qt 事件循环，别引入 QThread 依赖。
-            time.sleep(0.26)
+            # 抓到全黑：尺寸正常但内容是黑的。典型是"失焦就最小化"的游戏
+            # 或后台不渲染的客户端——GetClientRect 还报正常尺寸，BitBlt
+            # 却拿到一帧黑的，纯尺寸检查放它过去了。
+            # 重置到**强一级**的还原方式（分级策略里 SC_RESTORE / 抢前台
+            # 就是为这种窗口准备的），再抓一次；还是黑就返回 None，
+            # 让上层提示用户把游戏窗口打开，而不是拿一张黑图让他框。
+            level = restore_window(hwnd)
+            if level == "failed":
+                return None
             grabbed = grab_client_bytes(hwnd)
             if grabbed is None or _looks_blank(grabbed[0]):
                 return None
