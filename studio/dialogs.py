@@ -1106,6 +1106,16 @@ class FlowItemDialog(QDialog):
         self.edit_crop = QLineEdit(_rect_text(item.get("crop")))
         self.edit_crop.setPlaceholderText("左,上,右,下 —— 留空 = 不裁")
 
+        # 划屏时长：决定"划得有多快"。慢一点划得更远（惯性），
+        # 也更能让游戏识别成拖拽而不是轻扫。两块滑动积木都能调，
+        # 以前只在积木定义里改——那会波及所有流程。
+        self.spin_duration = SafeDoubleSpinBox()
+        self.spin_duration.setRange(-1.0, 5000.0)
+        self.spin_duration.setDecimals(0)
+        self.spin_duration.setSingleStep(50)
+        self.spin_duration.setSuffix(" 毫秒")
+        self.spin_duration.setSpecialValueText("（用积木默认）")
+
         self.edit_masks = QLineEdit(_masks_text(item.get("masks")))
         self.edit_masks.setPlaceholderText("左,上,右,下; 左,上,右,下 —— 留空 = 不遮")
 
@@ -1146,6 +1156,14 @@ class FlowItemDialog(QDialog):
             "" if ovr.get("score_min") in (None, "") else str(ovr.get("score_min")))
         self.edit_ovr_timeout = QLineEdit(
             "" if ovr.get("timeout") in (None, "") else str(ovr.get("timeout")))
+        raw_duration = ovr.get("duration_ms")
+        self.spin_duration.setValue(float(raw_duration) if raw_duration is not None else -1.0)
+        # 积木里配的默认超时：显示在占位符里，用户才知道"留空"等于多少。
+        # 「等画面出现文字」默认 20 秒，光说"用积木默认"等于没说。
+        default_timeout = max(
+            (float(getattr(step, "timeout", 0) or 0)
+             for step in (self.block.steps if self.block else [])),
+            default=0.0)
         self.chk_ovr_contains = SafeComboBox()
         self.chk_ovr_contains.addItems(["（不改）", "包含即可", "必须完全相同"])
         contains = ovr.get("contains")
@@ -1321,7 +1339,9 @@ class FlowItemDialog(QDialog):
             f"左,上,右,下 —— 留空 = 用积木默认"
             f"{(' ' + (cur_region or cur_coords_region)) if (cur_region or cur_coords_region) else ''}")
         self.edit_ovr_score.setPlaceholderText("0~1 —— 留空 = 用积木默认")
-        self.edit_ovr_timeout.setPlaceholderText("秒 —— 留空 = 用积木默认")
+        self.edit_ovr_timeout.setPlaceholderText(
+            "秒 —— 留空 = 用积木默认"
+            + (f"（当前 {default_timeout:g} 秒）" if default_timeout else ""))
 
         self.chk_disabled = QCheckBox("在本流程里临时禁用")
 
@@ -1406,7 +1426,15 @@ class FlowItemDialog(QDialog):
             form.addRow("<b>本次等待秒数</b>", self.edit_ovr_seconds)
             rows_added += 1
         if "timeout" in caps:
-            form.addRow("本次超时", self.edit_ovr_timeout)
+            # 「等画面出现文字」这类**没有独立秒数**的积木，等待上限就是
+            # 超时。以前这行叫「本次超时」、占位符只说"留空 = 用积木默认"，
+            # 用户根本不知道"到底等多久"该填哪——填的就是这一格。
+            only_timeout = ("seconds" not in caps and "after_wait" not in caps)
+            label = "<b>本次最多等多久</b>" if only_timeout else "本次超时"
+            form.addRow(label, self.edit_ovr_timeout)
+            rows_added += 1
+        if "duration_ms" in caps:
+            form.addRow("<b>划屏时长</b>", self.spin_duration)
             rows_added += 1
         form.addRow(_form_separator())
         if "file" in caps:
@@ -1741,6 +1769,10 @@ class FlowItemDialog(QDialog):
                 ovr["seconds"] = round(float(seconds_text), 3)
             except ValueError:
                 pass
+        # 划屏时长：-1 是"用积木默认"的哨兵值，不能写进 overrides
+        duration = float(self.spin_duration.value())
+        if duration >= 0:
+            ovr["duration_ms"] = int(round(duration))
         return ovr
 
     def accept(self) -> None:  # noqa: D401 - Qt 槽函数
