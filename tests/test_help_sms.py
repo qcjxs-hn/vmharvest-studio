@@ -82,6 +82,57 @@ def test_page_mentions_order_matters(app):
     assert "顺序很重要" in texts
 
 
+def test_input_value_has_its_own_field(app):
+    """验证码要填在「本次要输入的内容」，这一格必须存在。
+
+    历史上 studio 的 OVERRIDABLE_BY_ACTION 里根本没有 input / input_by_ocr，
+    导致这格完全没暴露。用户只能绕道「调度器字段 → 作为要输入的内容」，
+    而那是"取调度器下发的字段名"，填 {{code}} 引擎直接拒绝：
+      dynamic.field 只能是小写字母数字下划线：'{{code}}'
+    """
+    from PySide6.QtWidgets import QFormLayout
+
+    from studio.dialogs import FlowItemDialog
+    from studio.model import Game
+    from studio import presets
+
+    game = Game(key="t", name="t", width=1280, height=720)
+    presets.install_presets(game)
+    dialog = FlowItemDialog(game, {"id": "i", "block": "input_by_ocr"}, None)
+    form = dialog.findChild(QFormLayout)
+    labels = [form.itemAt(i, QFormLayout.LabelRole).widget().text()
+              for i in range(form.rowCount())
+              if form.itemAt(i, QFormLayout.LabelRole)
+              and form.itemAt(i, QFormLayout.LabelRole).widget()]
+    assert any("本次要输入的内容" in t for t in labels), labels
+
+    dialog.edit_ovr_value.setText("{{code}}")
+    assert dialog.overrides_patch()["value"] == "{{code}}"
+
+
+def test_value_override_reaches_engine_as_code_placeholder():
+    agent_pc = Path(__file__).resolve().parents[2] / "vmharvest-agent-pc"
+    if not (agent_pc / "vmharvest_agent_pc").is_dir():
+        pytest.skip(f"找不到 {agent_pc}")
+    sys.path.insert(0, str(agent_pc))
+    from vmharvest_agent_pc.inputspec import is_code_placeholder
+    from vmharvest import blocks, rules
+
+    body = [rules.Step.parse({"name": "输入内容", "action": "input",
+                              "text": "替换成要输的内容"}, "t")]
+    blocks._apply_overrides(body, {"value": "{{code}}"}, "t.o", "blk")
+    assert body[0].text == "{{code}}"
+    assert is_code_placeholder(body[0].text), "引擎要认得出这是取码"
+
+
+def test_code_as_dynamic_field_is_rejected():
+    """{{code}} 当调度器字段名必须被拒——它是取码标记，不是字段名。"""
+    from vmharvest import blocks
+
+    with pytest.raises(blocks.RuleError):
+        blocks.check_dynamic({"field": "{{code}}", "target": "value"}, "t")
+
+
 def test_code_hint_keywords_match_engine():
     """说明页写的关键词必须和引擎真认得的一致。
 

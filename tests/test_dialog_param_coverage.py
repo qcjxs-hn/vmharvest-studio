@@ -29,6 +29,7 @@ from studio.model import Block, Game  # noqa: E402
 #: 表单行标题 → overrides 里的参数名
 ROW_PARAM = {
     "本次识别文字": "text",
+    "本次要输入的内容": "value",
     "本次限定区域": "region",
     "本次置信度": "score_min",
     "匹配方式": "contains",

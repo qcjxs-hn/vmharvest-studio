@@ -1151,6 +1151,11 @@ class FlowItemDialog(QDialog):
         # 只列出这块积木里带 match 的步骤里能覆盖的键；动作类型永远不出现。
         ovr = item.get("overrides") if isinstance(item.get("overrides"), dict) else {}
         self.edit_ovr_text = QLineEdit(str(ovr.get("text") or ""))
+        #: 「本次要输入的内容」。填验证码就填 {{code}}，
+        #: 见 page_help 的「验证码怎么填」。
+        self.edit_ovr_value = QLineEdit(str(ovr.get("value") or ""))
+        self.edit_ovr_value.setPlaceholderText(
+            "留空 = 用积木默认；验证码填 {{code}}")
         self.edit_ovr_region = QLineEdit(_rect_text(ovr.get("region")))
         self.edit_ovr_score = QLineEdit(
             "" if ovr.get("score_min") in (None, "") else str(ovr.get("score_min")))
@@ -1364,6 +1369,13 @@ class FlowItemDialog(QDialog):
             form.addRow(_form_separator())
         if "text" in caps:
             form.addRow("<b>本次识别文字</b>", self.edit_ovr_text)
+            rows_added += 1
+        if "value" in caps:
+            # 「往输入框里打什么」。以前这一格完全没暴露，用户只能绕道
+            # 「调度器字段 → 作为要输入的内容」——那是"取调度器下发的某个
+            # 字段"，填 {{code}} 这种不是字段名的东西引擎会直接拒绝。
+            # 填验证码正是这一格该干的事（见功能说明页「验证码怎么填」）。
+            form.addRow("<b>本次要输入的内容</b>", self.edit_ovr_value)
             rows_added += 1
         if "key" in caps and self.box_ovr_key is not None:
             form.addRow("<b>本次按键</b>", self.box_ovr_key)
@@ -1723,6 +1735,10 @@ class FlowItemDialog(QDialog):
         text = self.edit_ovr_text.text().strip()
         if text:
             ovr["text"] = text
+        # 要输入的内容：空 = 用积木默认，不写进 overrides
+        value = self.edit_ovr_value.text().strip()
+        if value:
+            ovr["value"] = value
         region = _parse_rect(self.edit_ovr_region.text())
         if region:
             ovr["region"] = region

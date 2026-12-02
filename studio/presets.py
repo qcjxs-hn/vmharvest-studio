@@ -855,6 +855,14 @@ OVERRIDABLE_BY_ACTION: dict[str, set[str]] = {
     "swipe_to": {"duration_ms", "after_wait"},
     "wait": {"seconds"},
     "key": {"key", "after_wait"},
+    # 往输入框里打什么。以前这两类动作在 studio 表里**整个缺失**，
+    # 导致「本次要输入的内容」根本没有输入框——用户填验证码只能绕道
+    # 「调度器字段 → 作为要输入的内容」，而那是"取调度器下发的字段"，
+    # 填 {{code}} 这种不是字段名的东西引擎直接拒绝。
+    # 引擎 blocks.OVERRIDABLE 里 input / input_by_ocr 都带 value。
+    "input": {"value", "timeout", "after_wait"},
+    "input_by_ocr": {"text", "region", "score_min", "contains", "timeout",
+                     "after_wait", "offset", "value"},
 }
 
 #: 只有 OCR 定位才说得通的覆盖参数。
