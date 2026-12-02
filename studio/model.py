@@ -51,11 +51,17 @@ ACTIONS = ("tap", "long_press", "shot", "swipe", "swipe_to", "scroll_shots",
            "branch",
            # 图像模型（GEES 极验图标匹配）：认图标/图形再点，OCR 认不出的场景用它
            "detect_tap", "detect", "vision_sequence")
-MATCH_KINDS = ("ocr", "coords", "key", "press", "id", "color")
+MATCH_KINDS = ("ocr", "coords", "key", "press", "id", "color", "any_text")
 ON_MISSING = ("retry", "skip", "stop")
 DIRECTIONS = ("up", "down", "left", "right")
 NAMED_KEYS = ("back", "home", "enter", "del")
 MODES = ("adb", "key-post", "key-window", "auto", "readonly", "self", "accessibility")
+
+#: 积木预置的**占位文字**。预设装进去时故意留这两个字，让人一眼看出
+#: "这里要改成画面上真实出现的字"。漏改推出去，设备上就会一直等
+#: 「某某」，等到超时——等文字那类积木 on_missing=stop 时整条流程卡死。
+#: 所以推送前要拦下来。
+PLACEHOLDER_TEXTS = frozenset({"某某", "<改成画面上的文字>"})
 
 #: 动作的中文名与简短说明，GUI 的积木库与候选阶段都从这里取文案
 ACTION_LABELS: dict[str, tuple[str, str]] = {
@@ -252,6 +258,14 @@ class Match:
                 data["region"] = list(self.region)
             if abs(self.score_min - 0.6) > 1e-6:
                 data["score_min"] = round(float(self.score_min), 3)
+        elif self.by == "any_text":
+            # 只看那块区域里有没有字，不比对内容。
+            # **region 是必需项**（引擎会拒没有区域的 any_text），
+            # 所以这里必须写出去。
+            if self.region:
+                data["region"] = list(self.region)
+            if abs(self.score_min - 0.6) > 1e-6:
+                data["score_min"] = round(float(self.score_min), 3)
         elif self.by == "color":
             if self.region:
                 data["region"] = list(self.region)
@@ -331,6 +345,17 @@ class Match:
         if self.by == "ocr":
             if not self.text.strip():
                 issues.append(Issue("error", where, "文字定位没有填文字"))
+            elif self.text.strip() in PLACEHOLDER_TEXTS:
+                # 「某某」是**故意留的占位符**，一眼能看出"这里要改"。
+                # 报 warn 而不是 error：预设刚装进来时全都是占位符，
+                # 报 error 会让「装通用积木」这一步直接把整个游戏判成
+                # 推不出去（用户会以为 studio 坏了）。
+                # 提醒到就够——真要推的时候，他会在日志里看到这一步一直
+                # 等不到「某某」，那时再看这条警告就知道该改哪。
+                issues.append(Issue(
+                    "warn", where, f"识别文字还是占位符「{self.text.strip()}」",
+                    "换成画面上真实会出现的那几个字；"
+                    "验证码这类随机内容用「等某块区域出现文字」积木"))
             if not 0 <= self.score_min <= 1:
                 issues.append(Issue("error", where, "置信度需在 0~1"))
         elif self.by == "coords":
