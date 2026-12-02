@@ -948,6 +948,39 @@ class FlowGraphView(QWidget):
         finally:
             painter.end()
 
+    def _exec_numbers(self) -> dict[str, int]:
+        """节点 id → **执行编号**（第几步跑）。
+
+        为什么要按 ``run_order`` 而不是列表位置
+        -------------------------------------
+        原来画布上的号码是 ``_items()`` 的列表下标。但**真正执行**是按
+        ``flow.run_order()``（沿连线走）——两套顺序一旦不一致，画布上的
+        号码就没有任何意义，还会误导：
+
+        实测某流程从别处粘进来 5 个节点后，画面上从上往下读到的号码是
+        ``43 → 40 → 44 → 1 → 2``，看起来像"顺序乱了 / 有循环"，
+        其实连线顺序是干净的 12→13→14→15→16，只是它们在列表里的位置
+        本来就是 43/40/44/1/2。
+
+        用户关心的是"第几步执行"，不是"在编辑器列表里排第几"。
+        所以号码改成执行顺序；走不到（没接线）的节点不给号，
+        画成虚线"未接入"——那本来就是"不会执行"的意思。
+        """
+        if self.flow is None:
+            return {}
+        try:
+            order = self.flow.run_order()
+        except Exception:  # noqa: BLE001 - 画布不能因为数据脏就崩
+            return {}
+        numbers: dict[str, int] = {}
+        for index, item in enumerate(order):
+            item_id = str(item.get("id") or "")
+            # 同一个节点可能出现多次（循环连线，run_order 最多算 3 次）。
+            # 第一次出现的位置才是它的执行号；后面的是"又跑了一遍"。
+            if item_id and item_id not in numbers:
+                numbers[item_id] = index + 1
+        return numbers
+
     def _paint(self, painter: QPainter) -> None:
         rects = self._node_rects()
         floating = self._floating()
@@ -993,11 +1026,14 @@ class FlowGraphView(QWidget):
             painter.drawEllipse(start, 7, 7)
             painter.setBrush(Qt.NoBrush)
 
-        for index, (item, rect) in enumerate(rects):
+        # 编号按**执行顺序**（run_order），不是列表下标——见 _exec_numbers。
+        exec_no = self._exec_numbers()
+        for item, rect in rects:
             if item.get("kind") == "note":
                 self._paint_note(painter, item, rect)
             else:
-                self._paint_node(painter, item, rect, index)
+                self._paint_node(painter, item, rect,
+                                 exec_no.get(str(item.get("id") or "")))
 
         # 游离积木：虚线框 + 「未接入」角标，一眼看出它还没进流程
         for item in floating:
@@ -1257,7 +1293,8 @@ class FlowGraphView(QWidget):
         painter.setBrush(Qt.NoBrush)
 
     def _paint_node(self, painter: QPainter, item: dict, rect: QRectF,
-                    index: int) -> None:
+                    index: int | None) -> None:
+        """``index`` 是**执行编号**（第几步跑）；None = 连线走不到、不会执行。"""
         item_id = str(item.get("id") or "")
         selected = item_id in self.selection
         disabled = bool(item.get("disabled"))
@@ -1285,13 +1322,19 @@ class FlowGraphView(QWidget):
         font.setPixelSize(11)
         font.setBold(True)
         painter.setFont(font)
-        label = str(index + 1)
+        # ``index`` 是**执行编号**（第几步跑），None = 连线走不到、不会执行。
+        # 那种节点不画号码——给个号码反而让人以为它会跑。
+        label = str(index) if index is not None else "—"
         # 序号圆圈按位数加宽：22px 的圆里塞不下两位数（"39" 会被挤变形、
         # "100" 直接溢出圆外），短的一位数才用正圆，长的用圆角胶囊。
         width = max(22.0, QFontMetrics(font).horizontalAdvance(label) + 12.0)
         badge = QRectF(rect.left() + 10, rect.top() + 10, width, 22)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QBrush(node_color if not disabled else QColor("#3A4358")))
+        if index is None:
+            badge_color = QColor("#3A4358")
+        else:
+            badge_color = node_color if not disabled else QColor("#3A4358")
+        painter.setBrush(QBrush(badge_color))
         painter.drawRoundedRect(badge, 11, 11)
         painter.setPen(QColor("#FFFFFF"))
         painter.drawText(badge, Qt.AlignCenter, label)
