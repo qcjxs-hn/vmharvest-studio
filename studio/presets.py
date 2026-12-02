@@ -396,11 +396,17 @@ def _wait_text_appear(_game: Game) -> list[Step]:
 
     用引擎的 ``match.by = "any_text"``——只看区域里有没有字，不比对内容。
 
+    ``min_chars=6``：只要区域里有字会误命中——常见界面在验证码出来**之前**
+    就摆着"验证码"三个字的标签，或者 OCR 认出一个噪点字符，那样这块积木
+    一进去就立刻过去了，等于没等。6 位是验证码最短的常见长度，
+    凑够 6 个字才是"码真的出来了"。
+
     区域默认给框在屏幕中上部（验证码框常见位置），**必须改**：
     默认值只是让人先有块东西可拖，不对应任何具体游戏。
     """
     return [_step("等这块出现文字", "check",
-                  match=Match(by="any_text", region=[360, 240, 920, 400]),
+                  match=Match(by="any_text", region=[360, 240, 920, 400],
+                              min_chars=6),
                   timeout=30.0, on_missing="stop", retries=99)]
 
 
@@ -846,11 +852,14 @@ OVERRIDABLE_BY_ACTION: dict[str, set[str]] = {
     # press/key 定位落到 match.key，字面动作 key 落到 step.key）。
     # studio 这边迟迟不给输入框，用户就没法"同一块积木在不同流程按不同的键"，
     # 只能去积木库复制三份。
-    "tap": {"text", "region", "score_min", "contains", "timeout",
+    "tap": {"text", "region", "score_min", "contains", "min_chars", "timeout",
             "after_wait", "offset", "key"},
-    "long_press": {"text", "region", "score_min", "contains", "timeout", "after_wait", "offset"},
-    "check": {"text", "region", "score_min", "contains", "timeout", "offset"},
-    "shot": {"text", "region", "score_min", "contains", "timeout", "file", "masks", "crop"},
+    "long_press": {"text", "region", "score_min", "contains", "min_chars",
+                   "timeout", "after_wait", "offset"},
+    "check": {"text", "region", "score_min", "contains", "min_chars",
+              "timeout", "offset"},
+    "shot": {"text", "region", "score_min", "contains", "min_chars", "timeout",
+             "file", "masks", "crop"},
     "swipe": {"duration_ms", "after_wait"},
     "swipe_to": {"duration_ms", "after_wait"},
     "wait": {"seconds"},
@@ -861,8 +870,8 @@ OVERRIDABLE_BY_ACTION: dict[str, set[str]] = {
     # 填 {{code}} 这种不是字段名的东西引擎直接拒绝。
     # 引擎 blocks.OVERRIDABLE 里 input / input_by_ocr 都带 value。
     "input": {"value", "timeout", "after_wait"},
-    "input_by_ocr": {"text", "region", "score_min", "contains", "timeout",
-                     "after_wait", "offset", "value"},
+    "input_by_ocr": {"text", "region", "score_min", "contains", "min_chars",
+                     "timeout", "after_wait", "offset", "value"},
 }
 
 #: 只有 OCR 定位才说得通的覆盖参数。
@@ -875,7 +884,7 @@ OCR_ONLY_PARAMS: frozenset[str] = frozenset({"text", "contains", "score_min"})
 
 #: 依赖 match 的覆盖参数：match 为 None 的动作（wait/swipe）一个都不该有。
 MATCH_PARAMS: frozenset[str] = frozenset(
-    {"text", "contains", "score_min", "region", "offset"})
+    {"text", "contains", "score_min", "min_chars", "region", "offset"})
 
 #: 按坐标点击时不该出现的参数。
 #:
@@ -934,6 +943,11 @@ def _step_overridable(step) -> set[str]:
         return allowed & SCREENLESS_PARAMS
     if by != "ocr":
         allowed -= OCR_ONLY_PARAMS
+    if by != "any_text":
+        # 「至少几个字」只对 any_text（只看有没有字、不比内容）有意义。
+        # 它和 OCR_ONLY_PARAMS 反着来：ocr 定位有确定的 text 可填，
+        # 根本不需要数几个字；恰恰是"不看内容"的 any_text 才需要。
+        allowed.discard("min_chars")
     if by == "coords" and not getattr(match, "region", None):
         # 只对**没带区域**的坐标点击去掉：带区域的（框选随机点）
         # 本来就要靠这个框，去掉了那块积木就没意义了。

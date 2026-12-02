@@ -245,6 +245,10 @@ class Match:
     #: 被勾上"这类纯图形状态（OCR 认不出图形，但勾选前后框内亮度差别明显）。
     bright_ratio_max: float | None = None
     brightness: int = 120
+    #: ``by == "any_text"``：区域内至少凑够几个字才算命中。
+    #: ``None`` = 有任意一个字就算。填 6 就是"等 6 位验证码真的出来"，
+    #: 而不是"验证码"这三个字的标题一出现就命中。
+    min_chars: int | None = None
     #: 原脚本里的 ``"//"`` 注释（导入别人的脚本时保留）
     comment: str = ""
 
@@ -266,6 +270,8 @@ class Match:
                 data["region"] = list(self.region)
             if abs(self.score_min - 0.6) > 1e-6:
                 data["score_min"] = round(float(self.score_min), 3)
+            if self.min_chars is not None:
+                data["min_chars"] = int(self.min_chars)
         elif self.by == "color":
             if self.region:
                 data["region"] = list(self.region)
@@ -298,6 +304,7 @@ class Match:
         raw = dict(raw or {})
         region = raw.get("region")
         ratio = raw.get("bright_ratio_max")
+        min_chars = raw.get("min_chars")
         return cls(
             by=str(raw.get("by") or "ocr"),
             text=str(raw.get("text") or ""),
@@ -310,6 +317,7 @@ class Match:
             key=str(raw.get("key") or ""),
             bright_ratio_max=float(ratio) if ratio is not None else None,
             brightness=int(raw.get("brightness", 120) or 120),
+            min_chars=int(min_chars) if min_chars is not None else None,
             comment=str(raw.get("//") or ""),
         )
 
@@ -334,6 +342,12 @@ class Match:
         if self.by == "id":
             short = self.resource_id.rsplit("/", 1)[-1]
             return f"控件 {short}"
+        if self.by == "any_text":
+            # 这条不看内容。走默认分支会显示成 ``文字「」``——空引号看着像坏了，
+            # 用户会以为"没有识别文字=配错了"。
+            region = f" @{self.region}" if self.region else ""
+            need = f"至少 {self.min_chars} 个字" if self.min_chars else "任意文字"
+            return f"区域里{need}{region}"
         region = f" @{self.region}" if self.region else ""
         return f"文字「{self.text}」{region}"
 

@@ -1159,6 +1159,14 @@ class FlowItemDialog(QDialog):
         self.edit_ovr_region = QLineEdit(_rect_text(ovr.get("region")))
         self.edit_ovr_score = QLineEdit(
             "" if ovr.get("score_min") in (None, "") else str(ovr.get("score_min")))
+        #: 「至少几个字」：只给 any_text（等某块区域出现文字）用。
+        #: 只判"区域里有字"在两种情况下不够：区域里本来就有固定背景文字
+        #: （比如"验证码"三个字），一出现就命中；OCR 偶尔认出一个噪点字符
+        #: 也算"有字"。填 6 才是"等 6 位验证码真的出来"。
+        self.edit_ovr_min_chars = QLineEdit(
+            "" if ovr.get("min_chars") in (None, "") else str(ovr.get("min_chars")))
+        self.edit_ovr_min_chars.setPlaceholderText(
+            "留空 = 区域里有任意一个字就算")
         self.edit_ovr_timeout = QLineEdit(
             "" if ovr.get("timeout") in (None, "") else str(ovr.get("timeout")))
         raw_duration = ovr.get("duration_ms")
@@ -1387,6 +1395,9 @@ class FlowItemDialog(QDialog):
         if "score_min" in caps:
             form.addRow("本次置信度", self.edit_ovr_score)
             rows_added += 1
+        if "min_chars" in caps:
+            form.addRow("<b>至少几个字</b>", self.edit_ovr_min_chars)
+            rows_added += 1
         if "contains" in caps:
             form.addRow("匹配方式", self.chk_ovr_contains)
             rows_added += 1
@@ -1511,6 +1522,14 @@ class FlowItemDialog(QDialog):
                     bad.append("本次置信度")
             except ValueError:
                 bad.append("本次置信度")
+        min_chars = self.edit_ovr_min_chars.text().strip()
+        if min_chars:
+            try:
+                value = int(min_chars)
+                if not 1 <= value <= 200:
+                    bad.append("至少几个字")
+            except ValueError:
+                bad.append("至少几个字")
         timeout_text = self.edit_ovr_timeout.text().strip()
         if timeout_text:
             try:
@@ -1746,6 +1765,12 @@ class FlowItemDialog(QDialog):
         if score:
             try:
                 ovr["score_min"] = round(float(score), 3)
+            except ValueError:
+                pass
+        min_chars = self.edit_ovr_min_chars.text().strip()
+        if min_chars:
+            try:
+                ovr["min_chars"] = int(min_chars)
             except ValueError:
                 pass
         timeout_text = self.edit_ovr_timeout.text().strip()
