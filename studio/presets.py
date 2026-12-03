@@ -425,7 +425,11 @@ def _wait_login_code(_game: Game) -> list[Step]:
     采集端的取码回调是**非阻塞**的（拿不到立刻返回空串），这里靠轮询
     把"等"补上——引擎 ``_run_wait_code`` 每 0.2 秒问一次，直到超时。
     """
-    return [_step("等验证码到达", "wait_code", timeout=CODE_WAIT_TIMEOUT)]
+    # on_missing="stop"：等不到码就停下，**不能继续**。
+    # 继续下去就是在空输入框上点登录，必然失败，还会把日志搅乱
+    # （看着像"登录失败"，实际是"码没来"）。
+    return [_step("等验证码到达", "wait_code", timeout=CODE_WAIT_TIMEOUT,
+                  on_missing="stop")]
 
 
 # ---------------------------------------------------------------------------
@@ -895,6 +899,9 @@ OVERRIDABLE_BY_ACTION: dict[str, set[str]] = {
     "swipe": {"duration_ms", "after_wait"},
     "swipe_to": {"duration_ms", "after_wait"},
     "wait": {"seconds"},
+    # 等调度器下发验证码：能调的只有"最多等多久"。
+    # 这一步不看屏幕，所以没有 text/region/score_min 那些。
+    "wait_code": {"timeout"},
     "key": {"key", "after_wait"},
     # 往输入框里打什么。以前这两类动作在 studio 表里**整个缺失**，
     # 导致「本次要输入的内容」根本没有输入框——用户填验证码只能绕道

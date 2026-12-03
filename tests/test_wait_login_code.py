@@ -116,3 +116,44 @@ def test_preset_installs_and_validates():
     # 这类和本积木无关的东西（那是别的预设的占位态）。
     own = [i.message for i in game.errors() if "等验证码到达" in i.where]
     assert not own, own
+
+
+def test_timeout_is_overridable():
+    """流程项里必须能改"最多等多久"，否则界面根本不显示那一格。
+
+    事故点：动作加进 ACTIONS 但没加进 OVERRIDABLE_BY_ACTION，
+    积木能装、能跑，唯独对话框里**没有填时间的地方**。
+    """
+    game = Game(key="gg", name="g", package="com.example.g",
+                width=1280, height=720)
+    presets.install_presets(game)
+    caps = presets.describe_overridable(game, "wait_login_code")
+    assert "timeout" in caps, f"没有 timeout 可覆盖：{caps}"
+
+
+def test_override_tables_agree_between_sides():
+    """studio 和引擎的覆盖白名单必须一致。
+
+    studio 多给一个 → 用户填了引擎拒绝（RuleError）；
+    引擎多认一个 → 界面上没地方填。
+    """
+    from studio.presets import OVERRIDABLE_BY_ACTION
+    from vmharvest.blocks import OVERRIDABLE
+
+    for action, studio_params in OVERRIDABLE_BY_ACTION.items():
+        engine_params = OVERRIDABLE.get(action, set())
+        extra = set(studio_params) - set(engine_params)
+        assert not extra, f"{action}: studio 提供但引擎不认 {extra}"
+    for action, engine_params in OVERRIDABLE.items():
+        studio_params = OVERRIDABLE_BY_ACTION.get(action, set())
+        missing = set(engine_params) - set(studio_params)
+        assert not missing, f"{action}: 引擎认但 studio 没提供 {missing}"
+
+
+def test_preset_stops_when_code_never_arrives():
+    """等不到码要停下，不能继续——继续就是在空框上点登录。"""
+    game = Game(key="gg", name="g", package="com.example.g",
+                width=1280, height=720)
+    presets.install_presets(game)
+    block = game.block_by_key("wait_login_code")
+    assert block.steps[0].on_missing == "stop"
