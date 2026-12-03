@@ -49,6 +49,9 @@ ACTIONS = ("tap", "long_press", "shot", "swipe", "swipe_to", "scroll_shots",
            "wait", "key", "input", "check", "navigate",
            # 拿文字去画面上找 → 命中跑 then / 没命中跑 else（两段都可嵌套）
            "branch",
+           # 等调度器下发手机验证码（引擎 runner._run_wait_code）。
+           # 验证码是外面发来的、画面上填进去之前没有，只能问采集端要。
+           "wait_code",
            # 图像模型（GEES 极验图标匹配）：认图标/图形再点，OCR 认不出的场景用它
            "detect_tap", "detect", "vision_sequence")
 MATCH_KINDS = ("ocr", "coords", "key", "press", "id", "color", "any_text")
