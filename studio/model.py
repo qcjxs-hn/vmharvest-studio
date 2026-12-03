@@ -52,6 +52,9 @@ ACTIONS = ("tap", "long_press", "shot", "swipe", "swipe_to", "scroll_shots",
            # 等调度器下发手机验证码（引擎 runner._run_wait_code）。
            # 验证码是外面发来的、画面上填进去之前没有，只能问采集端要。
            "wait_code",
+           # 向调度器上报执行阶段（引擎 runner._run_report_stage）。
+           # 登录成功那一刻只有流程知道，调度器靠它触发登录回调。
+           "report_stage",
            # 图像模型（GEES 极验图标匹配）：认图标/图形再点，OCR 认不出的场景用它
            "detect_tap", "detect", "vision_sequence")
 MATCH_KINDS = ("ocr", "coords", "key", "press", "id", "color", "any_text")
@@ -432,6 +435,10 @@ class Step:
     offset: list[int] | None = None
     direction: str = "up"
     distance: float = 0.5
+    #: ``action == "report_stage"``：上报给调度器的阶段名（登录成功等）。
+    #: 引擎只校验格式（小写字母数字下划线），不限定值——阶段名是脚本作者
+    #: 和调度器的约定，不同游戏不一样。
+    stage: str = "success"
     nav_keys: list[str] = field(default_factory=lambda: ["back"])
     max_steps: int = 4
     scroll_max: int = 4
@@ -483,6 +490,8 @@ class Step:
             data["expect"] = self.expect.as_dict()
         if self.when is not None:
             data["when"] = self.when.as_dict()
+        if self.action == "report_stage":
+            data["stage"] = self.stage
         if self.action in ("swipe", "scroll_shots"):
             data["from"] = list(self.from_point or [0, 0])
             data["to"] = list(self.to_point or [0, 0])
@@ -576,6 +585,7 @@ class Step:
             step.to_point = [int(v) for v in raw["to"]][:2]
         step.duration_ms = int(raw.get("duration_ms", 300))
         step.text = str(raw.get("text") or "")
+        step.stage = str(raw.get("stage") or "success")
         step.key = str(raw.get("key") or "back")
         step.seconds = float(raw.get("seconds", 1.0))
         step.file = str(raw.get("file") or "")

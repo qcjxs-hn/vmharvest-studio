@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QListWidgetItem, QMessageBox, QPushButton, QScrollArea,
                                QSpinBox, QSplitter, QVBoxLayout, QWidget)
 
+from .presets import STAGE_CHOICES
 from . import themes
 from .model import (ACTION_LABELS, Block, Game, Match, Match as MatchModel,
                     Step, _parse_dynamic, new_id, slugify)
@@ -1167,6 +1168,19 @@ class FlowItemDialog(QDialog):
             "" if ovr.get("min_chars") in (None, "") else str(ovr.get("min_chars")))
         self.edit_ovr_min_chars.setPlaceholderText(
             "留空 = 区域里有任意一个字就算")
+        #: 「上报阶段」积木的阶段名。用可编辑下拉：常用值一点就有，
+        #: 也能自己填——阶段名是脚本作者和调度器的约定，引擎只校验格式。
+        self.box_ovr_stage = SafeComboBox()
+        self.box_ovr_stage.setEditable(True)
+        for _label, _value in STAGE_CHOICES:
+            self.box_ovr_stage.addItem(_label, _value)
+        _cur_stage = str(ovr.get("stage") or "")
+        if _cur_stage:
+            _idx = self.box_ovr_stage.findData(_cur_stage)
+            if _idx >= 0:
+                self.box_ovr_stage.setCurrentIndex(_idx)
+            else:
+                self.box_ovr_stage.setEditText(_cur_stage)
         self.edit_ovr_timeout = QLineEdit(
             "" if ovr.get("timeout") in (None, "") else str(ovr.get("timeout")))
         raw_duration = ovr.get("duration_ms")
@@ -1397,6 +1411,9 @@ class FlowItemDialog(QDialog):
             rows_added += 1
         if "min_chars" in caps:
             form.addRow("<b>至少几个字</b>", self.edit_ovr_min_chars)
+            rows_added += 1
+        if "stage" in caps:
+            form.addRow("<b>上报哪个阶段</b>", self.box_ovr_stage)
             rows_added += 1
         if "contains" in caps:
             form.addRow("匹配方式", self.chk_ovr_contains)
@@ -1773,6 +1790,13 @@ class FlowItemDialog(QDialog):
                 ovr["min_chars"] = int(min_chars)
             except ValueError:
                 pass
+        # 上报阶段：下拉选了就用 data，手填了就用文本
+        _stage = self.box_ovr_stage.currentText().strip()
+        _stage_data = self.box_ovr_stage.currentData()
+        if _stage_data:
+            ovr["stage"] = str(_stage_data)
+        elif _stage:
+            ovr["stage"] = _stage
         timeout_text = self.edit_ovr_timeout.text().strip()
         if timeout_text:
             try:

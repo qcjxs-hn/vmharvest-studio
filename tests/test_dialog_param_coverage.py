@@ -33,6 +33,7 @@ ROW_PARAM = {
     "本次限定区域": "region",
     "本次置信度": "score_min",
     "至少几个字": "min_chars",
+    "上报哪个阶段": "stage",
     "匹配方式": "contains",
     "本次相对位移": "offset",
     "本次等待秒数": "seconds",

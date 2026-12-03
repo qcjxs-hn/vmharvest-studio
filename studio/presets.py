@@ -415,6 +415,30 @@ def _wait_text_appear(_game: Game) -> list[Step]:
 CODE_WAIT_TIMEOUT = 120.0
 
 
+#: 「上报阶段」积木的候选阶段名（显示名, 值）。
+#:
+#: **不限定值**：引擎只校验格式（小写字母数字下划线）。这里给几个常用的
+#: 当快捷选项，用户也可以自己填——阶段名是脚本作者和调度器的约定，
+#: 不同游戏不一样，以后还会加，写死枚举等于每加一个就要改一次 studio。
+STAGE_CHOICES: tuple[tuple[str, str], ...] = (
+    ("success（登录成功，9004/9006 认这个）", "success"),
+    ("login_success（登录成功，8001~8003 认这个）", "login_success"),
+    ("capturing（开始采集）", "capturing"),
+)
+
+
+def _report_stage(_game: Game) -> list[Step]:
+    """向调度器上报执行阶段（引擎 ``action="report_stage"``）。
+
+    调度器靠 heartbeat 里的 stage 判断"登录过了没有"，据此触发登录成功
+    回调。exe 自己只报 launching / waiting_ready / capturing，
+    **"登录成功"发生在脚本内部**，只有流程知道——所以要由积木来报。
+
+    放在登录完成、准备开始采集的那一刻。
+    """
+    return [_step("上报阶段 success", "report_stage", stage="success")]
+
+
 def _wait_login_code(_game: Game) -> list[Step]:
     """等调度器下发验证码（引擎 ``action="wait_code"``）。
 
@@ -678,6 +702,16 @@ PRESETS: tuple[Preset, ...] = (
            _wait_login_code,
            ("默认 120 秒，够覆盖短信延迟",
             "放在填验证码那块的前面")),
+    Preset("report_stage", "上报阶段给调度器", "base", "📤",
+           "**告诉调度器流程走到哪一步了**，最典型的是登录成功。\n\n"
+           "调度器靠心跳里的阶段判断有没有登录过，据此触发**登录成功回调**。\n"
+           "exe 自己只会报启动中/等渲染/开始采集，\n"
+           "而登录成功发生在流程内部，只有脚本知道。\n\n"
+           "放在登录完成、要开始采集的那一刻。\n"
+           "阶段名可在流程项里改（默认 success）。",
+           _report_stage,
+           ("阶段名可改：success / login_success / capturing / 自定义",
+            "放在登录成功之后、采集动作之前")),
     # --- 模拟器按键 ---------------------------------------------------
     Preset("press_key", "按模拟器键位", "keys", "⌨",
            "按 MuMu 里配好的键位（比如 B=背包）。\n"
@@ -902,6 +936,8 @@ OVERRIDABLE_BY_ACTION: dict[str, set[str]] = {
     # 等调度器下发验证码：能调的只有"最多等多久"。
     # 这一步不看屏幕，所以没有 text/region/score_min 那些。
     "wait_code": {"timeout"},
+    # 上报阶段：只能改阶段名。不看屏幕，也不等待。
+    "report_stage": {"stage"},
     "key": {"key", "after_wait"},
     # 往输入框里打什么。以前这两类动作在 studio 表里**整个缺失**，
     # 导致「本次要输入的内容」根本没有输入框——用户填验证码只能绕道
