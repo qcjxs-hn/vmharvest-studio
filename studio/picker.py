@@ -893,11 +893,60 @@ class RegionPicker(QDialog):
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         self._current = event.position().toPoint()
+        self._dodge_cancel_button(self._current)
+        self._dodge_hint(self._current)
         if self._start is not None:
             self.update()
         elif self.point_mode:
             # 取点模式下鼠标一动就要重画准星，否则看不到自己会点在哪
             self.update()
+
+    def _dodge_cancel_button(self, cursor: QPoint) -> None:
+        """「取消」按钮躲开鼠标，别挡住用户要拾取的东西。
+
+        用户报过：游戏窗口右上角那个关闭叉被「取消 (Esc)」压住，点不到
+        ——点下去命中的是取消按钮，不是游戏的叉。
+
+        以前按钮固定在右上角，正好压在"窗口标题栏关闭按钮"那一带的
+        游戏内容上。现在跟着鼠标走：鼠标靠近右上角就把它挪到左上或底部，
+        鼠标离开再回右上角。
+
+        **只 move() 不改尺寸**——setFixedWidth 在 resizeEvent 里会把
+        Qt 递归崩掉，见 _place_buttons 的说明。
+        """
+        btn = getattr(self, "btn_cancel", None)
+        if btn is None:
+            return
+        margin = 12
+        right_x = max(margin, self.width() - btn.width() - margin)
+        top = QRect(right_x, margin, btn.width(), btn.height())
+        # 鼠标离按钮还远：放回右上角
+        if not top.adjusted(-24, -24, 24, 24).contains(cursor):
+            if btn.pos() != QPoint(right_x, margin):
+                btn.move(right_x, margin)
+            return
+        # 鼠标进了右上角那一带：挪到**左下角**——对角最远，
+        # 而不是右下角（右上和右下只差一条边，游戏右侧常是竖排菜单）。
+        low_y = max(margin, self.height() - btn.height() - margin)
+        btn.move(margin, low_y)
+
+    def _dodge_hint(self, cursor: QPoint) -> None:
+        """提示条也别挡着用户要点的东西——鼠标压上去就临时挪到底部。
+
+        和取消按钮同一个道理：提示条固定在左上角，会盖住左上角的游戏内容
+        （主菜单、返回按钮之类）。鼠标一进它那一带就挪开，离开再回去。
+        """
+        hint = getattr(self, "hint", None)
+        if hint is None:
+            return
+        margin = 12
+        home = QPoint(margin, margin)
+        if not hint.geometry().adjusted(-8, -8, 8, 8).contains(cursor):
+            if hint.pos() != home:
+                hint.move(home)
+            return
+        low_y = max(margin, self.height() - hint.height() - margin)
+        hint.move(margin, low_y)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if event.button() != Qt.LeftButton or self._start is None:
