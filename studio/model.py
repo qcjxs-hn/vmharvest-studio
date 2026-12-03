@@ -1557,6 +1557,14 @@ class SpeedSetting:
     after_wait: float | None = None
     retries: int | None = None
     missing_wait: float | None = None
+    #: **快速校验开关**（引擎顶层 ``fast`` 字段，不是 speed 段里的）。
+    #:
+    #: 打开后按键/截图前不再跑一次整屏 OCR 确认。实测一次整屏 OCR 约 2.8 秒，
+    #: 而 ``tap`` 一步通常是"观察→点→再确认"，光校验就吃掉 5~8 秒。
+    #: 批量采集时这个校验几乎总是白跑（按键是确定性的，点了就是点了）。
+    #:
+    #: ``None`` = 按档位自动（turbo 开、其余关），显式 True/False 尊重用户选择。
+    fast: bool | None = None
 
     PRESETS = ("slow", "normal", "fast", "turbo")
     #: 照抄引擎 speed.PRESETS：档位 → (after_wait, retries, missing_wait)
@@ -1578,6 +1586,17 @@ class SpeedSetting:
         "retries": (0, 10),
         "missing_wait": (0.0, 5.0),
     }
+    #: 档位 → 是否默认跳过按键/截图前的 OCR 校验。
+    #:
+    #: 只开 turbo：slow/normal/fast 都还要确认画面（用户选这两档就是为了稳），
+    #: 只有明确选"极速"才认为"别校验了，我接受按错了后面报错"。
+    FAST_BY_PRESET = {"turbo": True}
+
+    def resolved_fast(self) -> bool:
+        """这一步跑起来到底跳不跳 OCR 校验。"""
+        if self.fast is not None:
+            return bool(self.fast)
+        return self.FAST_BY_PRESET.get(self.preset or "", False)
 
     def resolved(self, preset: str | None = None) -> tuple[float, int, float]:
         """某个档位最终生效的 (after_wait, retries, missing_wait)，含逐项覆盖。
@@ -1594,6 +1613,7 @@ class SpeedSetting:
 
     def is_default(self) -> bool:
         """没做任何调整（等价于不写 speed 段）。"""
+        # 只看 speed 段自己的三项：fast 走顶层字段，不算 speed 段的内容。
         return (self.preset == "normal" and self.after_wait is None
                 and self.retries is None and self.missing_wait is None)
 
@@ -1608,6 +1628,9 @@ class SpeedSetting:
             data["retries"] = int(self.retries)
         if self.missing_wait is not None:
             data["missing_wait"] = round(float(self.missing_wait), 3)
+        # ``fast`` **不写进 speed 段**：引擎读的是顶层 ``data.get("fast")``，
+        # 塞在这里引擎看不见，还会让「只勾了跳过校验」也凭空多出一个
+        # 只有 preset 的 speed 段。由 publish 写到顶层。
         return data
 
     @classmethod
@@ -1627,11 +1650,13 @@ class SpeedSetting:
             except (TypeError, ValueError):
                 return None
 
+        raw_fast = raw.get("fast")
         return cls(
             preset=preset,
             after_wait=_num("after_wait", float),
             retries=_num("retries", int),
             missing_wait=_num("missing_wait", float),
+            fast=None if raw_fast is None else bool(raw_fast),
         )
 
     @property

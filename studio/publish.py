@@ -258,6 +258,15 @@ def game_to_flow_json(game: Game) -> dict[str, Any]:
         speed = game.speed.as_dict()
         if speed:
             payload["speed"] = speed
+        # ``fast`` 是**顶层**字段（引擎 ``main.py`` 读 ``data.get("fast")``），
+        # 不是 speed 段里的。以前只推了 speed，于是选了「极速」也只是把几个
+        # 等待时间调短，按键/截图前那次整屏 OCR 校验一次都没省——实测一次
+        # 2.8 秒，一步 tap 光校验就吃掉 5~8 秒。
+        #
+        # 放在 ``if speed`` 外面：normal 档 is_default() 不写 speed 段，
+        # 但用户可能单独勾了「跳过校验」，那时 speed 段是空的、fast 仍要写。
+        if game.speed.resolved_fast():
+            payload["fast"] = True
     # 操作模式：让脚本自己声明采集端该怎么操作（真实鼠标 / 后台点击 / 自动）。
     # auto 且不锁光标时**不写**——保持老脚本的"没有这个段"语义，不影响别的游戏。
     if game.input_mode is not None:
@@ -268,7 +277,7 @@ def game_to_flow_json(game: Game) -> dict[str, Any]:
     # ⚠ 这里是**白名单**：上面写了却没列进 order 的段会被静默丢掉。
     order = ["schema", "game", "account", "login", "dismiss", "failure", "advance",
              "keymap", "blocks", "flows", "python_flows", "flow", "fragments", "ocr", "input",
-             "speed", "vision"]
+             "speed", "fast", "vision"]
     return {key: payload[key] for key in order if key in payload}
 
 
