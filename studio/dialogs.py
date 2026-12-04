@@ -1062,16 +1062,28 @@ class FlowItemDialog(QDialog):
         layout.addWidget(title)
 
         # 明确告知：动作类型和识别文字都是积木定死的
+        # 多步积木要把序号标出来：下面的覆盖参数**只会落到第 1 步**，
+        # 不标序号用户会以为自己在改整个积木（实测就踩过：改「识别文字」
+        # 以为改的是确认框，实际改的是第一步）。
+        steps = list(self.block.steps) if self.block else []
+        multi = len(steps) > 1
         detail: list[str] = []
-        for step in (self.block.steps if self.block else []):
+        for index, step in enumerate(steps, 1):
             label = ACTION_LABELS.get(step.action, (step.action, ""))[0]
             target = step.match.summary() if step.match is not None else ""
-            detail.append(f"{label}：{target}" if target else label)
+            line = f"{label}：{target}" if target else label
+            if multi:
+                mark = "（下面调的都是这一步）" if index == 1 else "（不受下面的参数影响）"
+                line = f"第 {index} 步 {line}{mark}"
+            detail.append(line)
         info = QLabel(
             "<b>积木定义（这里改不了）</b><br>"
             + "<br>".join(f"· {line}" for line in detail)
             + "<br><br>要改<b>点哪段文字/动作</b>，请到左侧积木库双击这块积木（会影响所有流程）。<br>"
-              "下面只调<b>本流程这一次</b>的执行参数，不会改动积木本身。")
+              "下面只调<b>本流程这一次</b>的执行参数，不会改动积木本身。"
+            + ("<br><b>这块积木有 " + str(len(steps)) + " 步，下面的参数只作用于第 1 步</b>，"
+               "其余步骤保持积木原样；要分别调，请在积木库里拆成两块。"
+               if len(steps) > 1 else ""))
         info.setObjectName("Muted")
         info.setTextFormat(Qt.RichText)
         info.setWordWrap(True)
