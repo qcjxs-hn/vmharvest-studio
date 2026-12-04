@@ -23,7 +23,8 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QScrollArea, QSizePolicy, QSpinBox, QVBoxLayout, QWidget)
 
 from . import publish as pub
-from .model import (Game, InputSetting, Issue, ModelSetting, OcrSetting, SpeedSetting, Target,
+from .model import (AndroidInputSetting, Game, InputSetting, Issue, ModelSetting,
+                    OcrSetting, SpeedSetting, Target,
                     Workspace, new_id)
 from urllib.parse import urlsplit
 
@@ -542,9 +543,40 @@ class PublishPage(QWidget):
         input_row.addWidget(self.input_mode, 1)
         self.input_card.add_layout(input_row)
 
+        # 「锁鼠标」只有 Windows exe 有这个概念（ClipCursor）。
+        # app 目标下没有鼠标可锁，显示出来只会让人以为要配。
         self.chk_lock_cursor = QCheckBox("采集期间锁住鼠标（ClipCursor 锁在游戏窗口内）")
         self.chk_lock_cursor.toggled.connect(self._on_input_edited)
         self.input_card.add(self.chk_lock_cursor)
+        self.chk_lock_cursor.setVisible(False)
+
+        # --- Android 输入注入方式（写进 input.android）--------------------
+        #
+        # 和上面那个是**两套东西**：上面决定 exe 用 SendInput 还是 PostMessage，
+        # 这里决定 app 用 input 命令还是直接写设备节点。共用一个 mode 会打架
+        # （auto 两边都有但含义不同），所以分开放。
+        android_row = QHBoxLayout()
+        android_row.setSpacing(8)
+        android_label = QLabel("手机端注入方式")
+        android_row.addWidget(android_label)
+        self.android_input_mode = SafeComboBox()
+        for value in AndroidInputSetting.MODES:
+            self.android_input_mode.addItem(AndroidInputSetting.LABELS[value], value)
+        self.android_input_mode.setToolTip(
+            "手机 app 上一次点击/滑动怎么送进游戏。\n\n"
+            "shell：用系统自带的 input 命令，永远能用，每次起进程慢一点\n"
+            "sendevent：直接写触摸设备 /dev/input/eventN，快，需要 root\n"
+            "uinput：建虚拟触摸设备，最快，很多机器没有这个节点\n"
+            "auto：依次试（默认）")
+        self.android_input_mode.currentIndexChanged.connect(
+            self._on_android_input_changed)
+        android_row.addWidget(self.android_input_mode, 1)
+        self.input_card.add_layout(android_row)
+
+        self.android_input_hint = QLabel("")
+        self.android_input_hint.setObjectName("Dim")
+        self.android_input_hint.setWordWrap(True)
+        self.input_card.add(self.android_input_hint)
 
         self.input_hint = QLabel("")
         self.input_hint.setObjectName("Dim")
@@ -969,6 +1001,8 @@ class PublishPage(QWidget):
         self.input_card.setVisible(show)
         if self.game is None or not show:
             return
+        # 锁鼠标只对 exe 目标显示；手机端没有可锁的鼠标
+        self.chk_lock_cursor.setVisible(target is not None and target.kind == "desktop")
         setting = self.game.input_mode or InputSetting()
         index = self.input_mode.findData(setting.mode)
         self.input_mode.blockSignals(True)
@@ -982,6 +1016,13 @@ class PublishPage(QWidget):
             + ("\n锁鼠标：采集期间光标被限制在游戏窗口内，结束自动解锁。"
                if setting.lock_cursor else ""))
 
+        android = setting.android or AndroidInputSetting()
+        _ai = self.android_input_mode
+        _ai.blockSignals(True)
+        _ai.setCurrentIndex(max(0, _ai.findData(android.mode)))
+        _ai.blockSignals(False)
+        self.android_input_hint.setText(AndroidInputSetting.HINTS.get(android.mode, ""))
+
     def _on_input_mode_changed(self, _index: int) -> None:
         if self.game is None:
             return
@@ -993,6 +1034,19 @@ class PublishPage(QWidget):
         self.changed.emit()
         self.notify.emit(
             f"操作模式已改为「{InputSetting.LABELS.get(mode, mode)}」，推送后生效", "ok")
+
+    def _on_android_input_changed(self, _index: int) -> None:
+        if self.game is None:
+            return
+        mode = self.android_input_mode.currentData() or "auto"
+        setting = self.game.input_mode or InputSetting()
+        setting.android = AndroidInputSetting(mode)
+        self.game.input_mode = setting
+        self._refresh_input_card()
+        self.changed.emit()
+        self.notify.emit(
+            f"手机端注入方式已改为「{AndroidInputSetting.LABELS.get(mode, mode)}」，"
+            "推送后生效", "ok")
 
     def _on_input_edited(self) -> None:
         if self.game is None:

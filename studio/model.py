@@ -1126,11 +1126,17 @@ class InputSetting:
     为什么放在脚本里而不是全局配置：不同游戏、不同窗口**能用的方式不一样**。
     ``_fy_keys`` 在烽烟破晓上实测必须用 ``send``；别的游戏 post 就够。
     没写这个段时采集端保持 ``auto``，不影响已有脚本。
+
+    **Android 是另一套**，见 :class:`AndroidInputSetting`——那边的"输入方式"
+    是 shell / uinput / sendevent，"auto" 两边都有但含义完全不同，
+    所以分成两段而不是塞进同一个 ``mode``。
     """
 
     #: 采集端默认 auto（探测）；这里默认 auto 以保持行为不变
     mode: str = "auto"
     lock_cursor: bool = False
+    #: Android 端的注入方式（见 AndroidInputSetting）。None = 不写给 app。
+    android: "AndroidInputSetting | None" = None
 
     MODES = ("auto", "send", "post")
     LABELS = {
@@ -1150,6 +1156,12 @@ class InputSetting:
         # lock_cursor 只在打开时写：默认不锁，写出来反而会让采集端以为要锁
         if self.lock_cursor:
             data["lock_cursor"] = True
+        # Android 段只在用户真的选过、且不是默认 auto 时才写，
+        # 保证老脚本一个字节都不变（app 没这个段就用它自己的 auto）。
+        if self.android is not None:
+            extra = self.android.as_dict()
+            if extra:
+                data["android"] = extra
         return data
 
     @classmethod
@@ -1158,7 +1170,79 @@ class InputSetting:
         mode = str(raw.get("mode") or "").strip().lower()
         if mode not in cls.MODES:
             mode = "auto"
-        return cls(mode=mode, lock_cursor=bool(raw.get("lock_cursor", False)))
+        android = raw.get("android")
+        return cls(
+            mode=mode,
+            lock_cursor=bool(raw.get("lock_cursor", False)),
+            android=(AndroidInputSetting.from_dict(android)
+                     if isinstance(android, dict) else None),
+        )
+
+    def label(self) -> str:
+        return self.LABELS.get(self.mode, self.mode)
+
+
+@dataclass
+class AndroidInputSetting:
+    """**Android 专用**的输入注入方式，写进 ``input.android`` 段。
+
+    和上面 exe 的 ``mode`` 是**两套东西**：exe 那边决定"用 SendInput 还是
+    PostMessage"，这边决定"用 input 命令还是直接写设备节点"。共用一个
+    ``mode`` 字段会打架（`auto` 两边都有但含义不同），所以分开放。
+
+    契约::
+
+        "input": {"mode": "auto", "android": {"mode": "sendevent"}}
+
+    实测状态（2026-12-04，烽烟破晓所在的模拟器）：
+
+    * ``shell`` —— ``su -c 'input tap x y'``。**永远可用**，最稳，
+      代价是每次起进程 100~300ms。
+    * ``sendevent`` —— 直接写 ``/dev/input/eventN``。工具在、触摸设备
+      带 ``ABS_MT_POSITION_X/Y``，但**当时还没实际注入过事件**。
+    * ``uinput`` —— 虚拟触摸设备。该机上内核注册了 ``/sys/class/misc/uinput``
+      但**设备节点不存在**，``su`` 下 ``mknod`` 被 ``Operation not permitted``
+      拒绝 → 用不了。别处有节点时可用。
+    * ``auto`` —— 依次试 uinput → sendevent → shell（默认）。
+
+    只列这四种：别的路子（UiAutomation.injectInputEvent、无障碍手势、
+    scrcpy --input、ADB 端口转发）要么没测、要么不适用、要么已放弃，
+    列出来只会让人选了却跑不通。实测可用后再加。
+    """
+
+    mode: str = "auto"
+
+    MODES = ("auto", "shell", "sendevent", "uinput")
+    LABELS = {
+        "auto": "自动（依次试 uinput → sendevent → shell）",
+        "shell": "input 命令（最稳，每次起进程慢一点）",
+        "sendevent": "直接写触摸设备（快，需要 root）",
+        "uinput": "虚拟触摸设备（最快，需要 /dev/uinput）",
+    }
+    HINTS = {
+        "auto": "默认，最省心。探测到 uinput 可用就用它，不行退到 sendevent 再退到 shell。",
+        "shell": "永远能用。用的是系统自带的 input，稳但慢"
+                 "（每次点击都要起一个进程，100~300ms）。",
+        "sendevent": "直接往 /dev/input/eventN 写事件，毫秒级。需要 root，"
+                     "而且要能认出触摸设备（带 ABS_MT_POSITION_X/Y）。",
+        "uinput": "往 /dev/uinput 建虚拟触摸设备，最快。"
+                  "很多机器没有这个节点（内核注册了但没创建），选它可能跑不通——"
+                  "不确定就用 auto。",
+    }
+    #: 默认值：没写这个段时 app 自己就是 auto。
+    DEFAULT = "auto"
+
+    def as_dict(self) -> dict[str, Any]:
+        """默认 auto 不写出去——老脚本要保持"没有这个段"。"""
+        return {} if self.mode == self.DEFAULT else {"mode": self.mode}
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> "AndroidInputSetting":
+        raw = raw if isinstance(raw, dict) else {}
+        mode = str(raw.get("mode") or "").strip().lower()
+        if mode not in cls.MODES:
+            mode = cls.DEFAULT
+        return cls(mode=mode)
 
     def label(self) -> str:
         return self.LABELS.get(self.mode, self.mode)
