@@ -1378,6 +1378,9 @@ class FlowItemDialog(QDialog):
         from .presets import describe_overridable
 
         caps = describe_overridable(self.game, str(item.get("block") or ""))
+        #: 保存时也要用：只写"这块积木真能覆盖的参数"，别把界面上摆着
+        #: 但不属于它的值（比如 dismiss_popup 不该有 stage）写进 overrides。
+        self._caps = dict(caps)
         self.edit_ovr_seconds = QLineEdit()
         raw_seconds = ovr.get("seconds")
         if raw_seconds is not None:
@@ -1412,7 +1415,7 @@ class FlowItemDialog(QDialog):
         if "min_chars" in caps:
             form.addRow("<b>至少几个字</b>", self.edit_ovr_min_chars)
             rows_added += 1
-        if "stage" in caps:
+        if "stage" in getattr(self, "_caps", {}):
             form.addRow("<b>上报哪个阶段</b>", self.box_ovr_stage)
             rows_added += 1
         if "contains" in caps:
@@ -1790,13 +1793,20 @@ class FlowItemDialog(QDialog):
                 ovr["min_chars"] = int(min_chars)
             except ValueError:
                 pass
-        # 上报阶段：下拉选了就用 data，手填了就用文本
-        _stage = self.box_ovr_stage.currentText().strip()
-        _stage_data = self.box_ovr_stage.currentData()
-        if _stage_data:
-            ovr["stage"] = str(_stage_data)
-        elif _stage:
-            ovr["stage"] = _stage
+        # 上报阶段：**只有当这块积木真的支持 stage 时才写**。
+        #
+        # 不加这个判断的后果（线上 15:01 全挂）：任何积木打开对话框点保存，
+        # 都会把下拉框里的默认值 success 写进 overrides。引擎收到
+        # "dismiss_popup 的 overrides 里有 stage" → RuleError
+        # "没能落到任何一步上" → 整份流程跑不起来。
+        # 只写"这块积木能覆盖的参数"才安全。
+        if "stage" in getattr(self, "_caps", {}):
+            _stage = self.box_ovr_stage.currentText().strip()
+            _stage_data = self.box_ovr_stage.currentData()
+            if _stage_data:
+                ovr["stage"] = str(_stage_data)
+            elif _stage:
+                ovr["stage"] = _stage
         timeout_text = self.edit_ovr_timeout.text().strip()
         if timeout_text:
             try:

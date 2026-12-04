@@ -20,7 +20,13 @@ if _ENGINE.is_dir() and str(_ENGINE) not in sys.path:
     sys.path.insert(0, str(_ENGINE))
 
 from studio import presets  # noqa: E402
-from studio.model import ACTIONS, Game, Step as StudioStep  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def app():
+    from PySide6.QtWidgets import QApplication
+    return QApplication.instance() or QApplication([])
+from studio.model import ACTIONS, Flow, Game, Step as StudioStep  # noqa: E402
 from vmharvest.rules import STEP_ACTIONS, Step, RuleError  # noqa: E402
 from vmharvest.runner import _run_report_stage  # noqa: E402
 
@@ -128,3 +134,54 @@ def test_override_tables_agree():
     for action, engine_params in OVERRIDABLE.items():
         missing = set(engine_params) - set(OVERRIDABLE_BY_ACTION.get(action, set()))
         assert not missing, f"{action}: 引擎认但 studio 没提供 {missing}"
+
+
+# --- 回归：不能把 stage 写到不支持的积木上 -----------------------------
+#
+# 线上事故（2026-12-04 15:01）：_collect_overrides 无条件写 stage，
+# 任何积木打开对话框点保存都会带上 success。dismiss_popup 于是在
+# overrides 里有了 stage → 引擎 RuleError「没能落到任何一步上」→ 整份流程跑不起来。
+def test_save_does_not_write_stage_for_unsupported_block(app):
+    from studio.dialogs import FlowItemDialog
+
+    game = _game()
+    game.flows = [Flow(key="f", items=[
+        {"kind": "block", "block": "dismiss_popup", "id": "x"}])]
+    flow = game.flows[0]
+    dlg = FlowItemDialog(game, flow.items[0], None, flow)
+    ovr = dlg.overrides_patch()
+    assert "stage" not in ovr, f"不该给 dismiss_popup 写 stage：{ovr}"
+
+
+def test_save_does_write_stage_for_report_block(app):
+    from studio.dialogs import FlowItemDialog
+
+    game = _game()
+    game.flows = [Flow(key="f", items=[
+        {"kind": "block", "block": "report_stage", "id": "x"}])]
+    flow = game.flows[0]
+    dlg = FlowItemDialog(game, flow.items[0], None, flow)
+    assert dlg.overrides_patch().get("stage") == "success"
+
+
+def test_every_override_param_is_supported_by_its_block(app):
+    """逐个积木点一次保存，写出来的 overrides 必须是引擎认的。"""
+    from studio.dialogs import FlowItemDialog
+    from studio.presets import OVERRIDABLE_BY_ACTION, describe_overridable
+    from vmharvest.blocks import OVERRIDABLE
+
+    game = _game()
+    bad = []
+    for block in game.blocks:
+        actions = {st.action for st in block.steps}
+        allowed: set = set()
+        for action in actions:
+            allowed |= OVERRIDABLE.get(action, set())
+        game.flows = [Flow(key="f", items=[
+            {"kind": "block", "block": block.key, "id": "x"}])]
+        flow = game.flows[0]
+        dlg = FlowItemDialog(game, flow.items[0], None, flow)
+        for name in dlg.overrides_patch():
+            if name not in allowed:
+                bad.append(f"{block.key}: {name}")
+    assert not bad, f"这些 overrides 引擎不认：{bad}"
