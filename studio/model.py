@@ -942,15 +942,83 @@ class Flow:
         # 起点：用户右键「设为起点」指定过的优先，否则自动挑
         start = self.start_node_id()
 
-        order: list[dict[str, Any]] = []
+        # 分支节点的两个出口：命中/未命中各有自己的下游。
+        #
+        # 以前这里只取 `nxt[0]`，于是分支的第二条出口（以及那条支路上的
+        # 整串积木）**根本不会出现在执行顺序里**，导出时被静默丢掉。
+        # 用户在图上看得到那条橙色虚线，但 flow.json 里没有它——
+        # 实测「区服判断 --else--> 坐标点击」就整个消失了。
+        branch_side: dict[str, dict[str, str]] = {}
+        for edge in self.link_edges():
+            side = edge[2] if len(edge) > 2 else ""
+            if side in ("then", "else"):
+                branch_side.setdefault(edge[0], {})[side] = edge[1]
+
+        # ---- 第一步：走主线 -------------------------------------------
+        #
+        # 主线 = 从起点开始，每个节点走"不是分支出口"的那条边。
+        # 分支的两条出口先不跟，它们单独算（下一步），否则会从支路一路
+        # 走到底、把整条主线又走一遍。
+        main: list[str] = []
         seen: dict[str, int] = {}
         node = start
-        while node and node in by_id and seen.get(node, 0) < 3:
+        guard = 0
+        while node and node in by_id and guard < len(by_id) * 3:
+            guard += 1
             seen[node] = seen.get(node, 0) + 1
-            order.append(by_id[node])
+            if seen[node] > 3:
+                break
+            main.append(node)
             nxt = outgoing.get(node) or []
-            node = nxt[0] if nxt else ""
+            sides = branch_side.get(node, {})
+            plain = [dst for dst in nxt if dst not in sides.values()]
+            node = (plain or nxt or [""])[0]
+
+        # ---- 第二步：把支路展开成有序列表 ------------------------------
+        #
+        # 每条支路从出口开始往下走，**遇到主线上的节点就停**——那个节点
+        # 是汇合点，主线稍后自己会执行它，支路里不该重复。
+        def expand(side_start: str) -> list[str]:
+            out: list[str] = []
+            walk = side_start
+            local: dict[str, int] = {}
+            while walk and walk in by_id and walk not in main:
+                local[walk] = local.get(walk, 0) + 1
+                if local[walk] > 3:
+                    break
+                out.append(walk)
+                nxt = outgoing.get(walk) or []
+                walk = nxt[0] if nxt else ""
+            return out
+
+        # ---- 第三步：按主线顺序拼起来 ----------------------------------
+        #
+        # 分支节点后面紧跟它的两条支路（then 优先），这样导出时支路上的
+        # 积木紧挨着分支，`then_to`/`else_to` 按名字就能找到它们。
+        order: list[dict[str, Any]] = []
+        for node_id in main:
+            order.append(by_id[node_id])
+            sides = branch_side.get(node_id, {})
+            for side in ("then", "else"):
+                for item_id in expand(sides.get(side, "")):
+                    order.append(by_id[item_id])
         return order
+
+    def branch_targets(self) -> dict[str, dict[str, str]]:
+        """分支节点 id → ``{"then": 目标项 id, "else": 目标项 id}``。
+
+        导出时用它写 ``then_to`` / ``else_to``（引擎按**名字**跳转，
+        所以 publish 会把 id 换成流程项名字）。
+        """
+        self.ensure_edges()
+        alive = {str(i.get("id") or "") for i in self.items}
+        out: dict[str, dict[str, str]] = {}
+        for edge in self.link_edges():
+            src, dst = edge[0], edge[1]
+            side = edge[2] if len(edge) > 2 else ""
+            if side in ("then", "else") and src in alive and dst in alive:
+                out.setdefault(src, {})[side] = dst
+        return out
 
     def unreachable_ids(self) -> list[str]:
         """在 ``items`` 里、但 ``run_order()`` 走不到的积木 id。

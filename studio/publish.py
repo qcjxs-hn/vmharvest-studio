@@ -92,7 +92,7 @@ def block_to_json(block: Block) -> dict[str, Any]:
     return payload
 
 
-def flow_to_json(flow: Flow) -> dict[str, Any]:
+def flow_to_json(flow: Flow, game: "Game | None" = None) -> dict[str, Any]:
     """一条流程 → ``flows.<key>``。
 
     * 无参数的普通引用 → 直接写名字（``"open_bag"``），和手写规则一致；
@@ -107,8 +107,50 @@ def flow_to_json(flow: Flow) -> dict[str, Any]:
         return {"label": flow.label or flow.key, "blocks": [],
                 **({"description": flow.description} if flow.description else {})}
     items: list[Any] = []
+    order = flow.run_order()
+
+    # 分支跳转：引擎用 ``then_to`` / ``else_to`` **按名字**跳
+    # （``runner._branch_jump`` → ``index_of[target]``），所以这里要把
+    # 图上的连线（按 id）换成流程项的名字。
+    #
+    # 以前导出**完全没写这两个字段**，于是分支图上的两条出口只有一条
+    # 能出现在执行顺序里，另一条连同它后面的整串积木被静默丢掉——
+    # 实测「区服判断 --else--> 坐标点击」就是整个消失的。
+    targets = flow.branch_targets()
+
+    def _name_of(entry: dict) -> str:
+        """一个流程项"叫什么"。
+
+        必须和引擎 ``blocks._origin_label`` 一致：
+        ``call.label or block.label or block.name``。
+        studio 这边是 ``item["label"] or 积木 label or key``——
+        两边不一致的话，这里写出去的跳转目标引擎认不出来，
+        只会打一句"找不到目标，继续往下"。
+        """
+        own = str(entry.get("label") or "").strip()
+        if own:
+            return own
+        key = str(entry.get("block") or "").lstrip("@")
+        if not key:
+            return ""
+        # 顺序必须和引擎一模一样：call.label → block.label → block.name。
+        # 用 key 当兜底是错的——引擎展开后步骤名是积木的 **label**
+        # （比如 coord_click 展开叫「按坐标点击」），写 key 进去跳转会
+        # 找不到目标，只打一句"找不到目标，继续往下"。
+        if game is not None:
+            found = game.block_by_key(key)
+            if found is not None:
+                return str(getattr(found, "label", "") or key)
+        return key
+
+    name_of: dict[str, str] = {}
+    for entry in order:
+        entry_id = str(entry.get("id") or "")
+        if entry_id:
+            name_of[entry_id] = _name_of(entry)
+
     # 沿着连线从上往下走：走不到的（没接上的）不推出去、也不跑。
-    for item in flow.run_order():
+    for item in order:
         kind = item.get("kind")
         if kind == "step" and item.get("step"):
             items.append(dict(item["step"]))
@@ -140,6 +182,12 @@ def flow_to_json(flow: Flow) -> dict[str, Any]:
         dyn = item.get("dynamic")
         if isinstance(dyn, dict) and dyn.get("field"):
             payload["dynamic"] = copy.deepcopy(dyn)
+        # 分支的两条出口：换成目标流程项的名字（引擎按名字跳）
+        sides = targets.get(str(item.get("id") or ""), {})
+        for side, field in (("then", "then_to"), ("else", "else_to")):
+            target_name = name_of.get(sides.get(side, ""), "")
+            if target_name:
+                payload[field] = target_name
         # 一个参数都没有就退回最简写法 "名字"
         items.append(payload if len(payload) > 1 else name)
     payload_out: dict[str, Any] = {"label": flow.label or flow.key, "blocks": items}
