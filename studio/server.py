@@ -292,7 +292,7 @@ class ReleaseServer:
             with urlrequest.urlopen(url, timeout=3) as response:
                 body = response.read(64 * 1024).decode("utf-8", "replace")
         except urlerror.HTTPError as error:
-            return False, f"HTTP {error.code}：{url}"
+            return False, f"服务返回状态码 {error.code}：{url}"
         except (urlerror.URLError, OSError, TimeoutError) as error:
             return False, f"连不上 {url}：{error}"
         if not expect_version:

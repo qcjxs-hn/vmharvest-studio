@@ -1204,10 +1204,10 @@ class PublishPage(QWidget):
         try:
             with urlrequest.urlopen(f"{url}/health", timeout=5) as response:
                 body = response.read(8192).decode("utf-8", "replace")
-            self.notify.emit(f"远程图像服务可达（HTTP {response.status}）", "ok")
+            self.notify.emit(f"远程图像服务可达（状态码 {response.status}）", "ok")
             self.log.log(f"✓ 图像服务健康检查：{url}/health → {body[:120]}", "ok")
         except urlerror.HTTPError as error:
-            self.notify.emit(f"图像服务有响应但状态异常：HTTP {error.code}", "warn")
+            self.notify.emit(f"图像服务有响应但状态异常：状态码 {error.code}", "warn")
         except (urlerror.URLError, OSError) as error:
             self.notify.emit(f"连不上 {url}：{error}", "error")
             self.log.log(f"✗ 图像服务 {url} 不可达：{error}", "error")
@@ -1390,10 +1390,10 @@ class PublishPage(QWidget):
             with urlrequest.urlopen(f"{url}/health", timeout=5) as response:
                 body = response.read(8192).decode("utf-8", "replace")
             ok = response.status == 200
-            self.notify.emit(f"远程 OCR 可达（HTTP {response.status}）", "ok")
+            self.notify.emit(f"远程文字识别可达（状态码 {response.status}）", "ok")
             self.log.log(f"✓ OCR 健康检查：{url}/health → {body[:120]}", "ok")
         except urlerror.HTTPError as error:
-            self.notify.emit(f"远程 OCR 返回 HTTP {error.code}", "error")
+            self.notify.emit(f"远程文字识别返回状态码 {error.code}", "error")
         except Exception as error:  # noqa: BLE001
             self.notify.emit(f"连不上远程 OCR：{error}", "error")
 

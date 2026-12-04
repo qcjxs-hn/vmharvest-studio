@@ -108,6 +108,58 @@ def main(argv: list[str] | None = None) -> int:
         raise
 
 
+def _install_translators(app) -> None:
+    """加载 Qt 自带控件的中文翻译。
+
+    不加载的后果（用户实测）：QInputDialog / QMessageBox / QFileDialog
+    这些**不是我们写文案**的对话框，按钮全显示英文——确认是 ``Yes``、
+    取消是 ``No``、保存是 ``Save``。这些字来自 Qt 的 ``qtbase_zh_CN.qm``，
+    不在控件代码里，所以只改自己的 setText 永远改不到。
+
+    翻译文件随 PySide6 一起装（``PySide6/translations``）；打包后由
+    PyInstaller 的 ``--add-data`` 一并带进 ``_internal``。找不到就静默
+    跳过——缺翻译只是按钮显示英文，不该让程序起不来。
+    """
+    from PySide6.QtCore import QLibraryInfo, QTranslator
+
+    keep: list = []
+
+    def load(name: str, *folders: str) -> bool:
+        translator = QTranslator(app)
+        for folder in folders:
+            if folder and translator.load(name, folder):
+                app.installTranslator(translator)
+                keep.append(translator)
+                return True
+        return False
+
+    candidates: list[str] = []
+    # 打包后：中文翻译在 PyInstaller 解包目录 / exe 同级 translations
+    root = bundle_root()
+    if root is not None:
+        candidates.append(str(root / "translations"))
+        candidates.append(str(root / "PySide6" / "translations"))
+    candidates.append(str(Path(sys.executable).resolve().parent / "translations"))
+    # 源码运行：PySide6 自带的翻译目录
+    candidates.append(QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath))
+    try:
+        import PySide6
+
+        candidates.append(str(Path(PySide6.__file__).resolve().parent / "translations"))
+    except Exception:  # noqa: BLE001
+        pass
+
+    # qtbase 是控件文案（按钮/标题），qt 是壳层，两个都要
+    load("qtbase_zh_CN", *candidates)
+    load("qt_zh_CN", *candidates)
+    global _TRANSLATORS
+    _TRANSLATORS = keep
+
+
+#: 翻译器必须一直被引用：被 GC 回收后 Qt 那边就失效了
+_TRANSLATORS: list = []
+
+
 def _run(args: argparse.Namespace) -> int:
     _setup_qt()
     from PySide6.QtGui import QFont
@@ -121,6 +173,9 @@ def _run(args: argparse.Namespace) -> int:
     app.setApplicationDisplayName("vmharvest-studio")
     app.setOrganizationName("vmharvest")
     app.setStyle("Fusion")
+    # 必须先装翻译再建窗口：Qt 在控件创建时就把按钮文案翻好存进去，
+    # 装晚了已创建的那批还是英文。
+    _install_translators(app)
     font = QFont("Microsoft YaHei UI")
     font.setPixelSize(13)
     app.setFont(font)

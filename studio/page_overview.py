@@ -13,11 +13,52 @@ from .widgets import (Card, clear_layout, Dot, PageHeader, Pill, Separator,
                       StatTile, hbox)
 
 
+def _ocr_detail(body: str) -> str:
+    """把 OCR 服务的 ``/health`` 响应压成一句人话。
+
+    以前直接把原始响应截 110 个字塞进界面，于是环境状态里常年挂着一串
+    ``{"status":"ok","error":null,"models":{...}}``——用户看到的是 JSON，
+    不是"这服务到底行不行"。
+
+    认得出就报可用部分的摘要；认不出就什么都不显示（状态行已经写了
+    "在线"，再糊一串原文只是噪音）。
+    """
+    import json
+
+    try:
+        data = json.loads(body)
+    except (ValueError, TypeError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+
+    parts: list[str] = []
+    status = data.get("status")
+    if isinstance(status, str) and status.lower() in {"ok", "healthy", "up"}:
+        parts.append("正常")
+    error = data.get("error")
+    if error:
+        parts.append(f"有报错：{str(error)[:40]}")
+
+    models = data.get("models")
+    if isinstance(models, dict):
+        ready = [name for name, ok in models.items() if ok]
+        total = len(models)
+        if total:
+            parts.append(f"{len(ready)}/{total} 个模型就绪")
+    elif isinstance(models, list):
+        parts.append(f"{len(models)} 个模型")
+
+    version = data.get("version")
+    if isinstance(version, str) and version:
+        parts.append(f"v{version}")
+    return " · ".join(parts)
+
+
 class EnvWorker(QThread):
     """后台探测环境（adb / OCR / 调度器），不卡界面。"""
 
     done = Signal(dict)
-
     def __init__(self, ws: Workspace, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.ws = ws
@@ -44,7 +85,8 @@ class EnvWorker(QThread):
             try:
                 with urlrequest.urlopen(f"{url}/health", timeout=4) as resp:
                     body = resp.read(4096).decode("utf-8", "replace")
-                result["ocr"] = {"ok": True, "message": "在线", "detail": body[:110]}
+                result["ocr"] = {"ok": True, "message": "在线",
+                                 "detail": _ocr_detail(body)}
             except (urlerror.URLError, OSError, TimeoutError) as error:
                 result["ocr"] = {"ok": False, "message": "连不上", "detail": str(error)[:110]}
         else:
@@ -54,10 +96,11 @@ class EnvWorker(QThread):
             try:
                 with urlrequest.urlopen(f"{base}/dashboard/", timeout=4) as resp:
                     result["dispatcher"] = {"ok": resp.status == 200, "message": "在线",
-                                            "detail": f"HTTP {resp.status}"}
+                                            "detail": "控制台可访问"}
             except urlerror.HTTPError as error:
+                # 404 也说明服务在：只是没有 /dashboard 这个页面。
                 result["dispatcher"] = {"ok": True, "message": "在线",
-                                        "detail": f"HTTP {error.code}"}
+                                        "detail": f"服务有响应（状态码 {error.code}）"}
             except (urlerror.URLError, OSError, TimeoutError) as error:
                 result["dispatcher"] = {"ok": False, "message": "连不上", "detail": str(error)[:110]}
         else:
@@ -329,7 +372,7 @@ class OverviewPage(QWidget):
         stats = QHBoxLayout()
         stats.setSpacing(14)
         self.tile_games = StatTile("游戏", "0", "每个游戏一份配置", "#7B61FF")
-        self.tile_devices = StatTile("在线设备", "0", "adb 里看到的", "#22C55E")
+        self.tile_devices = StatTile("在线设备", "0", "已连接的安卓设备", "#22C55E")
         self.tile_blocks = StatTile("积木", "0", "可复用的动作组", "#22D3EE")
         self.tile_flows = StatTile("流程", "0", "积木的有序组合", "#F59E0B")
         for tile in (self.tile_games, self.tile_devices, self.tile_blocks, self.tile_flows):
@@ -341,7 +384,7 @@ class OverviewPage(QWidget):
 
         env_card = Card("环境状态", "推送前先看这里")
         self.env_rows = {}
-        for key, title in (("adb", "adb / 设备"), ("ocr", "OCR 服务"),
+        for key, title in (("adb", "安卓连接"), ("ocr", "文字识别服务"),
                            ("dispatcher", "调度器")):
             row = EnvRow(title)
             self.env_rows[key] = row

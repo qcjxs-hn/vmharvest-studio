@@ -131,6 +131,16 @@ def write_version_file(version: str) -> Path:
     return path
 
 
+def _qt_translations_dir() -> Path | None:
+    """PySide6 自带的翻译目录。打包时必须带上 ``qtbase_zh_CN.qm``。"""
+    try:
+        import PySide6
+    except ImportError:
+        return None
+    folder = Path(PySide6.__file__).resolve().parent / "translations"
+    return folder if folder.is_dir() else None
+
+
 def pyinstaller_command(onefile: bool, version_file: Path) -> list[str]:
     args = [
         sys.executable, "-m", "PyInstaller",
@@ -147,6 +157,12 @@ def pyinstaller_command(onefile: bool, version_file: Path) -> list[str]:
         # 随程序分发的示例工作区（首次启动直接载入）
         "--add-data", f"{EXAMPLE}{os.pathsep}.",
     ]
+    # Qt 控件的中文翻译（确定/取消/保存/是/否 都在 qtbase_zh_CN.qm 里）。
+    # 不带的话打包后按钮又是英文——源码运行时能看到中文，exe 里反而没有，
+    # 这种"只在发布版出现"的问题最容易被漏掉。
+    translations = _qt_translations_dir()
+    if translations is not None:
+        args += ["--add-data", f"{translations}{os.pathsep}translations"]
     for module in HIDDEN:
         args += ["--hidden-import", module]
     for module in EXCLUDES:

@@ -1115,7 +1115,8 @@ def probe_dispatcher(base_url: str, device_id: str, token: str,
         except Exception:  # noqa: BLE001
             pass
         hint = {401: "令牌不对", 404: "设备编号没在调度台登记", 409: "设备当前被占用"}.get(error.code, "")
-        return DispatchProbe(False, error.code, f"HTTP {error.code} {hint}".strip(), detail)
+        return DispatchProbe(False, error.code,
+                             f"调度器返回状态码 {error.code} {hint}".strip(), detail)
     except urlerror.URLError as error:
         return DispatchProbe(False, 0, f"连不上调度器：{error.reason}")
     except (TimeoutError, OSError) as error:
@@ -1263,7 +1264,7 @@ def probe_latest(url: str, timeout: float = 6.0) -> tuple[bool, dict[str, Any] |
         with urlrequest.urlopen(f"{target}/latest.json", timeout=timeout) as response:
             body = response.read(2 * 1024 * 1024).decode("utf-8", "replace")
     except urlerror.HTTPError as error:
-        return False, f"HTTP {error.code}（{target}/latest.json）"
+        return False, f"服务返回状态码 {error.code}（{target}/latest.json）"
     except (urlerror.URLError, OSError, TimeoutError) as error:
         return False, f"连不上：{error}"
     try:
