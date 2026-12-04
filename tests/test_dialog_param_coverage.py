@@ -19,7 +19,7 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication, QFormLayout  # noqa: E402
+from PySide6.QtWidgets import QWidget, QApplication, QFormLayout  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -49,6 +49,22 @@ ROW_PARAM = {
 }
 
 
+#: 第 2 步起的行名 → 参数名（那一页不带"本次"前缀，也不给用不上的框）
+STEP_ROW_PARAM = {
+    "识别文字": "text",
+    "要输入的内容": "value",
+    "限定区域": "region",
+    "置信度": "score_min",
+    "至少几个字": "min_chars",
+    "上报哪个阶段": "stage",
+    "匹配方式": "contains",
+    "相对位移": "offset",
+    "等待秒数": "seconds",
+    "最多等多久": "timeout",
+    "划屏时长(毫秒)": "duration_ms",
+}
+
+
 @pytest.fixture(scope="module")
 def app():
     return QApplication.instance() or QApplication([])
@@ -61,17 +77,33 @@ def _game() -> Game:
 
 
 def _shown_params(dialog) -> set[str]:
-    form = dialog.findChild(QFormLayout)
+    """对话框里**所有页签**能填的参数。
+
+    多步积木是**每步一页**：第 1 步在主表单上，第 2 步起在
+    ``dialog._step_widgets[n]`` 里。只扫第一页会把"只有第 2 步才有的参数"
+    当成缺失（比如 dismiss_popup 第 1 步是按键、第 2 步才是点击）。
+    """
     shown: set[str] = set()
-    for i in range(form.rowCount()):
-        item = form.itemAt(i, QFormLayout.LabelRole)
-        if item and item.widget():
-            text = item.widget().text().replace("<b>", "").replace("</b>", "")
-            if text in ROW_PARAM:
-                shown.add(ROW_PARAM[text])
-    # 点击坐标是两个 spin，不在 ROW_PARAM 里
+    # 老的单页参数名（第 1 步）
+    form = (dialog.findChild(QWidget, "StepPage1").layout() if dialog.findChild(QWidget, "StepPage1") is not None else dialog.findChild(QFormLayout))
+    if form is not None:
+        for i in range(form.rowCount()):
+            item = form.itemAt(i, QFormLayout.LabelRole)
+            if item and item.widget():
+                text = item.widget().text().replace("<b>", "").replace("</b>", "")
+                # 第 2 步起的行名没有"本次"前缀，这里两种都认
+                mapped = ROW_PARAM.get(text) or STEP_ROW_PARAM.get(text)
+                if mapped:
+                    shown.add(mapped)
     if dialog.spin_ovr_x is not None:
         shown.add("coords")
+    # 第 2 步起：按句柄表判断"这一页有没有这个参数的控件"
+    for index, widgets in getattr(dialog, "_step_widgets", {}).items():
+        if index == 1:
+            continue
+        for name, widget in widgets.items():
+            if widget is not None:
+                shown.add(name)
     return shown
 
 

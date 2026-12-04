@@ -16,7 +16,7 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication, QFormLayout  # noqa: E402
+from PySide6.QtWidgets import QWidget, QApplication, QFormLayout  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -40,7 +40,7 @@ def _dialog():
 def test_key_row_is_present(app):
     """用户反馈 1：这一行必须出现在表单里。"""
     dialog = _dialog()
-    form = dialog.findChild(QFormLayout)
+    form = (dialog.findChild(QWidget, "StepPage1").layout() if dialog.findChild(QWidget, "StepPage1") is not None else dialog.findChild(QFormLayout))
     labels = []
     for i in range(form.rowCount()):
         item = form.itemAt(i, QFormLayout.LabelRole)

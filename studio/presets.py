@@ -1030,6 +1030,16 @@ def _step_overridable(step) -> set[str]:
     return allowed
 
 
+def step_overridable(step) -> set[str]:
+    """**单步**能覆盖哪些参数（公开给流程项对话框按步骤画控件用）。
+
+    和 ``describe_overridable``（整块积木的并集）的区别：多步积木里
+    每一步的动作/定位方式可以不同，并集会把"哪一步都不能改"的参数
+    也列出来，或者让"只有第 2 步能改"的项显示在第 1 步上。
+    """
+    return _step_overridable(step)
+
+
 def overridable_params(block: Block | None) -> dict[str, list[str]]:
     """统计这块积木里**实际能覆盖**的参数。
 

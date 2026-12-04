@@ -16,7 +16,7 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
+from PySide6.QtWidgets import QWidget, QApplication, QLabel  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -99,7 +99,7 @@ def test_input_value_has_its_own_field(app):
     game = Game(key="t", name="t", width=1280, height=720)
     presets.install_presets(game)
     dialog = FlowItemDialog(game, {"id": "i", "block": "input_by_ocr"}, None)
-    form = dialog.findChild(QFormLayout)
+    form = (dialog.findChild(QWidget, "StepPage1").layout() if dialog.findChild(QWidget, "StepPage1") is not None else dialog.findChild(QFormLayout))
     labels = [form.itemAt(i, QFormLayout.LabelRole).widget().text()
               for i in range(form.rowCount())
               if form.itemAt(i, QFormLayout.LabelRole)

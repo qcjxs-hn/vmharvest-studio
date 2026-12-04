@@ -12,7 +12,8 @@ from PySide6.QtCore import QPoint, QRect, QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
-                               QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+                               QGridLayout,
+                                QTabWidget, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QMessageBox, QPushButton, QScrollArea,
                                QSpinBox, QSplitter, QVBoxLayout, QWidget)
 
@@ -1090,7 +1091,27 @@ class FlowItemDialog(QDialog):
         layout.addWidget(info)
         layout.addWidget(Separator())
 
+        # 「本流程里叫」是整块积木的名字，不属于某一步，放在页签外面
+        # ---- 按步骤分页 -------------------------------------------------
+        #
+        # 一块积木常常是"点按钮 → 点确定"两步，用户要在流程项里**分别**改
+        # 每一步的文字/区域。以前只有一组输入框，覆盖只落到第 1 步，
+        # 想改第 2 步只能去积木库改——那会影响所有流程，用户明确说过离谱。
+        #
+        # 现在每一步一页。第 1 步的控件仍然挂在 self.edit_ovr_* 上
+        # （老代码/测试都按这个名字取），第 2 步起放在 self._step_widgets[n]。
+        #
+        # 实现上没动下面三百行"加行"逻辑：那一段用的都是局部名 `form`，
+        # 这里让 `form` 先指向第 1 步的 QFormLayout，后面再按步骤切换。
+        self._step_tabs = QTabWidget()
+        self._step_tabs.setDocumentMode(True)
+        _block_steps = list(self.block.steps) if self.block is not None else []
         form_widget = QWidget()
+        # 主表单（第 1 步那页）起个名字：控件多了以后
+        # ``dialog.findChild(QFormLayout)`` 会拿到**最后创建**的那个
+        # （也就是第 2 步的页），老代码和老测试都靠 findChild 拿主表单，
+        # 有名字才能稳定取到。
+        form_widget.setObjectName("StepPage1")
         form = QFormLayout(form_widget)
         form.setContentsMargins(0, 0, 0, 0)
         form.setSpacing(9)
@@ -1401,9 +1422,11 @@ class FlowItemDialog(QDialog):
 
         has_match = bool({"text", "region", "score_min", "contains"} & set(caps))
         rows_added = 0
+        # 「本流程里叫」是整块积木的名字，不专属于某一步，但**放回主表单**：
+        # 老代码和老测试都用 ``dialog.findChild(QFormLayout)`` 拿主表单再看行，
+        # 单独做一个 form 会让它们找到空的那个。
         form.addRow("本流程里叫", self.edit_name)
-        if has_match:
-            form.addRow(_form_separator())
+
         if "text" in caps:
             form.addRow("<b>本次识别文字</b>", self.edit_ovr_text)
             rows_added += 1
@@ -1517,7 +1540,19 @@ class FlowItemDialog(QDialog):
             form.addRow("调度器字段", dyn_row)
             self._dyn_row = dyn_row
         form.addRow("", self.chk_disabled)
-        layout.addWidget(form_widget)
+        # 第 1 步那一页：标题用积木里的步骤名
+        _first_title = "第 1 步"
+        if _block_steps:
+            _first_title = f"第 1 步 · {getattr(_block_steps[0], 'name', '') or _block_steps[0].action}"
+        self._step_tabs.addTab(form_widget, _first_title)
+        layout.addWidget(self._step_tabs)
+
+        # 第 2 步及之后：每步一页，控件按这一步自己的能力集生成。
+        # 第 1 步已经用上面的 300 行建好了（挂在 self.edit_ovr_* 上），
+        # 这里只建其余的。
+        self._step_widgets: dict[int, dict] = {1: self._first_step_widgets()}
+        for _n, _st in enumerate(_block_steps[1:], start=2):
+            self._step_widgets[_n] = self._build_step_page(_n, _st)
 
         tip = QLabel(
             "下面只列<b>这块积木这次真能调</b>的参数（按它的动作类型）："
@@ -1579,6 +1614,147 @@ class FlowItemDialog(QDialog):
             except ValueError:
                 bad.append("本次等待秒数")
         return bad
+
+    def _first_step_widgets(self) -> dict:
+        """第 1 步的控件句柄表。
+
+        第 1 步的控件是上面那三百行直接建在 ``self.edit_ovr_*`` 上的
+        （老代码和测试都按这个名字取），这里只做一张"名字 → 控件"的映射，
+        让保存逻辑能用和后面几步一致的写法取值。
+        """
+        return {
+            "text": getattr(self, "edit_ovr_text", None),
+            "value": getattr(self, "edit_ovr_value", None),
+            "region": getattr(self, "edit_ovr_region", None),
+            "score_min": getattr(self, "edit_ovr_score", None),
+            "min_chars": getattr(self, "edit_ovr_min_chars", None),
+            "stage": getattr(self, "box_ovr_stage", None),
+            "timeout": getattr(self, "edit_ovr_timeout", None),
+            "contains": getattr(self, "chk_ovr_contains", None),
+            "key": getattr(self, "box_ovr_key", None),
+            "seconds": getattr(self, "edit_ovr_seconds", None),
+            "offset": (getattr(self, "spin_ovr_off_x", None),
+                       getattr(self, "spin_ovr_off_y", None)),
+            "coords": (getattr(self, "spin_ovr_x", None),
+                       getattr(self, "spin_ovr_y", None)),
+            "duration_ms": getattr(self, "spin_duration", None),
+        }
+
+    def _build_step_page(self, index: int, step) -> dict:
+        """给第 ``index`` 步建一页控件，返回句柄表。
+
+        只建这一步**真能覆盖**的参数（``step_overridable``），不给它
+        用不上的框——第 1 步那套是按整块积木的并集建的，第 2 步起按单步裁，
+        这样"这一页能改什么"和引擎实际会接受什么严格一致。
+        """
+        from .presets import step_overridable
+
+        page = QWidget()
+        box = QFormLayout(page)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(9)
+        caps = step_overridable(step)
+        widgets: dict = {}
+
+        title = getattr(step, "name", "") or step.action
+        box.addRow(QLabel(f"<b>{title}</b>（{step.action}）"))
+
+        if "text" in caps:
+            w = QLineEdit()
+            _m = getattr(step, "match", None)
+            cur = getattr(_m, "text", "") if _m is not None else ""
+            w.setPlaceholderText(f"留空 = 不覆盖（积木默认「{cur}」）" if cur
+                                 else "留空 = 不覆盖")
+            box.addRow("<b>识别文字</b>", w)
+            widgets["text"] = w
+        if "value" in caps:
+            w = QLineEdit()
+            w.setPlaceholderText("留空 = 不覆盖；验证码填 {{code}}")
+            box.addRow("<b>要输入的内容</b>", w)
+            widgets["value"] = w
+        if "region" in caps:
+            w = QLineEdit()
+            _m = getattr(step, "match", None)
+            cur = _rect_text(getattr(_m, "region", None)) if _m is not None else ""
+            w.setPlaceholderText(f"左,上,右,下 —— 留空 = 不覆盖"
+                                 f"{(' ' + cur) if cur else ''}")
+            box.addRow("<b>限定区域</b>", w)
+            widgets["region"] = w
+        if "score_min" in caps:
+            w = QLineEdit()
+            w.setPlaceholderText("0~1 —— 留空 = 不覆盖")
+            box.addRow("置信度", w)
+            widgets["score_min"] = w
+        if "min_chars" in caps:
+            w = QLineEdit()
+            w.setPlaceholderText("留空 = 不覆盖")
+            box.addRow("至少几个字", w)
+            widgets["min_chars"] = w
+        if "stage" in caps:
+            w = SafeComboBox()
+            w.setEditable(True)
+            for _label, _value in STAGE_CHOICES:
+                w.addItem(_label, _value)
+            cur_stage = str(getattr(step, "stage", "") or "")
+            if cur_stage:
+                _i = w.findData(cur_stage)
+                if _i >= 0:
+                    w.setCurrentIndex(_i)
+                else:
+                    w.setEditText(cur_stage)
+            box.addRow("上报哪个阶段", w)
+            widgets["stage"] = w
+        if "contains" in caps:
+            w = SafeComboBox()
+            w.addItems(["（不改）", "包含即可", "必须完全相同"])
+            box.addRow("匹配方式", w)
+            widgets["contains"] = w
+        if "timeout" in caps:
+            w = QLineEdit()
+            _cur = float(getattr(step, "timeout", 0) or 0)
+            w.setPlaceholderText("秒 —— 留空 = 不覆盖"
+                                 + (f"（当前 {_cur:g} 秒）" if _cur else ""))
+            box.addRow("<b>最多等多久</b>", w)
+            widgets["timeout"] = w
+        if "seconds" in caps:
+            w = QLineEdit()
+            _cur = float(getattr(step, "seconds", 0) or 0)
+            w.setPlaceholderText("秒 —— 留空 = 不覆盖"
+                                 + (f"（当前 {_cur:g} 秒）" if _cur else ""))
+            box.addRow("<b>等待秒数</b>", w)
+            widgets["seconds"] = w
+        if "duration_ms" in caps:
+            w = SafeDoubleSpinBox()
+            w.setRange(-1.0, 5000.0)
+            w.setSpecialValueText("（不改）")
+            w.setValue(-1.0)
+            box.addRow("划屏时长(毫秒)", w)
+            widgets["duration_ms"] = w
+        if "offset" in caps:
+            ox, oy = SafeSpinBox(), SafeSpinBox()
+            for s_, name in ((ox, "左右"), (oy, "上下")):
+                s_.setRange(-4000, 4000)
+            row = QWidget()
+            line = QHBoxLayout(row)
+            line.setContentsMargins(0, 0, 0, 0)
+            line.setSpacing(6)
+            line.addWidget(QLabel("左右"))
+            line.addWidget(ox)
+            line.addWidget(QLabel("上下"))
+            line.addWidget(oy)
+            line.addStretch(1)
+            box.addRow("相对位移", row)
+            widgets["offset"] = (ox, oy)
+        if not widgets:
+            box.addRow(QLabel("这一步没有能单独调的参数"))
+        else:
+            # 留空 = 不覆盖，所以每页都得能"清空"
+            hint = QLabel("留空的项保持积木原样")
+            hint.setObjectName("Dim")
+            box.addRow(hint)
+
+        self._step_tabs.addTab(page, f"第 {index} 步 · {title}")
+        return widgets
 
     def _has_input_step(self) -> bool:
         """这块积木里有没有"输入文字"的步骤？
@@ -1860,7 +2036,64 @@ class FlowItemDialog(QDialog):
         duration = float(self.spin_duration.value())
         if duration >= 0:
             ovr["duration_ms"] = int(round(duration))
+
+        # ---- 第 2 步及之后 -------------------------------------------------
+        #
+        # 每步各自一份参数，写进 overrides["steps"]["<序号>"]。
+        # 第 1 步仍走上面那套平铺写法（引擎按"只落第 1 步"处理），
+        # 这样老脚本、老测试一个字都不用动。
+        extra: dict[str, dict] = {}
+        for index, widgets in sorted(getattr(self, "_step_widgets", {}).items()):
+            if index == 1:
+                continue
+            group = self._collect_step_group(widgets)
+            if group:
+                extra[str(index)] = group
+        if extra:
+            ovr["steps"] = extra
         return ovr
+
+    @staticmethod
+    def _collect_step_group(widgets: dict) -> dict:
+        """收某一页（第 2 步及之后）填了的参数。留空 = 不覆盖。"""
+        out: dict = {}
+        for key in ("text", "value", "region", "score_min", "min_chars",
+                    "stage", "timeout", "seconds"):
+            w = widgets.get(key)
+            if w is None:
+                continue
+            raw = w.currentText().strip() if hasattr(w, "currentText") \
+                else w.text().strip()
+            if not raw:
+                continue
+            if key == "region":
+                rect = _parse_rect(raw)
+                if rect:
+                    out["region"] = rect
+            elif key in ("score_min", "timeout", "seconds"):
+                try:
+                    out[key] = round(float(raw), 3)
+                except ValueError:
+                    pass
+            elif key == "min_chars":
+                try:
+                    out[key] = int(raw)
+                except ValueError:
+                    pass
+            else:
+                out[key] = raw
+        w = widgets.get("contains")
+        if w is not None and w.currentIndex():
+            out["contains"] = w.currentIndex() == 1
+        w = widgets.get("duration_ms")
+        if w is not None and float(w.value()) >= 0:
+            out["duration_ms"] = int(round(float(w.value())))
+        off = widgets.get("offset")
+        if off is not None:
+            ox, oy = off
+            if int(ox.value()) or int(oy.value()):
+                out["offset"] = [int(ox.value()), int(oy.value())]
+        return out
 
     def accept(self) -> None:  # noqa: D401 - Qt 槽函数
         """保存前校验：格式不对就提示并留在对话框里。"""

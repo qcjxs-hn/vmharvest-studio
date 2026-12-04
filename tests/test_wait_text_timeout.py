@@ -16,7 +16,7 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication, QFormLayout  # noqa: E402
+from PySide6.QtWidgets import QWidget, QApplication, QFormLayout  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -42,7 +42,7 @@ def _dialog(block_key: str):
 
 
 def _labels(dialog) -> list[str]:
-    form = dialog.findChild(QFormLayout)
+    form = (dialog.findChild(QWidget, "StepPage1").layout() if dialog.findChild(QWidget, "StepPage1") is not None else dialog.findChild(QFormLayout))
     out = []
     for i in range(form.rowCount()):
         item = form.itemAt(i, QFormLayout.LabelRole)
