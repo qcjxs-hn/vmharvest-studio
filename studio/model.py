@@ -55,6 +55,9 @@ ACTIONS = ("tap", "long_press", "shot", "swipe", "swipe_to", "scroll_shots",
            # 向调度器上报执行阶段（引擎 runner._run_report_stage）。
            # 登录成功那一刻只有流程知道，调度器靠它触发登录回调。
            "report_stage",
+           # 区域内逐个点，点到目标为止（引擎 runner._run_scan_tap）。
+           # 服务器列表选服：不假设网格，认得几个点几个。
+           "scan_tap",
            # 图像模型（GEES 极验图标匹配）：认图标/图形再点，OCR 认不出的场景用它
            "detect_tap", "detect", "vision_sequence")
 MATCH_KINDS = ("ocr", "coords", "key", "press", "id", "color", "any_text")
@@ -439,6 +442,9 @@ class Step:
     #: 引擎只校验格式（小写字母数字下划线），不限定值——阶段名是脚本作者
     #: 和调度器的约定，不同游戏不一样。
     stage: str = "success"
+    #: ``action == "scan_tap"`` 的翻页方式之一：滚轮次数（正=向上）。
+    #: 0 = 不用滚轮（要么用 from/to 拖动，要么不翻页）。
+    wheel: int = 0
     nav_keys: list[str] = field(default_factory=lambda: ["back"])
     max_steps: int = 4
     scroll_max: int = 4
@@ -495,6 +501,15 @@ class Step:
         if self.action in ("swipe", "scroll_shots"):
             data["from"] = list(self.from_point or [0, 0])
             data["to"] = list(self.to_point or [0, 0])
+        if self.action == "scan_tap":
+            # 翻页：有 from/to 就带上（拖动），有 wheel 就带上（滚轮），
+            # 都没有就只点第一屏——别写出空值，那会让引擎以为要翻页。
+            if self.from_point and self.to_point:
+                data["from"] = list(self.from_point)
+                data["to"] = list(self.to_point)
+                data["max_scroll"] = int(self.scroll_max)
+            if self.wheel:
+                data["wheel"] = int(self.wheel)
         if self.action == "scroll_shots":
             data["file"] = self.file or f"{slugify(self.name, 'shot')}_{{n}}.png"
             data["max"] = int(self.scroll_max)
@@ -586,6 +601,10 @@ class Step:
         step.duration_ms = int(raw.get("duration_ms", 300))
         step.text = str(raw.get("text") or "")
         step.stage = str(raw.get("stage") or "success")
+        try:
+            step.wheel = int(raw.get("wheel") or 0)
+        except (TypeError, ValueError):
+            step.wheel = 0
         step.key = str(raw.get("key") or "back")
         step.seconds = float(raw.get("seconds", 1.0))
         step.file = str(raw.get("file") or "")

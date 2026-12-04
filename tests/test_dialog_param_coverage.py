@@ -45,6 +45,7 @@ ROW_PARAM = {
     "本次点击坐标": "coords",
     "裁切区域": "crop",
     "遮罩区域": "masks",
+    "跳过区块": "skip",
     "划屏时长": "duration_ms",
 }
 

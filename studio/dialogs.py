@@ -1203,6 +1203,16 @@ class FlowItemDialog(QDialog):
             "留空 = 区域里有任意一个字就算")
         #: 「上报阶段」积木的阶段名。用可编辑下拉：常用值一点就有，
         #: 也能自己填——阶段名是脚本作者和调度器的约定，引擎只校验格式。
+        #: 「跳过区块」：扫描时**不点**的区域，多个用分号隔开。
+        #: 典型用法：服务器列表里混着「已有角色」这种不该碰的按钮。
+        self.edit_ovr_skip = QLineEdit()
+        self.edit_ovr_skip.setPlaceholderText(
+            "左,上,右,下 —— 多个用 ; 隔开；留空 = 不跳过")
+        # 回填必须在**创建之后**——之前插到创建前面，一打开流程项就
+        # AttributeError: 'FlowItemDialog' object has no attribute 'edit_ovr_skip'
+        _raw_skip = ovr.get("skip")
+        if isinstance(_raw_skip, list) and _raw_skip:
+            self.edit_ovr_skip.setText("; ".join(_rect_text(r) for r in _raw_skip))
         self.box_ovr_stage = SafeComboBox()
         self.box_ovr_stage.setEditable(True)
         for _label, _value in STAGE_CHOICES:
@@ -1443,6 +1453,24 @@ class FlowItemDialog(QDialog):
         if "region" in caps:
             form.addRow("<b>本次限定区域</b>", _region_row(self, self.edit_ovr_region,
                                                        self.game, "本次限定区域"))
+            rows_added += 1
+        if "skip" in caps:
+            skip_row = QWidget()
+            skip_line = QHBoxLayout(skip_row)
+            skip_line.setContentsMargins(0, 0, 0, 0)
+            skip_line.setSpacing(6)
+            skip_line.addWidget(self.edit_ovr_skip, 1)
+            btn_pick_skip = QPushButton("拾取")
+            btn_pick_skip.setObjectName("Ghost")
+            btn_pick_skip.setCursor(Qt.PointingHandCursor)
+            btn_pick_skip.setToolTip(
+                "框一块**不要点**的区域。\n\n"
+                "扫描积木会在 region 里逐个点，但落在这些框里的字会被跳过——\n"
+                "比如服务器列表里的「已有角色」不该碰。\n\n"
+                "多次拾取会累加（用分号隔开）。")
+            btn_pick_skip.clicked.connect(self._pick_skip_region)
+            skip_line.addWidget(btn_pick_skip)
+            form.addRow("<b>跳过区块</b>", skip_row)
             rows_added += 1
         if "score_min" in caps:
             form.addRow("本次置信度", self.edit_ovr_score)
@@ -1772,6 +1800,25 @@ class FlowItemDialog(QDialog):
             stack.extend(getattr(step, "else_steps", []) or [])
         return False
 
+    def _pick_skip_region(self) -> None:
+        """框一块**不要点**的区域，追加到「跳过区块」里。
+
+        做一次性的临时行来借拾取动作：``_region_row`` 里那套
+        "挪开窗口 → 截图 → 拖框 → 写回" 已经调好了，没必要重写一遍。
+        """
+        from .picker import _alive, pick_region
+
+        holder = QLineEdit(self.edit_ovr_skip.text())
+        row = _region_row(self, holder, self.game, "跳过区块")
+        button = row.findChild(QPushButton)
+        if button is not None:
+            button.click()
+        new_text = holder.text().strip()
+        if not new_text:
+            return
+        current = self.edit_ovr_skip.text().strip()
+        self.edit_ovr_skip.setText(f"{current}; {new_text}" if current else new_text)
+
     def _pick_click_point(self) -> None:
         """拾取「本次点击坐标」：截图 → 点一下 → 填好 X / Y。
 
@@ -1981,6 +2028,18 @@ class FlowItemDialog(QDialog):
                 ovr["min_chars"] = int(min_chars)
             except ValueError:
                 pass
+        # 跳过区块：分号隔开的多个矩形
+        if "skip" in getattr(self, "_caps", {}):
+            raw_skip = self.edit_ovr_skip.text().strip()
+            if raw_skip:
+                rects = []
+                for part in raw_skip.replace("；", ";").split(";"):
+                    rect = _parse_rect(part.strip())
+                    if rect:
+                        rects.append(rect)
+                if rects:
+                    ovr["skip"] = rects
+
         # 上报阶段：**只有当这块积木真的支持 stage 时才写**。
         #
         # 不加这个判断的后果（线上 15:01 全挂）：任何积木打开对话框点保存，
