@@ -344,6 +344,39 @@ def _parse(payload):
     return out
 
 
+def list_texts(data: bytes, width: int, height: int,
+               region: Iterable[int] | None = None,
+               ocr=None) -> list[str]:
+    """列出画面某块区域里认出来的文字，按阅读顺序（上→下、左→右）。
+
+    给「轮完再点」的**拾取**用：作者框一下区域，直接从里面挑一个名字，
+    不用手打、也不会打错字。
+
+    识别不到（没配 OCR 地址 / 服务没起 / 图是空的）就返回空列表——
+    调用方据此退回手动输入，不报错。
+    """
+    png, _dx, _dy = crop_image_bytes(data, width, height, region)
+    if not png:
+        return []
+    if ocr is None:
+        ocr = _service_ocr()
+    if ocr is None:
+        return []
+    try:
+        blocks = ocr.recognize(png, width, height)
+    except Exception:  # noqa: BLE001 —— OCR 挂了就当没认出来
+        return []
+    seen: list[str] = []
+    ordered = sorted(
+        (b for b in blocks if getattr(b, "text", "").strip()),
+        key=lambda b: (getattr(b, "top", 0) // 20, getattr(b, "left", 0)))
+    for block in ordered:
+        text = str(getattr(block, "text", "")).strip()
+        if text and text not in seen:
+            seen.append(text)
+    return seen
+
+
 def _load_settings():
     """读 studio 当前工作区的 OCR 地址（读 data/studio.json 里的 settings）。"""
     import json

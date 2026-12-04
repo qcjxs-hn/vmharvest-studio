@@ -973,8 +973,10 @@ OVERRIDABLE_BY_ACTION: dict[str, set[str]] = {
     # 上报阶段：只能改阶段名。不看屏幕，也不等待。
     "report_stage": {"stage"},
     # 区域内逐个点：目标文字、区域、超时，外加**翻页方式**。
+    # after_text = 逐个点完之后再单独点这一项（可填 {{调度器字段}}），
+    # 典型用法是把目标项用 skip 框住，让它躲过逐个点、留到最后点。
     "scan_tap": {"text", "region", "score_min", "timeout", "after_wait",
-                 "duration_ms", "skip"},
+                 "duration_ms", "skip", "after_text"},
     "key": {"key", "after_wait"},
     # 往输入框里打什么。以前这两类动作在 studio 表里**整个缺失**，
     # 导致「本次要输入的内容」根本没有输入框——用户填验证码只能绕道

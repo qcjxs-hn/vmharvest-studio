@@ -240,3 +240,150 @@ def test_engine_skips_masked_blocks():
     assert out.ok
     assert "已有角色" not in session.clicked, session.clicked
     assert session.clicked == ["烽烟1区", "烽烟2区"]
+
+
+# --- 收尾再点一项（after_text）----------------------------------------
+#
+# 用户："区域内逐个点击，填加一步根据调度器或者填入点击"
+# 选的是"逐个点完之后再点指定项"。
+#
+# 实测动机：「天下无双」是每个区服下面都会出现的服务器名，
+# 逐个点时只要沾到它就算命中，真正想点的那个反而没点着。
+
+def _step_after(target: str, after: str, timeout: float = 5.0) -> Step:
+    return Step.parse({"name": "选服", "action": "scan_tap",
+                       "match": {"by": "ocr", "text": target,
+                                 "region": [200, 50, 1091, 200]},
+                       "after_text": after,
+                       "timeout": timeout, "after_wait": 0.01}, "t")
+
+
+def test_after_text_parsed():
+    step = _step_after("烽烟3区", "{{server}}")
+    assert step.after_text == "{{server}}"
+
+
+def test_without_after_text_unchanged():
+    """没配 after_text 时行为和以前完全一样，不能多点一下。"""
+    session = _FakeSession(SERVERS)
+    _run_scan_tap(_step("烽烟3区"), session, None, lambda _m: None)
+    assert session.clicked == ["烽烟1区", "烽烟2区", "烽烟3区"]
+
+
+def test_after_text_clicks_after_all_candidates():
+    """轮完所有候选都没命中 → 收尾点指定项。
+
+    真实用法：收尾那项要用「跳过区块」框住，否则它会被逐个点带走。
+    这里把「烽烟4区」框掉，验证它留到了最后。
+    """
+    session = _FakeSession(SERVERS)
+    logs: list[str] = []
+    step = Step.parse({"name": "选服", "action": "scan_tap",
+                       "match": {"by": "ocr", "text": "不存在的区",
+                                 "region": [200, 50, 1091, 200]},
+                       "after_text": "烽烟4区",
+                       "skip": [[660, 140, 900, 200]],
+                       "timeout": 2, "after_wait": 0.01}, "t")
+    out = _run_scan_tap(step, session, None, logs.append)
+    assert out.ok
+    assert session.clicked == ["烽烟1区", "烽烟2区", "烽烟3区", "烽烟4区"]
+    assert any("收尾点" in line for line in logs), logs
+
+
+def test_after_text_not_double_clicked():
+    """收尾项没被跳过 → 它已经被逐个点过了，不能再点第二次。
+
+    候选列表里第二次点同一个通常等于**取消选中**，比不点更糟。
+    """
+    session = _FakeSession(SERVERS)
+    out = _run_scan_tap(_step_after("不存在的区", "烽烟4区", timeout=2),
+                        session, None, lambda _m: None)
+    assert not out.ok
+    assert session.clicked.count("烽烟4区") == 1, session.clicked
+
+
+def test_after_text_skipped_when_target_hit_early():
+    """逐个点已经命中了，就不该再补刀——否则会把选中项点掉。"""
+    session = _FakeSession(SERVERS)
+    out = _run_scan_tap(_step_after("烽烟2区", "烽烟4区"), session, None,
+                        lambda _m: None)
+    assert out.ok
+    assert session.clicked == ["烽烟1区", "烽烟2区"]
+
+
+def test_after_text_not_found_still_fails_with_original_reason():
+    """收尾也点不到 → 不算成功，理由还是"逐个点没找到"。"""
+    session = _FakeSession(SERVERS)
+    out = _run_scan_tap(_step_after("不存在的区", "也不存在的项", timeout=2),
+                        session, None, lambda _m: None)
+    assert not out.ok
+    assert "没找到" in out.reason
+
+
+def test_after_text_ignores_skip():
+    """收尾项**不受**跳过区块限制——这正是它的用法。
+
+    skip 的语义是"逐个点时别碰这块"，收尾就是要趁它没被碰过时点它。
+    所以把目标框进 skip，收尾照样点得到。
+    """
+    session = _FakeSession(SERVERS)
+    step = Step.parse({"name": "选服", "action": "scan_tap",
+                       "match": {"by": "ocr", "text": "不存在的区",
+                                 "region": [200, 50, 1091, 200]},
+                       "after_text": "烽烟1区",
+                       "skip": [[400, 60, 700, 140]],
+                       "timeout": 2, "after_wait": 0.01}, "t")
+    out = _run_scan_tap(step, session, None, lambda _m: None)
+    assert out.ok
+    # 其余项照常逐个点，被 skip 的「烽烟1区」留到收尾才点
+    assert session.clicked == ["烽烟2区", "烽烟3区", "烽烟4区", "烽烟1区"]
+    assert session.clicked[-1] == "烽烟1区", session.clicked
+
+
+def test_after_text_from_dynamic_field():
+    """调度器字段：占位符在采集端就被替换成真文字，引擎照常点。"""
+    session = _FakeSession(SERVERS)
+    step = Step.parse({"name": "选服", "action": "scan_tap",
+                       "match": {"by": "ocr", "text": "不存在的区",
+                                 "region": [200, 50, 1091, 200]},
+                       "after_text": "烽烟3区",          # 模拟 {{server}} 已替换
+                       "skip": [[200, 140, 450, 200]],
+                       "timeout": 2, "after_wait": 0.01}, "t")
+    out = _run_scan_tap(step, session, None, lambda _m: None)
+    assert out.ok
+    assert session.clicked[-1] == "烽烟3区"
+
+
+# --- after_text 的 studio 侧 ------------------------------------------
+def test_after_text_overridable_both_sides():
+    """两边表要都有——只加一边就是"界面上没输入框"那个老 bug。"""
+    from vmharvest.blocks import OVERRIDABLE as ENGINE
+
+    assert "after_text" in ENGINE["scan_tap"]
+    assert "after_text" in presets.OVERRIDABLE_BY_ACTION["scan_tap"]
+
+
+def test_dialog_after_text_roundtrip(app):
+    dialog = _dialog_with_skip(app, {"after_text": "天下无双"})
+    assert dialog.edit_ovr_after.text() == "天下无双"
+    assert dialog.overrides_patch()["after_text"] == "天下无双"
+
+
+def test_dialog_after_text_empty_not_written(app):
+    """留空就不写这一键，保持和积木默认一致。"""
+    dialog = _dialog_with_skip(app, {})
+    assert "after_text" not in dialog.overrides_patch()
+
+
+def test_override_reaches_engine_step():
+    """流程项上的 after_text 要真的落到引擎的 Step 上。"""
+    from vmharvest.blocks import BlockCall, BlockLibrary
+
+    library = BlockLibrary.parse({"b": {"name": "选区", "steps": [
+        {"name": "逐个点", "action": "scan_tap",
+         "match": {"by": "ocr", "text": "{{server}}",
+                   "region": [10, 10, 400, 400]}}]}}, "blocks")
+    call = BlockCall.parse({"block": "b", "overrides": {"after_text": "天下无双"}},
+                           "flow[0]")
+    steps = library.expand([call])
+    assert steps[0].after_text == "天下无双"

@@ -46,6 +46,7 @@ ROW_PARAM = {
     "裁切区域": "crop",
     "遮罩区域": "masks",
     "跳过区块": "skip",
+    "轮完再点": "after_text",
     "划屏时长": "duration_ms",
 }
 

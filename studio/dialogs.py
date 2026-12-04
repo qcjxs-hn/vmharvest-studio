@@ -1213,6 +1213,11 @@ class FlowItemDialog(QDialog):
         _raw_skip = ovr.get("skip")
         if isinstance(_raw_skip, list) and _raw_skip:
             self.edit_ovr_skip.setText("; ".join(_rect_text(r) for r in _raw_skip))
+        #: 「收尾再点一项」：逐个点完之后，再单独点这个字。
+        #: 也能填 {{server}} 这种调度器占位符——运行时由采集端替换。
+        self.edit_ovr_after = QLineEdit(str(ovr.get("after_text") or ""))
+        self.edit_ovr_after.setPlaceholderText(
+            "留空 = 不点；可填 {{server}} 这类调度器字段")
         self.box_ovr_stage = SafeComboBox()
         self.box_ovr_stage.setEditable(True)
         for _label, _value in STAGE_CHOICES:
@@ -1471,6 +1476,26 @@ class FlowItemDialog(QDialog):
             btn_pick_skip.clicked.connect(self._pick_skip_region)
             skip_line.addWidget(btn_pick_skip)
             form.addRow("<b>跳过区块</b>", skip_row)
+            rows_added += 1
+        if "after_text" in caps:
+            after_row = QWidget()
+            after_line = QHBoxLayout(after_row)
+            after_line.setContentsMargins(0, 0, 0, 0)
+            after_line.setSpacing(6)
+            after_line.addWidget(self.edit_ovr_after, 1)
+            btn_pick_after = QPushButton("拾取")
+            btn_pick_after.setObjectName("Ghost")
+            btn_pick_after.setCursor(Qt.PointingHandCursor)
+            btn_pick_after.setToolTip(
+                "框一项「轮完之后再点它」的文字。\n\n"
+                "典型用法：目标项在列表里每个选项下面都会出现（比如每个\n"
+                "区服下面都有「天下无双」），逐个点的时候一点到它就停了。\n"
+                "把目标项用「跳过区块」框住、再在这里选它，它就会躲过逐个点，\n"
+                "留到最后单独点。\n\n"
+                "也可以直接手打文字，或填 {{server}} 这类调度器字段。")
+            btn_pick_after.clicked.connect(self._pick_after_text)
+            after_line.addWidget(btn_pick_after)
+            form.addRow("<b>轮完再点</b>", after_row)
             rows_added += 1
         if "score_min" in caps:
             form.addRow("本次置信度", self.edit_ovr_score)
@@ -1819,6 +1844,71 @@ class FlowItemDialog(QDialog):
         current = self.edit_ovr_skip.text().strip()
         self.edit_ovr_skip.setText(f"{current}; {new_text}" if current else new_text)
 
+    def _pick_after_text(self) -> None:
+        """拾取「轮完再点」那一项：框一块区域 → 认出里面的字 → 挑一个。
+
+        为什么值得多做这一步：这一项在真实游戏里往往是「天下无双」这种
+        每行都出现的名字，手打容易打错一个字就整步废掉。框一下直接从识别
+        结果里挑，选出来的字符串和 OCR 看到的一字不差。
+
+        认不出（没配 OCR 地址、服务没起）就什么都不改，让用户继续手打——
+        拾取失败不该把已经填好的内容清掉。
+        """
+        from .picker import _alive, pick_region_at_window_size
+
+        top = self.window()
+        original_pos = None
+        size: tuple[int, int] = ()
+        rect = None
+        data: bytes | None = None
+        try:
+            if top is not None and _alive(top):
+                original_pos = top.pos()
+            rect, size = pick_region_at_window_size(
+                self.game.width, self.game.height, hide_widget=top,
+                window_title=self.game.name)
+            if rect is not None and size and len(size) == 2:
+                # 拾取时已经截过图，但 pick_region 只把区域带回来，没带像素，
+                # 这里按同一个窗口再抓一次——窗口还在，代价就是一次 BitBlt。
+                # 要的是 **BGRA 原始字节**（OCR 那条链路吃的就是这个），
+                # 不是 Capture 里的 QImage。
+                from .picker import find_game_window, grab_client_bytes, window_client_rect
+
+                hwnd = find_game_window(self.game.name,
+                                        expected_size=(size[0], size[1]))
+                if hwnd:
+                    grabbed = grab_client_bytes(hwnd)
+                    if grabbed is not None:
+                        data = grabbed[0]
+                        # 用实际抓到的尺寸，别用框选时那个（窗口可能刚变过）
+                        size = (window_client_rect(hwnd) or (0, 0, size[0], size[1]))[2:]
+        finally:
+            if top is not None and original_pos is not None and _alive(top):
+                top.move(original_pos)
+
+        if rect is None or data is None:
+            return
+
+        from .ocr_probe import list_texts
+
+        texts = list_texts(data, size[0], size[1], region=rect)
+        if not texts:
+            from PySide6.QtWidgets import QMessageBox
+
+            QMessageBox.information(
+                self, "没认出文字",
+                "这块区域里没识别出文字。\n\n"
+                "检查「发布」页里的 OCR 服务地址是否填了、服务是否启动；"
+                "也可以直接手动输入。")
+            return
+
+        from PySide6.QtWidgets import QInputDialog
+
+        choice, ok = QInputDialog.getItem(
+            self, "挑一项", "轮完之后再点哪一项：", texts, 0, False)
+        if ok and choice:
+            self.edit_ovr_after.setText(choice)
+
     def _pick_click_point(self) -> None:
         """拾取「本次点击坐标」：截图 → 点一下 → 填好 X / Y。
 
@@ -2039,6 +2129,11 @@ class FlowItemDialog(QDialog):
                         rects.append(rect)
                 if rects:
                     ovr["skip"] = rects
+        # 轮完再点：空串表示不点，就不写这一键（保持和积木默认一致）
+        if "after_text" in getattr(self, "_caps", {}):
+            after = self.edit_ovr_after.text().strip()
+            if after:
+                ovr["after_text"] = after
 
         # 上报阶段：**只有当这块积木真的支持 stage 时才写**。
         #
