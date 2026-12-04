@@ -657,6 +657,37 @@ class GamePage(QWidget):
         timeout_row.addStretch(1)
         launch.add_layout(timeout_row)
 
+        launch.add(Separator())
+
+        # --- HID 输入（写进 launch.hid）----------------------------------
+        #
+        # 走自签名虚拟 HID 驱动发键鼠，绕开 SendInput/PostMessage：
+        # 不抢焦点、物理光标不动，游戏看到的是真设备。
+        #
+        # 放 launch 里而不是 input 里（exe 定的）：HID 是**启动/部署**层面
+        # 的东西——驱动得先装好、每个窗口要绑哪一路光标，都是机器属性，
+        # 跟"这次采集怎么点"不是一回事。
+        self.cbo_hid_mode = SafeComboBox()
+        for value in LaunchSetting.HID_MODES:
+            self.cbo_hid_mode.addItem(LaunchSetting.HID_LABELS[value], value)
+        self.cbo_hid_mode.setToolTip(
+            "走虚拟 HID 驱动发键鼠，不抢窗口焦点、物理光标不动。\n\n"
+            "不用：照旧 SendInput/PostMessage，多个任务排队用一个光标。\n"
+            "多光标并行：多开时每个游戏窗口各用一个 HID 光标，互不抢。\n\n"
+            "前提：目标机器要装好 VirtualHid 驱动（管理员 + 测试签名）。")
+        self.cbo_hid_mode.currentIndexChanged.connect(self._on_hid_mode_changed)
+        hid_row = QHBoxLayout()
+        hid_row.setSpacing(8)
+        cap_hid = QLabel("HID 输入")
+        cap_hid.setObjectName("Muted")
+        hid_row.addWidget(cap_hid)
+        hid_row.addWidget(self.cbo_hid_mode, 1)
+        launch.add_layout(hid_row)
+
+        self.hid_hint = _hint_label("")
+        self.hid_hint.setVisible(False)
+        launch.add(self.hid_hint)
+
         self.chk_click_launcher = QCheckBox("走启动器时点按钮")
         self.chk_click_launcher.setToolTip(
             "少数启动器自己会进游戏，那就关掉这个。\n"
@@ -1343,14 +1374,34 @@ class GamePage(QWidget):
             self.chk_check.setChecked(launch.check_after_click)
             index = self.cbo_click_mode.findData(launch.click_mode)
             self.cbo_click_mode.setCurrentIndex(max(0, index))
+            _hi = self.cbo_hid_mode.findData(launch.hid_mode)
+            self.cbo_hid_mode.setCurrentIndex(max(0, _hi))
             self.f_window_title.setText(launch.window_title)
         finally:
             self._loading = False
         self._sync_click_mode()
         self._sync_window_size()
+        self._sync_hid_hint()
         self._rebuild_slots()
         self._refresh_launch_hint()
         self._refresh_window_title_hint()
+
+    def _on_hid_mode_changed(self, _index: int) -> None:
+        self._apply_launch()
+
+    def _sync_hid_hint(self) -> None:
+        """HID 选了「多光标并行」时说清楚它靠什么、需要什么。"""
+        mode = self.cbo_hid_mode.currentData() or "off"
+        if mode == "parallel":
+            self.hid_hint.setText(
+                "多光标并行：多开时每个游戏窗口各用一个 HID 光标，互不抢。"
+                "具体绑哪一路由采集端按设备序号自动分配，这里不用选。\n"
+                "前提：目标机器上要装好 VirtualHid 驱动——studio 只把这个开关写进 "
+                "launch.json，不替你装驱动。")
+            self.hid_hint.setVisible(True)
+        else:
+            self.hid_hint.setVisible(False)
+            self.hid_hint.setText("")
 
     def _sync_click_mode(self) -> None:
         """不点启动器按钮时，选点法没意义，置灰但保留值。"""
@@ -1575,7 +1626,9 @@ class GamePage(QWidget):
         launch.launch_timeout_s = float(self.spin_timeout.value())
         launch.prefer_launcher = self.chk_prefer_launcher.isChecked()
         launch.window_size = self._window_size_value()
+        launch.hid_mode = self.cbo_hid_mode.currentData() or "off"
         self._sync_click_mode()
+        self._sync_hid_hint()
         game.updated = now_iso()
         self._refresh_launch_hint()
         self.changed.emit()

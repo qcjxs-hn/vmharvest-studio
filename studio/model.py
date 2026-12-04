@@ -1137,8 +1137,6 @@ class InputSetting:
     lock_cursor: bool = False
     #: Android 端的注入方式（见 AndroidInputSetting）。None = 不写给 app。
     android: "AndroidInputSetting | None" = None
-    #: Windows HID 输入（见 HidInputSetting）。None = 不写，采集端照旧用 SendInput/PostMessage。
-    hid: "HidInputSetting | None" = None
 
     MODES = ("auto", "send", "post")
     LABELS = {
@@ -1164,10 +1162,6 @@ class InputSetting:
             extra = self.android.as_dict()
             if extra:
                 data["android"] = extra
-        if self.hid is not None:
-            extra = self.hid.as_dict()
-            if extra:
-                data["hid"] = extra
         return data
 
     @classmethod
@@ -1182,8 +1176,6 @@ class InputSetting:
             lock_cursor=bool(raw.get("lock_cursor", False)),
             android=(AndroidInputSetting.from_dict(android)
                      if isinstance(android, dict) else None),
-            hid=(HidInputSetting.from_dict(raw.get("hid"))
-                 if isinstance(raw.get("hid"), dict) else None),
         )
 
     def label(self) -> str:
@@ -1254,48 +1246,6 @@ class AndroidInputSetting:
 
     def label(self) -> str:
         return self.LABELS.get(self.mode, self.mode)
-
-
-@dataclass
-class HidInputSetting:
-    """**Windows HID 输入**，写进 ``input.hid`` 段。
-
-    exe 通过自签名虚拟 HID 驱动（Virtual HID Framework）发键鼠事件，
-    **绕开 SendInput/PostMessage**：
-    * 不抢焦点、不动物理光标；
-    * 游戏看到的是"真键盘/真鼠标"，而不是合成消息。
-
-    协议（``HID/README.md`` §控制接口）：
-
-    * 设备接口类 GUID ``{AD63F0AF-8B92-47BD-BDB2-64C9F6B812A0}``
-    * ``DeviceIoControl`` IOCTL ``0x0022A000``（METHOD_BUFFERED）
-    * 键盘报告 ``03 modifiers 00 key1..key6``（9 字节）
-    * 鼠标报告 ``04 buttons dx dy wheel``（5 字节）
-
-    **studio 只负责把"用不用 HID"写进脚本**，不碰驱动安装：
-    驱动要管理员身份装、要开测试签名、要重启，属于部署环节，
-    不该塞进一次"推送配置"里。exe 自己检测驱动在不在、在不在用。
-
-    形状::
-
-        "input": {"mode": "auto", "hid": {"enabled": true}}
-
-    默认不写：老脚本一个字节不变，采集端继续用 SendInput/PostMessage。
-    """
-
-    enabled: bool = False
-
-    def as_dict(self) -> dict[str, Any]:
-        """关着就不写——老脚本要保持"没有这个段"。"""
-        return {"enabled": True} if self.enabled else {}
-
-    @classmethod
-    def from_dict(cls, raw: Any) -> "HidInputSetting":
-        raw = raw if isinstance(raw, dict) else {}
-        return cls(enabled=bool(raw.get("enabled", False)))
-
-    def label(self) -> str:
-        return "HID 虚拟键鼠（不抢焦点、游戏识别为真设备）" if self.enabled else "不用 HID"
 
 
 #: 突发失败规则能认的「什么情况」
