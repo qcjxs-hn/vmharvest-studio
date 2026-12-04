@@ -1137,6 +1137,8 @@ class InputSetting:
     lock_cursor: bool = False
     #: Android 端的注入方式（见 AndroidInputSetting）。None = 不写给 app。
     android: "AndroidInputSetting | None" = None
+    #: Windows HID 输入（见 HidInputSetting）。None = 不写，采集端照旧用 SendInput/PostMessage。
+    hid: "HidInputSetting | None" = None
 
     MODES = ("auto", "send", "post")
     LABELS = {
@@ -1162,6 +1164,10 @@ class InputSetting:
             extra = self.android.as_dict()
             if extra:
                 data["android"] = extra
+        if self.hid is not None:
+            extra = self.hid.as_dict()
+            if extra:
+                data["hid"] = extra
         return data
 
     @classmethod
@@ -1176,6 +1182,8 @@ class InputSetting:
             lock_cursor=bool(raw.get("lock_cursor", False)),
             android=(AndroidInputSetting.from_dict(android)
                      if isinstance(android, dict) else None),
+            hid=(HidInputSetting.from_dict(raw.get("hid"))
+                 if isinstance(raw.get("hid"), dict) else None),
         )
 
     def label(self) -> str:
@@ -1246,6 +1254,48 @@ class AndroidInputSetting:
 
     def label(self) -> str:
         return self.LABELS.get(self.mode, self.mode)
+
+
+@dataclass
+class HidInputSetting:
+    """**Windows HID 输入**，写进 ``input.hid`` 段。
+
+    exe 通过自签名虚拟 HID 驱动（Virtual HID Framework）发键鼠事件，
+    **绕开 SendInput/PostMessage**：
+    * 不抢焦点、不动物理光标；
+    * 游戏看到的是"真键盘/真鼠标"，而不是合成消息。
+
+    协议（``HID/README.md`` §控制接口）：
+
+    * 设备接口类 GUID ``{AD63F0AF-8B92-47BD-BDB2-64C9F6B812A0}``
+    * ``DeviceIoControl`` IOCTL ``0x0022A000``（METHOD_BUFFERED）
+    * 键盘报告 ``03 modifiers 00 key1..key6``（9 字节）
+    * 鼠标报告 ``04 buttons dx dy wheel``（5 字节）
+
+    **studio 只负责把"用不用 HID"写进脚本**，不碰驱动安装：
+    驱动要管理员身份装、要开测试签名、要重启，属于部署环节，
+    不该塞进一次"推送配置"里。exe 自己检测驱动在不在、在不在用。
+
+    形状::
+
+        "input": {"mode": "auto", "hid": {"enabled": true}}
+
+    默认不写：老脚本一个字节不变，采集端继续用 SendInput/PostMessage。
+    """
+
+    enabled: bool = False
+
+    def as_dict(self) -> dict[str, Any]:
+        """关着就不写——老脚本要保持"没有这个段"。"""
+        return {"enabled": True} if self.enabled else {}
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> "HidInputSetting":
+        raw = raw if isinstance(raw, dict) else {}
+        return cls(enabled=bool(raw.get("enabled", False)))
+
+    def label(self) -> str:
+        return "HID 虚拟键鼠（不抢焦点、游戏识别为真设备）" if self.enabled else "不用 HID"
 
 
 #: 突发失败规则能认的「什么情况」
@@ -1493,6 +1543,30 @@ class LaunchSetting:
     #: 也不需要引擎认。
     window_title: str = ""
 
+    #: 多光标（双 HID）怎么用：``off`` / ``parallel``。
+    #:
+    #: 推的是**机制**，不是具体设备：HID 接口路径带本机 VID/PID/序列号，
+    #: 换台机器就不一样，studio 无从知道。真正绑哪一路由采集端界面选，
+    #: 这里只告诉它"这个游戏的窗口任务可以各用各的光标并行跑"。
+    #:
+    #: ``parallel`` 时采集端会把本机枚举到的 VirtualHid 实例**按设备序号
+    #: 轮流分配**（第 1 台拿第 1 路、第 2 台拿第 2 路），而不是各自去点界面上
+    #: 那一个——否则两台都选了同一路，物理上还是同一个光标，照样抢。
+    hid_mode: str = "off"
+
+    #: ``hid_mode=parallel`` 时，排第 i 的设备用第几路光标（0 起）。
+    #:
+    #: 留 ``None`` = 按设备序号自动（第 1 台 → 0、第 2 台 → 1…）。
+    #: 显式填同一个值给多台设备会被采集端拒绝——那等于让它们抢同一个光标。
+    hid_cursor_index: int | None = None
+
+    #: 多光标可选的模式
+    HID_MODES = ("off", "parallel")
+    HID_LABELS = {
+        "off": "不用（走真鼠标，多任务排队）",
+        "parallel": "多光标并行（每台设备一个 HID 光标）",
+    }
+
     #: 点启动按钮能用的方式（跟 InputSetting.MODES 同名，语义一致）
     CLICK_MODES = ("auto", "send", "post")
     CLICK_LABELS = {
@@ -1526,6 +1600,12 @@ class LaunchSetting:
         if self.window_size is not None:
             data["window_size"] = [int(self.window_size[0]),
                                    int(self.window_size[1])]
+        # 多光标：off 是默认，不写——保持老脚本"没有这个键"的语义
+        if self.hid_mode != "off":
+            hid: dict[str, Any] = {"mode": self.hid_mode}
+            if self.hid_cursor_index is not None:
+                hid["cursor_index"] = int(self.hid_cursor_index)
+            data["hid"] = hid
         # window_title 是 studio 自己找窗口用的，**故意不写进 launch.json**
         # （见 Game.launch 字段说明与 Game.window_hint）。它由 Game.as_dict 单独存。
         return data
@@ -1552,6 +1632,10 @@ class LaunchSetting:
         mode = str(raw.get("click_mode") or "").strip().lower()
         if mode not in cls.CLICK_MODES:
             mode = "auto"
+        hid = raw.get("hid") if isinstance(raw.get("hid"), dict) else {}
+        hid_mode = str(hid.get("mode") or "").strip().lower()
+        if hid_mode not in cls.HID_MODES:
+            hid_mode = "off"
         return cls(
             slots=[str(s).strip() for s in (slots or []) if str(s).strip()],
             click_mode=mode,
@@ -1561,7 +1645,20 @@ class LaunchSetting:
             prefer_launcher=bool(raw.get("prefer_launcher", True)),
             window_size=cls.parse_size(raw.get("window_size")),
             window_title=str(raw.get("window_title") or "").strip(),
+            hid_mode=hid_mode,
+            hid_cursor_index=cls.parse_cursor_index(hid.get("cursor_index")),
         )
+
+    @classmethod
+    def parse_cursor_index(cls, raw: Any) -> int | None:
+        """解析"用第几路光标"。非法值当没填（交给采集端按序号自动）。"""
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return None
+        return value if value >= 0 else None
 
     @classmethod
     def parse_size(cls, raw: Any) -> tuple[int, int] | None:

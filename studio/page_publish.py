@@ -23,7 +23,8 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QScrollArea, QSizePolicy, QSpinBox, QVBoxLayout, QWidget)
 
 from . import publish as pub
-from .model import (AndroidInputSetting, Game, InputSetting, Issue, ModelSetting,
+from .model import (AndroidInputSetting, Game, HidInputSetting, InputSetting,
+                    Issue, ModelSetting,
                     OcrSetting, SpeedSetting, Target,
                     Workspace, new_id)
 from urllib.parse import urlsplit
@@ -578,6 +579,27 @@ class PublishPage(QWidget):
         self.android_input_hint.setWordWrap(True)
         self.input_card.add(self.android_input_hint)
 
+        # --- Windows HID 输入（写进 input.hid）---------------------------
+        #
+        # 和上面两个是**三套东西**：
+        #   mode    = SendInput 还是 PostMessage
+        #   android = app 用 input/sendevent/uinput
+        #   hid     = exe 走虚拟 HID 驱动（绕开前两者，不抢焦点）
+        # 分开放，各自只管自己那一段。
+        self.chk_hid = QCheckBox("用 HID 虚拟键鼠（不抢焦点、游戏识别为真设备）")
+        self.chk_hid.setToolTip(
+            "通过自签名虚拟 HID 驱动发键鼠事件，不走 SendInput/PostMessage。\n\n"
+            "好处：不抢窗口焦点、物理光标不动，游戏看到的是真设备。\n"
+            "前提：目标机器要装好 VirtualHid 驱动（管理员 + 测试签名），\n"
+            "studio 只把这个开关写进脚本，不替你装驱动。")
+        self.chk_hid.toggled.connect(self._on_hid_toggled)
+        self.input_card.add(self.chk_hid)
+
+        self.hid_hint = QLabel("")
+        self.hid_hint.setObjectName("Dim")
+        self.hid_hint.setWordWrap(True)
+        self.input_card.add(self.hid_hint)
+
         self.input_hint = QLabel("")
         self.input_hint.setObjectName("Dim")
         self.input_hint.setWordWrap(True)
@@ -1016,6 +1038,20 @@ class PublishPage(QWidget):
             + ("\n锁鼠标：采集期间光标被限制在游戏窗口内，结束自动解锁。"
                if setting.lock_cursor else ""))
 
+        # HID 只有 Windows 目标有；app 那边没有这个概念
+        _hid_visible = target is not None and target.kind in ("desktop", "version_server")
+        self.chk_hid.setVisible(_hid_visible)
+        self.hid_hint.setVisible(_hid_visible)
+        if _hid_visible:
+            hid = setting.hid or HidInputSetting()
+            self.chk_hid.blockSignals(True)
+            self.chk_hid.setChecked(bool(hid.enabled))
+            self.chk_hid.blockSignals(False)
+            self.hid_hint.setText(
+                "已开启：推送后 exe 会走虚拟 HID 驱动发键鼠。"
+                "目标机器上要先装好 VirtualHid 驱动，否则 exe 会报找不到设备。"
+                if hid.enabled else "")
+
         android = setting.android or AndroidInputSetting()
         _ai = self.android_input_mode
         _ai.blockSignals(True)
@@ -1060,6 +1096,21 @@ class PublishPage(QWidget):
     # ------------------------------------------------------------------
     # 图像模型（GEES）：和 OCR 一个套路
     # ------------------------------------------------------------------
+    def _on_hid_toggled(self, checked: bool) -> None:
+        if self.game is None:
+            return
+        setting = self.game.input_mode or InputSetting()
+        setting.hid = HidInputSetting(bool(checked))
+        self.game.input_mode = setting
+        self.changed.emit()
+        self.hid_hint.setText(
+            "已开启：推送后 exe 会走虚拟 HID 驱动发键鼠。"
+            "目标机器上要先装好 VirtualHid 驱动，否则 exe 会报找不到设备。"
+            if checked else "")
+        self.notify.emit(
+            "HID 输入已开启，推送后生效" if checked else "HID 输入已关闭，推送后生效",
+            "ok")
+
     def _refresh_cv_card(self) -> None:
         """只有 app / desktop 目标才显示（它们会读 flow.json 的 cv 段）。"""
         target = self.current_target
