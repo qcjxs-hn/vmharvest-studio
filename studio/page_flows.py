@@ -9,20 +9,20 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
                                QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
                                QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
-                               QSplitter, QStackedWidget, QVBoxLayout, QWidget)
+                               QSlider, QSpinBox, QSplitter, QStackedWidget, QVBoxLayout, QWidget)
 
 from . import themes
 from .flowcanvas import BlockLibrary, FlowCanvas, FlowTabs
 from .flowgraph import FlowGraphView
-from .model import Flow, Game, Match, new_id, slugify, unique_key
+from .model import Flow, Game, InputSetting, Match, new_id, slugify, unique_key
 from .themes import KIND_COLORS
 from .widgets import (Card, clear_layout, EmptyState, hbox, PageHeader, Pill,
-                      SafeComboBox, Separator)
+                      SafeComboBox, Separator, ToggleSwitch)
 
 def _python_preview(source: str) -> str:
     try:
@@ -98,6 +98,44 @@ class FlowPage(QWidget):
         self.header.add(self.btn_import_python)
         self.header.add(self.btn_new_flow)
         outer.addWidget(self.header)
+
+        pace_row = QHBoxLayout()
+        pace_label = QLabel("拟人操作节奏")
+        self.pace_slider = QSlider(Qt.Horizontal)
+        self.pace_slider.setObjectName("InputPace")
+        self.pace_slider.setRange(0, 20)
+        self.pace_slider.setPageStep(5)
+        self.pace_slider.setTracking(False)
+        self.pace_slider.setFixedWidth(210)
+        self.pace_slider.setAccessibleName("当前游戏的拟人操作节奏")
+        self.pace_slider.setToolTip("拖到最左端关闭。向右拖动，连续点击、按键和滑动之间的停顿更长。")
+        pace_label.setBuddy(self.pace_slider)
+        self.pace_value = QLabel("关闭")
+        self.pace_value.setObjectName("Muted")
+        self.pace_slider.sliderMoved.connect(lambda level: self.pace_value.setText(self._pace_text(level)))
+        self.pace_slider.valueChanged.connect(self._change_pace)
+        for widget in (pace_label, self.pace_slider, self.pace_value):
+            pace_row.addWidget(widget)
+        pace_row.addStretch()
+        outer.addLayout(pace_row)
+
+        switches = QHBoxLayout()
+        self.input_switches = {}
+        for field, title, hint in (
+            ("natural_click", "自然点击和按键", "识别到目标框时在框内落点。PC 普通窗口先移动鼠标，手机直接点按。"),
+            ("adaptive_scroll", "自适应滚动", "滚动连拍依据物品颜色和滚动方向调整距离，列表稳定后再采集。"),
+            ("confirm_screen", "操作后确认画面", "使用积木的预期画面或按键停止条件确认结果，再决定是否重试。"),
+        ):
+            switch = ToggleSwitch(title)
+            switch.setToolTip(hint)
+            switch.toggled.connect(lambda checked, key=field: self._change_input_switch(key, checked))
+            self.input_switches[field] = switch
+            switches.addWidget(switch)
+        self.input_parameters = QPushButton("操作参数…")
+        self.input_parameters.clicked.connect(self._edit_input_parameters)
+        switches.addWidget(self.input_parameters)
+        switches.addStretch()
+        outer.addLayout(switches)
 
         self.tabs = FlowTabs()
         self.tabs.flowChanged.connect(self._switch_flow)
@@ -296,9 +334,64 @@ class FlowPage(QWidget):
         self._render_right()
 
     # ------------------------------------------------------------------
+    @staticmethod
+    def _pace_text(level: int) -> str:
+        return f"最短间隔 {level / 10:g} 秒 · 当前游戏" if level else "关闭"
+
+    def _change_pace(self, level: int) -> None:
+        if self.game is None:
+            return
+        setting = self.game.input_mode or InputSetting()
+        setting.pace_level = level
+        self.game.input_mode = setting
+        self.pace_value.setText(self._pace_text(level))
+        self.flowChanged.emit()
+
+    def _edit_input_parameters(self) -> None:
+        if self.game is None:
+            return
+        setting = self.game.input_mode or InputSetting()
+        dialog = QDialog(self)
+        dialog.setWindowTitle("当前游戏的操作参数")
+        layout = QFormLayout(dialog)
+        fields = {}
+        for key, label, low, high, _ in setting.TUNING:
+            spin = QSpinBox()
+            spin.setRange(low, high)
+            spin.setValue(getattr(setting, key))
+            layout.addRow(label, spin)
+            fields[key] = spin
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addRow(buttons)
+        if dialog.exec() == QDialog.Accepted:
+            for key, spin in fields.items():
+                setattr(setting, key, spin.value())
+            self.game.input_mode = setting
+            self.flowChanged.emit()
+
+    def _change_input_switch(self, field: str, checked: bool) -> None:
+        if self.game is None:
+            return
+        setting = self.game.input_mode or InputSetting()
+        setattr(setting, field, checked)
+        self.game.input_mode = setting
+        self.flowChanged.emit()
+
     def bind(self, game: Game | None) -> None:
         self.game = game
         enabled = game is not None
+        level = game.input_mode.pace_level if game and game.input_mode else 0
+        with QSignalBlocker(self.pace_slider):
+            self.pace_slider.setValue(level)
+        self.pace_slider.setEnabled(enabled)
+        self.input_parameters.setEnabled(enabled)
+        for field, switch in self.input_switches.items():
+            with QSignalBlocker(switch):
+                switch.setChecked(bool(game and game.input_mode and getattr(game.input_mode, field)))
+            switch.setEnabled(enabled)
+        self.pace_value.setText(self._pace_text(level))
         for widget in (self.btn_new_flow, self.btn_new_python, self.btn_import_python,
                        self.btn_dup, self.btn_clear):
             widget.setEnabled(enabled)
@@ -779,10 +872,6 @@ class FlowPage(QWidget):
         这里转交给画布的同名处理器，保证两边行为一致。
         """
         self.canvas._on_edit_request(item_id)
-        # 编辑对话框可能改了 label / 停用状态，图上的节点要重画；
-        # 用 _on_graph_changed 而不是 _refresh_canvas——后者会 bind()，
-        # 把用户在图里的选中和摆位清掉。
-        self._on_graph_changed()
 
     def _insert_block_at(self, where: dict) -> None:
         """图视图里双击空白 / 右键插入 → 挑一块积木放到那个位置。"""

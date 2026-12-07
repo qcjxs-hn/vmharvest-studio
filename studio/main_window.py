@@ -22,6 +22,7 @@ from .page_games import GamePage
 from .page_keys import KeysPage
 from .page_overview import OverviewPage
 from .page_publish import PublishPage
+from .page_ocr_results import OcrResultsPage
 from .page_settings import SettingsPage
 from .page_help import HelpPage
 from .themes import app_icon, icon
@@ -33,6 +34,7 @@ NAV = [
     ("keys", "按键映射", "keyboard"),
     ("flows", "流程编排", "flow"),
     ("publish", "发布推送", "rocket"),
+    ("result_ocr", "OCR 识别返回", "keyboard"),
     ("settings", "设置", "settings"),
     ("help", "功能说明", "help"),
 ]
@@ -177,10 +179,12 @@ class MainWindow(QMainWindow):
         self.keys_page = KeysPage()
         self.flows_page = FlowPage()
         self.publish_page = PublishPage()
+        self.ocr_results = OcrResultsPage()
+        self.ocr_results.changed.connect(self._mark_dirty)
         self.settings_page = SettingsPage()
         self.help_page = HelpPage()
         for page in (self.overview, self.games_page, self.keys_page,
-                     self.flows_page, self.publish_page, self.settings_page,
+                     self.flows_page, self.publish_page, self.ocr_results, self.settings_page,
                      self.help_page):
             self.stack.addWidget(page)
         right_layout.addWidget(self.stack, 1)
@@ -282,6 +286,7 @@ class MainWindow(QMainWindow):
         self.games_page.bind(self.ws.games)
         if game is not None:
             self.games_page.select(game.id)
+        self.ocr_results.bind(game)
         self.keys_page.bind(game)
         self.flows_page.bind(game)
         self.publish_page.bind(self.ws, game)
@@ -298,6 +303,8 @@ class MainWindow(QMainWindow):
         if key == "overview":
             game = self._current_game()
             self.overview.bind(self.ws, game)
+        if key == "result_ocr":
+            self.ocr_results.bind(self._current_game())
         if key == "help":
             self.help_page.reset()
 
@@ -325,6 +332,7 @@ class MainWindow(QMainWindow):
         # 索引会错位，id 不会）
         if game is not None:
             self.ws.active_game = game.id
+        self.ocr_results.bind(game)
         self.keys_page.bind(game)
         self.flows_page.bind(game)
         self.publish_page.bind(self.ws, game)
@@ -362,6 +370,7 @@ class MainWindow(QMainWindow):
 
     def _game_changed(self) -> None:
         game = self._current_game()
+        self.ocr_results.bind(game)
         self.keys_page.bind(game)
         self.flows_page.bind(game)
         self.publish_page.bind(self.ws, game)
@@ -376,8 +385,8 @@ class MainWindow(QMainWindow):
         self._mark_dirty()
 
     def _flow_changed(self) -> None:
-        game = self._current_game()
-        self.overview.bind(self.ws, game)
+        if self.current_page == "overview":
+            self.overview.bind(self.ws, self._current_game())
         self.publish_page.refresh_validation()
         self._mark_dirty()
 
@@ -437,24 +446,26 @@ class MainWindow(QMainWindow):
         if self.ws.path is not None:
             self.save_workspace(quiet=True)
 
-    def save_workspace(self, as_new: bool = False, quiet: bool = False) -> None:
+    def save_workspace(self, as_new: bool = False, quiet: bool = False) -> bool:
         target = self.ws.path
         if as_new or target is None:
             suggestion = str(target) if target else str(Path.cwd() / "workspaces" / "studio.json")
             path, _ = QFileDialog.getSaveFileName(self, "保存工作区", suggestion, "JSON (*.json)")
             if not path:
-                return
+                return False
             target = Path(path)
         try:
             self.ws.save(target)
         except Exception as error:  # noqa: BLE001
             QMessageBox.warning(self, "保存失败", str(error))
-            return
+            return False
         self._set_dirty(False)
         self.settings_page.bind(self.ws)
         self.setWindowTitle(f"vmharvest-studio — {target.name}")
         if not quiet:
             self.notify(f"已保存到 {target.name}", "ok")
+        self._save_timer.stop()
+        return True
 
     # ------------------------------------------------------------------
     def edit_block(self, block_key: str) -> None:
@@ -697,24 +708,16 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         # 先问「要不要保存」，用户可能点取消——那就不该停服务。
-        if self.dirty and self.ws.path is not None:
+        if self.dirty:
+            prompt = ("有未保存的改动，保存后退出？" if self.ws.path else
+                      "工作区还没有保存到文件，现在保存吗？")
             answer = QMessageBox.question(
-                self, "还没保存", "有未保存的改动，保存后退出？",
+                self, "还没保存", prompt,
                 QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)
-            if answer == QMessageBox.Cancel:
+            if answer == QMessageBox.Cancel or (
+                    answer == QMessageBox.Save and not self.save_workspace(quiet=True)):
                 event.ignore()
                 return
-            if answer == QMessageBox.Save:
-                self.save_workspace(quiet=True)
-        elif self.dirty and self.ws.path is None:
-            answer = QMessageBox.question(
-                self, "还没保存", "工作区还没有保存到文件，现在保存吗？",
-                QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)
-            if answer == QMessageBox.Cancel:
-                event.ignore()
-                return
-            if answer == QMessageBox.Save:
-                self.save_workspace(quiet=True)
         # 确定要退出了才停后台：发布服务、设备轮询都跟着本进程走，
         # 关掉软件就一起关，不留孤儿进程占着 19010。
         self.overview.shutdown()

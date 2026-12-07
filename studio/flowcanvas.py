@@ -757,10 +757,13 @@ class FlowCanvas(QWidget):
         from .dialogs import FlowItemDialog
 
         dialog = FlowItemDialog(self.game, item, self, flow=self.flow)
-        if dialog.exec() != dialog.DialogCode.Accepted:
-            return
-        patch = dialog.result_patch()
-        for key in ("label", "file", "after_wait", "on_missing", "crop", "masks",
+        try:
+            if dialog.exec() != dialog.DialogCode.Accepted:
+                return
+            patch = dialog.result_patch()
+        finally:
+            dialog.deleteLater()
+        for key in ("label", "file", "after_wait", "on_missing", "crop", "masks", "unless", "image_group", "fallback_text", "attempts",
                     "when", "skip_if", "overrides", "dynamic"):
             if key in patch:
                 item[key] = patch[key]

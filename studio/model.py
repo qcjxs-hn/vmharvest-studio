@@ -20,6 +20,8 @@
 
 from __future__ import annotations
 
+from .advanced_presets import RECIPES
+
 import copy
 import json
 import os
@@ -45,7 +47,7 @@ SHOT_RE = re.compile(r"[A-Za-z0-9_.\-]+\.png")
 #: 调度器（9004）对业务图的命名硬要求：数字前缀 + 小写字母数字下划线
 DELIVERY_SHOT_RE = re.compile(r"[0-9]{2}_[a-z0-9_]+\.png")
 
-ACTIONS = ("tap", "long_press", "shot", "swipe", "swipe_to", "scroll_shots",
+ACTIONS = (*RECIPES, "tap", "long_press", "shot", "swipe", "swipe_to", "scroll_shots",
            "wait", "key", "input", "check", "navigate",
            # 拿文字去画面上找 → 命中跑 then / 没命中跑 else（两段都可嵌套）
            "branch",
@@ -74,6 +76,7 @@ PLACEHOLDER_TEXTS = frozenset({"某某", "<改成画面上的文字>"})
 
 #: 动作的中文名与简短说明，GUI 的积木库与候选阶段都从这里取文案
 ACTION_LABELS: dict[str, tuple[str, str]] = {
+    **{key: (r.label, r.purpose) for key, r in RECIPES.items()},
     "tap": ("点击 / 按键", "点坐标、按文字、按模拟器键位"),
     "long_press": ("长按", "按住某个位置不放"),
     "shot": ("截图", "截一张业务图，文件名进上报清单"),
@@ -84,6 +87,7 @@ ACTION_LABELS: dict[str, tuple[str, str]] = {
     "key": ("系统键", "按下 back / home / enter"),
     "input": ("输入文字", "往输入框里打字"),
     "check": ("检查", "只看不点：命中则继续，否则按 on_missing"),
+    "report_stage": ("上报阶段", "PC 任务状态或手机设备心跳"),
     "navigate": ("返回导航", "连按返回直到回到目标画面"),
     "branch": ("条件分支", "拿文字去画面上找：命中走一段，没命中走另一段"),
     "detect_tap": ("图像匹配点击", "让图像模型（GEES）认出图标该点哪，再点"),
@@ -253,6 +257,8 @@ class Match:
     #: ``by == "color"``：判断一块区域的**亮像素占比**，用于"复选框有没有
     #: 被勾上"这类纯图形状态（OCR 认不出图形，但勾选前后框内亮度差别明显）。
     bright_ratio_max: float | None = None
+    bright_ratio: float | None = None
+    ratio_tolerance: float = 0.12
     brightness: int = 120
     #: ``by == "any_text"``：区域内至少凑够几个字才算命中。
     #: ``None`` = 有任意一个字就算。填 6 就是"等 6 位验证码真的出来"，
@@ -286,7 +292,10 @@ class Match:
                 data["region"] = list(self.region)
             if self.bright_ratio_max is not None:
                 data["bright_ratio_max"] = round(float(self.bright_ratio_max), 3)
-            if self.brightness != 120:
+            if self.bright_ratio is not None:
+                data["bright_ratio"] = self.bright_ratio
+                data["ratio_tolerance"] = self.ratio_tolerance
+            if self.brightness != 120 or self.bright_ratio is not None:
                 data["brightness"] = int(self.brightness)
         elif self.by == "coords":
             data["x"] = int(self.x or 0)
@@ -325,6 +334,8 @@ class Match:
             resource_id=str(raw.get("resource_id") or ""),
             key=str(raw.get("key") or ""),
             bright_ratio_max=float(ratio) if ratio is not None else None,
+            bright_ratio=raw.get("bright_ratio"),
+            ratio_tolerance=float(raw.get("ratio_tolerance", 0.12)),
             brightness=int(raw.get("brightness", 120) or 120),
             min_chars=int(min_chars) if min_chars is not None else None,
             comment=str(raw.get("//") or ""),
@@ -407,6 +418,13 @@ class Match:
                 issues.append(Issue("error", where, "区域需要 left<right 且 top<bottom"))
 
 
+SCROLL_ATTRS = {"from": "from_point", "to": "to_point", "file": "file", "max": "scroll_max",
+                "same": "scroll_same", "duration_ms": "duration_ms", "wheel": "wheel",
+                "list_region": "list_region", "item_region": "item_region",
+                "continue_colors": "continue_colors", "end_marker": "end_marker",
+                "first_item_region": "first_item_region"}
+
+
 @dataclass
 class Step:
     """一步动作。字段与 vmharvest 的 Step 一一对应。"""
@@ -442,6 +460,7 @@ class Step:
     #: 引擎只校验格式（小写字母数字下划线），不限定值——阶段名是脚本作者
     #: 和调度器的约定，不同游戏不一样。
     stage: str = "success"
+    stage_route: str = "auto"
     #: ``action == "scan_tap"`` 的翻页方式之一：滚轮次数（正=向上）。
     #: 0 = 不用滚轮（要么用 from/to 拖动，要么不翻页）。
     wheel: int = 0
@@ -449,6 +468,11 @@ class Step:
     max_steps: int = 4
     scroll_max: int = 4
     scroll_same: int = 2
+    first_item_region: list[int] | None = None
+    end_marker: list = field(default_factory=list)
+    list_region: list[int] | None = None
+    item_region: list[int] | None = None
+    continue_colors: list[str] = field(default_factory=list)
     #: 分支（``action == "branch"``）：
     #: 拿 ``match.text`` 去画面上找，命中跑 ``then_steps``，没命中跑 ``else_steps``。
     #: 两段都是普通的步骤列表，**可以再嵌套分支**（类似流程图）。
@@ -487,17 +511,38 @@ class Step:
     vision_task: str = "ordered_match"
     #: 两个点之间等多久——第一下点完界面要反应，太快会点在还没换好的一屏上。
     per_point_wait: float = 0.35
+    unless: Match | None = None
+    image_group: str = ""
+    fallback_text: str = ""
+
+    options: dict = field(default_factory=dict)
+
+    @property
+    def is_key_press(self) -> bool:
+        return self.action == "key" or (
+            self.action == "tap" and self.match is not None and self.match.by == "press"
+        )
 
     def as_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {"name": self.name or self.action, "action": self.action}
+        if self.action in RECIPES:
+            data["options"] = copy.deepcopy(self.options or RECIPES[self.action].defaults)
         if self.match is not None:
             data["match"] = self.match.as_dict()
         if self.expect is not None:
             data["expect"] = self.expect.as_dict()
         if self.when is not None:
             data["when"] = self.when.as_dict()
+        if self.unless is not None:
+            data["unless"] = self.unless.as_dict()
+        if self.image_group:
+            data["image_group"] = self.image_group
+        if self.fallback_text:
+            data["fallback_text"] = self.fallback_text
         if self.action == "report_stage":
             data["stage"] = self.stage
+            if self.stage_route != "auto":
+                data["stage_route"] = self.stage_route
         if self.action in ("swipe", "scroll_shots"):
             data["from"] = list(self.from_point or [0, 0])
             data["to"] = list(self.to_point or [0, 0])
@@ -514,6 +559,10 @@ class Step:
             data["file"] = self.file or f"{slugify(self.name, 'shot')}_{{n}}.png"
             data["max"] = int(self.scroll_max)
             data["same"] = int(self.scroll_same)
+            for field_name in ("list_region", "item_region", "continue_colors", "wheel", "end_marker", "first_item_region"):
+                value = getattr(self, field_name)
+                if value:
+                    data[field_name] = value
             data["duration_ms"] = int(self.duration_ms)
         if self.action == "swipe_to":
             data["direction"] = self.direction
@@ -594,6 +643,10 @@ class Step:
             step.expect = Match.from_dict(raw["expect"])
         if "when" in raw:
             step.when = Match.from_dict(raw["when"])
+        if raw.get("unless"):
+            step.unless = Match.from_dict(raw["unless"])
+        step.image_group = str(raw.get("image_group") or "")
+        step.fallback_text = str(raw.get("fallback_text") or "")
         if "from" in raw:
             step.from_point = [int(v) for v in raw["from"]][:2]
         if "to" in raw:
@@ -601,12 +654,15 @@ class Step:
         step.duration_ms = int(raw.get("duration_ms", 300))
         step.text = str(raw.get("text") or "")
         step.stage = str(raw.get("stage") or "success")
+        step.stage_route = str(raw.get("stage_route", "auto"))
         try:
             step.wheel = int(raw.get("wheel") or 0)
         except (TypeError, ValueError):
             step.wheel = 0
         step.key = str(raw.get("key") or "back")
         step.seconds = float(raw.get("seconds", 1.0))
+        if step.action in RECIPES:
+            step.options = copy.deepcopy(raw.get("options", RECIPES[step.action].defaults))
         step.file = str(raw.get("file") or "")
         step.masks = [[int(v) for v in row] for row in raw.get("masks", []) if isinstance(row, (list, tuple))]
         if raw.get("crop"):
@@ -627,6 +683,11 @@ class Step:
         step.max_steps = int(raw.get("max_steps", 4))
         step.scroll_max = int(raw.get("max", 4))
         step.scroll_same = int(raw.get("same", 2))
+        step.first_item_region = raw.get("first_item_region") or None
+        step.end_marker = list(raw.get("end_marker") or [])
+        step.list_region = raw.get("list_region") or None
+        step.item_region = raw.get("item_region") or None
+        step.continue_colors = list(raw.get("continue_colors") or [])
         # 分支的两段子步骤：递归读，允许更深层嵌套
         for key, target in (("then", "then_steps"), ("else", "else_steps")):
             rows = raw.get(key)
@@ -655,6 +716,11 @@ class Step:
         step.comment = str(raw.get("//") or "")
         return step
 
+    def apply_scroll_options(self, options: dict) -> None:
+        for key, attr in SCROLL_ATTRS.items():
+            if key in options:
+                setattr(self, attr, copy.deepcopy(options[key]))
+
     def validate(self, where: str, issues: list[Issue]) -> None:
         if not self.name.strip():
             issues.append(Issue("error", where, "步骤没有名字"))
@@ -670,6 +736,8 @@ class Step:
             self.match.validate(where, issues)
         if self.expect is not None:
             self.expect.validate(f"{where}（完成判定）", issues)
+        if self.action == "report_stage" and self.stage_route not in ("auto", "pc", "mobile"):
+            issues.append(Issue("error", where, f"上报通道 {self.stage_route!r} 不支持"))
         if self.action == "swipe" and (not self.from_point or not self.to_point):
             issues.append(Issue("error", where, "滑动需要起点和终点"))
         if self.action == "wait" and not 0 < self.seconds <= 600:
@@ -1224,6 +1292,20 @@ class InputSetting:
     lock_cursor: bool = False
     #: Android 端的注入方式（见 AndroidInputSetting）。None = 不写给 app。
     android: "AndroidInputSetting | None" = None
+    pace_level: int = 0
+    natural_click: bool = False
+    adaptive_scroll: bool = False
+    confirm_screen: bool = False
+    contact_ms: int = 80
+    sample_ms: int = 200
+    stable_frames: int = 2
+
+    # wire key, displayed label, minimum, maximum, default
+    TUNING = (
+        ("contact_ms", "轻按时长（毫秒）", 20, 200, 80),
+        ("sample_ms", "观察间隔（毫秒）", 50, 2000, 200),
+        ("stable_frames", "连续稳定帧数", 2, 10, 2),
+    )
 
     MODES = ("auto", "send", "post")
     LABELS = {
@@ -1240,6 +1322,14 @@ class InputSetting:
 
     def as_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {"mode": self.mode}
+        if self.pace_level:
+            data["pace_level"] = self.pace_level
+        for feature in ("natural_click", "adaptive_scroll", "confirm_screen"):
+            if getattr(self, feature):
+                data[feature] = True
+        for key, _, _, _, default in self.TUNING:
+            if getattr(self, key) != default:
+                data[key] = getattr(self, key)
         # lock_cursor 只在打开时写：默认不锁，写出来反而会让采集端以为要锁
         if self.lock_cursor:
             data["lock_cursor"] = True
@@ -1258,8 +1348,15 @@ class InputSetting:
         if mode not in cls.MODES:
             mode = "auto"
         android = raw.get("android")
+        pace = raw.get("pace_level", 0)
         return cls(
             mode=mode,
+            pace_level=pace if type(pace) is int and 0 <= pace <= 20 else 0,
+            natural_click=raw.get("natural_click") is True,
+            adaptive_scroll=raw.get("adaptive_scroll") is True,
+            confirm_screen=raw.get("confirm_screen") is True,
+            **{key: raw[key] for key, _, low, high, _ in cls.TUNING
+               if type(raw.get(key)) is int and low <= raw[key] <= high},
             lock_cursor=bool(raw.get("lock_cursor", False)),
             android=(AndroidInputSetting.from_dict(android)
                      if isinstance(android, dict) else None),
@@ -2339,6 +2436,7 @@ class Game:
     account: dict[str, Any] = field(default_factory=dict)
     #: 登录段（解析后原样写回 flow.json）
     login: dict[str, Any] = field(default_factory=dict)
+    result_ocr: list[dict[str, Any]] = field(default_factory=list)
     #: OCR 模式（写进 flow.json 的 ocr 段；None = 不写，让客户端用本地配置）
     ocr: "OcrSetting | None" = field(default_factory=OcrSetting)
     #: 操作模式（写进 flow.json 的 input 段；None = 不写，采集端保持 auto）
@@ -2363,6 +2461,31 @@ class Game:
     updated: str = field(default_factory=now_iso)
 
     # --- 查询 ---------------------------------------------------------
+    def ocr_result_region(self, region, reference) -> list[int]:
+        """将来源图片上的半开选区换算到当前游戏的基准分辨率。"""
+        if not region:
+            return []
+        width, height = self.width, self.height
+        if (not isinstance(reference, (list, tuple)) or len(reference) != 2
+                or not all(isinstance(n, int) and n > 0 for n in reference)
+                or list(reference) == [width, height] or len(region) != 4
+                or not all(isinstance(n, int) for n in region)):
+            return list(region)
+        rw, rh = reference
+        l, t, r, b = region
+        left = min(width - 1, max(0, round(l * width / rw)))
+        top = min(height - 1, max(0, round(t * height / rh)))
+        right = min(width, max(left + 1, round(r * width / rw)))
+        bottom = min(height, max(top + 1, round(b * height / rh)))
+        return [left, top, right, bottom]
+
+    def ocr_fields_at_game_size(self) -> list[dict[str, Any]]:
+        return [
+            {**row, "reference": [self.width, self.height],
+             "region": self.ocr_result_region(row.get("region"), row.get("reference"))}
+            for row in self.result_ocr
+        ]
+
     def window_hint(self) -> str:
         """拾取/截图时拿去**找窗口**的标题片段。
 
@@ -2527,6 +2650,10 @@ class Game:
             changed += fix_steps(block.steps)
 
         # 4) 流程项 overrides
+        for entries in [*(flow.items for flow in self.flows), *self.fragments.values()]:
+            for entry in entries:
+                if isinstance(entry, dict) and fix_match(entry.get("unless")):
+                    changed += 1
         for flow in self.flows:
             for item in flow.items:
                 ovr = item.get("overrides")
@@ -2660,34 +2787,7 @@ class Game:
         **保留重复**：同名出现两次意味着后一张会覆盖前一张，调用方要能看见
         （``shots_of_flow`` 返回前会去重，而 ``validate`` 用未去重的列表判断）。
         """
-        if flow.python_source is not None:
-            return []  # Python 脚本在运行时决定截图。
-        names: list[str] = []
-
-        def emit_block(block_key: str, depth: int = 0,
-                       override_file: str = "") -> None:
-            block = self.block_by_key(block_key)
-            if block is None or depth > 6:
-                return
-            if block.use:
-                emit_block(block.use, depth + 1)
-            for step in block.steps:
-                if step.action == "shot":
-                    names.append(step.file or f"{slugify(step.name, 'shot')}.png")
-                elif step.action == "scroll_shots":
-                    template = step.file or "shot_{n}.png"
-                    names.extend(template.format(n=n) for n in range(1, step.scroll_max + 1))
-            # 流程项参数优先于积木自身的产出图（与引擎 _expand_one 一致）
-            produced = override_file or block.file
-            if produced:
-                names.append(produced)
-
-        for item in self.resolved_items(flow):
-            if item.get("disabled") or item.get("kind") != "block":
-                continue
-            emit_block(str(item.get("block")),
-                       override_file=str(item.get("file") or ""))
-        return names
+        return self._raw_shots_of_flow(flow)
 
     def shot_names_of_flow(self, flow: "Flow") -> list[str]:
         """去重后的产出图清单（``shots_of_flow`` 的别名，语义更明确）。"""
@@ -2695,36 +2795,60 @@ class Game:
 
     def _raw_shots_of_flow(self, flow: "Flow") -> list[str]:
         """未去重的产出图清单（保留重复，用于校验重名）。"""
+        return [name for name, _crop in self.shot_sources_of_flow(flow, include_inline=False)]
+
+    def shot_sources_of_flow(self, flow: "Flow", *, include_inline: bool = True) -> list[tuple[str, tuple[int, ...]]]:
+        """业务截图名和该图在游戏里的裁剪范围。空范围表示整张画面。"""
         if flow.python_source is not None:
-            return self.shots_of_flow(flow)
-        names: list[str] = []
+            return []
+        sources = []
+
+        def emit_step(step, specific):
+            crop = tuple(specific.get("crop", step.crop) or ())
+            if step.action == "shot":
+                name = specific.get("file") or step.file or f"{slugify(step.name, 'shot')}.png"
+                sources.append((name, crop))
+            elif step.action == "scroll_shots":
+                settings = specific.get("scroll", {})
+                template = settings.get("file") or step.file or "shot_{n}.png"
+                sources.extend((template.format(n=n), crop)
+                               for n in range(1, settings.get("max", step.scroll_max) + 1))
+            if include_inline:
+                for child in (*step.then_steps, *step.else_steps):
+                    emit_step(child, {})
 
         def emit_block(block_key: str, depth: int = 0,
-                       override_file: str = "") -> None:
+                       override_file: str = "", overrides=None, output_crop=None) -> None:
             block = self.block_by_key(block_key)
             if block is None or depth > 6:
                 return
             if block.use:
                 emit_block(block.use, depth + 1)
-            for step in block.steps:
-                if step.action == "shot":
-                    names.append(step.file or f"{slugify(step.name, 'shot')}.png")
-                elif step.action == "scroll_shots":
-                    template = step.file or "shot_{n}.png"
-                    names.extend(template.format(n=n) for n in range(1, step.scroll_max + 1))
+            overrides = overrides or {}
+            used = set()
+            for number, step in enumerate(block.steps, 1):
+                specific = dict(overrides.get("steps", {}).get(str(number), {}))
+                for key, action in (("scroll", "scroll_shots"), ("file", "shot"), ("crop", "shot")):
+                    if key in overrides and key not in used and step.action == action:
+                        specific[key] = overrides[key]
+                        used.add(key)
+                emit_step(step, specific)
             # 流程项参数优先于积木自身的产出图（与引擎 _expand_one 一致）
             produced = override_file or block.file
             if produced:
-                names.append(produced)
+                sources.append((produced, tuple(output_crop or ())))
 
         for item in self.resolved_items(flow):
-            if item.get("disabled") or item.get("kind") != "block":
+            if item.get("disabled"):
                 continue
-            emit_block(str(item.get("block")),
-                       override_file=str(item.get("file") or ""))
-        return names
+            if item.get("kind") == "block":
+                emit_block(str(item.get("block")), override_file=str(item.get("file") or ""),
+                           overrides=item.get("overrides"), output_crop=item.get("crop"))
+            elif include_inline and item.get("step"):
+                emit_step(Step.from_dict(item["step"]), {})
+        return sources
 
-    def expanded_steps(self, flow: "Flow | None" = None) -> list[Step]:
+    def expanded_steps(self, flow: "Flow | None" = None, *, expand_retries: bool = True) -> list[Step]:
         """把流程展开成扁平步骤列表（与 vmharvest 的 steps() 同构）。
 
         ``flow`` 省略时用默认流程；界面上编辑的是哪条就传哪条。
@@ -2783,6 +2907,8 @@ class Game:
                         step.after_wait = float(value)
                     elif name == "duration_ms":
                         step.duration_ms = int(value)
+                    elif name == "scroll":
+                        step.apply_scroll_options(value)
                     elif name == "seconds":
                         step.seconds = float(value)
                     elif name == "file":
@@ -2804,6 +2930,14 @@ class Game:
                 # 否则界面预览和真实执行的步骤名对不上（测试会抓出来）
                 emit(block.use, depth + 1, label_override=f"{label}-前置")
             body = [Step.from_dict(step.as_dict()) for step in block.steps]
+            stage_defaults = {k: v for k, v in (overrides or {}).items() if k in ("stage", "stage_route")}
+            groups = (overrides or {}).get("steps", {})
+            for index, step in enumerate(body, 1):
+                if step.action == "report_stage":
+                    params = {**groups.get(str(index), {}), **stage_defaults}
+                    step.stage = params.get("stage", step.stage)
+                    step.stage_route = params.get("stage_route", step.stage_route)
+                    stage_defaults.clear()
             # 前置检查：requires 存在且第一步没写 when 时，插一个 check
             if requires is not None and (not body or body[0].when is None):
                 guard = Step(name=f"{label}-检查", action="check",
@@ -2849,9 +2983,29 @@ class Game:
                 continue
             if item.get("kind") == "block":
                 overrides = item.get("overrides")
+                start = len(result)
                 emit(str(item.get("block")),
                      label_override=str(item.get("label") or ""),
                      overrides=overrides if isinstance(overrides, dict) else None)
+                body = result[start:]
+                unless = Match.from_dict(item["unless"]) if item.get("unless") else None
+                for step in body:
+                    if unless:
+                        step.unless = unless
+                    if step.action in ("shot", "scroll_shots") and item.get("image_group"):
+                        step.image_group = item["image_group"]
+                tap = next((step for step in body if step.action == "tap" and step.match and step.match.by == "ocr"), None)
+                if tap and item.get("fallback_text"):
+                    tap.fallback_text = item["fallback_text"]
+                attempts = item.get("attempts", 1)
+                if expand_retries and unless and isinstance(attempts, int) and 1 < attempts <= 20 and len(body) == 1:
+                    press = body[0]
+                    press.unless = None
+                    rest = []
+                    for n in reversed(range(1, attempts + 1)):
+                        rest = [Step(name=f"{press.name}（{n}/{attempts}）", action="branch",
+                                     match=unless, else_steps=[copy.deepcopy(press), *rest])]
+                    result[start:] = rest
             elif item.get("step"):
                 result.append(Step.from_dict(item["step"]))
         return result
@@ -2877,6 +3031,7 @@ class Game:
             "dismiss": copy.deepcopy(self.dismiss),
             "account": copy.deepcopy(self.account),
             "login": copy.deepcopy(self.login),
+            "result_ocr": copy.deepcopy(self.ocr_fields_at_game_size()),
             "ocr": self.ocr.as_dict() if self.ocr is not None else None,
             "input_mode": self.input_mode.as_dict() if self.input_mode is not None else None,
             "speed": self.speed.as_dict() if self.speed is not None else None,
@@ -2900,6 +3055,7 @@ class Game:
             servers=[str(s) for s in raw.get("servers", [])],
             dispatcher_game_id=_int_or_zero(raw.get("dispatcher_game_id")),
             fields=copy.deepcopy(raw.get("fields") or []),
+            result_ocr=copy.deepcopy(raw.get("result_ocr") or []),
             accent=str(raw.get("accent") or "#5B8DEF"),
             icon=str(raw.get("icon") or "🎮"),
             emulator=str(raw.get("emulator") or "mumu"),
@@ -3188,6 +3344,10 @@ class Game:
                                 "目标要写流程里某一项的名字；引擎找不到时只会"
                                 "记一条警告然后继续往下跑"))
             # 片段引用必须存在
+            for entry in self.resolved_items(flow):
+                if entry.get("block") == "press_until_visible" and not entry.get("disabled") and not entry.get("unless"):
+                    issues.append(Issue("error", f"流程 {flow.label}", "「按键直到看到目标」缺少停止条件",
+                                        "双击流程项，填写「命中时跳过」及目标区域"))
             for item in flow.items:
                 name = str(item.get("block") or "")
                 if item.get("kind") == "fragment" or name.startswith("@"):
@@ -3401,7 +3561,6 @@ class Workspace:
         if target is None:
             raise ValidationError("还没有指定工作区文件")
         target.parent.mkdir(parents=True, exist_ok=True)
-        self.path = target
         payload = json.dumps(self.as_dict(), ensure_ascii=False, indent=2)
         fd, tmp = tempfile.mkstemp(prefix=".ws-", suffix=".json", dir=str(target.parent))
         try:
@@ -3411,6 +3570,7 @@ class Workspace:
                 os.fsync(handle.fileno())
             # Windows 上 os.replace 可覆盖已存在的目标，且是原子的
             os.replace(tmp, target)
+            self.path = target
         finally:
             if os.path.exists(tmp):
                 try:

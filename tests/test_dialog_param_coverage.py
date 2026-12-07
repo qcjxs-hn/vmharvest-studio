@@ -28,6 +28,7 @@ from studio.model import Block, Game  # noqa: E402
 
 #: 表单行标题 → overrides 里的参数名
 ROW_PARAM = {
+    "上报通道": "stage_route",
     "本次识别文字": "text",
     "本次要输入的内容": "value",
     "本次限定区域": "region",
@@ -42,17 +43,21 @@ ROW_PARAM = {
     "本次按键": "key",
     "产出文件名": "file",
     "点完等多久": "after_wait",
+    "按键后等多久": "after_wait",
     "本次点击坐标": "coords",
     "裁切区域": "crop",
     "遮罩区域": "masks",
     "跳过区块": "skip",
     "轮完再点": "after_text",
     "划屏时长": "duration_ms",
+    "本次采集参数": "options",
+    "本次滚动连拍": "scroll",
 }
 
 
 #: 第 2 步起的行名 → 参数名（那一页不带"本次"前缀，也不给用不上的框）
 STEP_ROW_PARAM = {
+    "上报通道": "stage_route",
     "识别文字": "text",
     "要输入的内容": "value",
     "限定区域": "region",

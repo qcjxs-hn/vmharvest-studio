@@ -390,7 +390,7 @@ class OverviewPage(QWidget):
             self.env_rows[key] = row
             env_card.add(row)
         env_card.setMinimumWidth(440)
-        middle.addWidget(env_card, 5)
+        middle.addWidget(env_card, 5, Qt.AlignTop)
 
         flow_card = Card("流程一览", "点流程可以直接去编辑")
         self.flows_host = QWidget()
@@ -399,7 +399,7 @@ class OverviewPage(QWidget):
         self.flows_layout.setSpacing(6)
         flow_card.add(self.flows_host)
         flow_card.setMinimumWidth(420)
-        middle.addWidget(flow_card, 4)
+        middle.addWidget(flow_card, 4, Qt.AlignTop)
         layout.addLayout(middle)
 
         features = QHBoxLayout()

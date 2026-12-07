@@ -15,7 +15,7 @@ pytest.importorskip("PySide6")
 
 from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
 
-from studio.model import Block, Flow, Game, Match, Step, Workspace  # noqa: E402
+from studio.model import Block, Flow, Game, Match, Step, Target, Workspace  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -101,6 +101,27 @@ def test_switching_game_changes_the_result(app):
     page._on_push_game_changed()
     assert _shown_errors(page) == 0
     page.deleteLater()
+
+
+def test_finished_push_respects_the_current_game_and_pending_notes(app):
+    from studio.page_publish import PushWorker
+    from studio.publish import PushResult
+
+    page, good, bad = _setup()
+    target = Target(kind="dispatcher")
+    page.ws.targets = [target]
+    page.bind(page.ws, good)
+    assert page.btn_push.isEnabled()
+    page.worker = PushWorker(page.ws, good, target, "", True, False, notes="第一版")
+    page.refresh_validation()
+    assert not page.btn_push.isEnabled()
+    page.f_push_game.setCurrentIndex(page.f_push_game.findData(bad.id))
+    page.f_notes.setText("第二个游戏的备注")
+    result = PushResult(ok=True, version="1.2.3")
+    page._on_finished(True, result)
+    assert not page.btn_push.isEnabled()
+    assert page.f_notes.text() == "第二个游戏的备注"
+    page.shutdown()
 
 
 def test_panel_names_which_game_is_being_checked(app):

@@ -37,22 +37,6 @@ def _game_release_root(tmp_path, game_key: str):
     return pub.releases_dir(tmp_path) / game_key
 
 
-@pytest.fixture(scope="module", autouse=True)
-def close_test_windows():
-    """在 QApplication 仍然可用时回收这个模块创建的顶层窗口。"""
-    try:
-        from PySide6.QtCore import QCoreApplication, QEvent
-        from PySide6.QtWidgets import QApplication
-    except ImportError:
-        yield
-        return
-    previous = set(QApplication.topLevelWidgets()) if QApplication.instance() else set()
-    yield
-    if QApplication.instance():
-        for widget in set(QApplication.topLevelWidgets()) - previous:
-            widget.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-
 # ---------------------------------------------------------------------------
 # 模型
 # ---------------------------------------------------------------------------
@@ -2016,8 +2000,6 @@ def test_safe_combo_ignores_wheel_without_dwell() -> None:
     combo.show()
     app.processEvents()
 
-    combo._hover_timer.stop()
-    combo._wheel_armed = False
     event = QWheelEvent(QPointF(5, 5), combo.mapToGlobal(QPoint(5, 5)),
                         QPoint(0, 0), QPoint(0, -120),
                         Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False)
@@ -2028,31 +2010,62 @@ def test_safe_combo_ignores_wheel_without_dwell() -> None:
     app.processEvents()
 
 
-def test_safe_combo_allows_wheel_after_dwell() -> None:
-    """停在这个控件上够久，滚轮就应该正常生效。"""
+@pytest.mark.parametrize("editable", [False, True])
+def test_closed_combo_scrolls_its_page_even_after_editing(editable) -> None:
     pytest.importorskip("PySide6")
-    from PySide6.QtCore import QPoint, QPointF, Qt
-    from PySide6.QtGui import QWheelEvent
-    from PySide6.QtWidgets import QApplication
-
-    app = QApplication.instance() or QApplication([])
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget
     from studio.widgets import SafeComboBox
 
+    app = QApplication.instance() or QApplication([])
+    area = QScrollArea()
+    area.resize(320, 180)
+    area.setWidgetResizable(True)
+    content = QWidget()
+    content.setMinimumHeight(600)
+    area.setWidget(content)
+    layout = QVBoxLayout(content)
     combo = SafeComboBox()
+    combo.setEditable(editable)
     combo.addItems(["A", "B", "C"])
-    combo.setCurrentIndex(1)
-    combo.show()
+    layout.addWidget(combo)
+    layout.addStretch()
+    area.show()
     app.processEvents()
+    combo.setFocus()
+    QTest.keyClick(combo, Qt.Key_Down)
+    assert combo.currentText() == "B"
+    position = combo.mapTo(area, combo.rect().center())
+    QTest.wheelEvent(area.windowHandle(), position, QPoint(0, -120))
+    app.processEvents()
+    assert combo.currentText() == "B"
+    assert area.verticalScrollBar().value() > 0
+    area.close()
+    area.deleteLater()
 
-    combo._arm_wheel()          # 等价于「停留够了」
-    event = QWheelEvent(QPointF(5, 5), combo.mapToGlobal(QPoint(5, 5)),
-                        QPoint(0, 0), QPoint(0, -120),
-                        Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False)
-    app.sendEvent(combo, event)
+
+def test_qt_item_dialog_combo_does_not_change_on_wheel() -> None:
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QPoint
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication, QComboBox, QInputDialog
+    from studio.themes import StudioStyle
+
+    app = QApplication.instance() or QApplication([])
+    dialog = QInputDialog()
+    dialog.setComboBoxItems(["A", "B", "C"])
+    dialog.setTextValue("B")
+    style = StudioStyle("Fusion")
+    combo = dialog.findChild(QComboBox)
+    combo.setStyle(style)
+    dialog.show()
     app.processEvents()
-    assert combo.currentText() != "B", "停留后滚轮应该生效"
-    combo.deleteLater()
-    app.processEvents()
+    position = combo.mapTo(dialog, combo.rect().center())
+    QTest.wheelEvent(dialog.windowHandle(), position, QPoint(0, -120))
+    assert dialog.textValue() == "B"
+    dialog.close()
+    dialog.deleteLater()
 
 
 def test_safe_spinbox_shares_the_guard() -> None:
@@ -2068,6 +2081,52 @@ def test_safe_spinbox_shares_the_guard() -> None:
         assert box._hover_timer.interval() == cls.ARM_DELAY_MS
         box.deleteLater()
     app.processEvents()
+
+
+@pytest.mark.parametrize("theme_name", ["midnight", "graphite", "daylight"])
+@pytest.mark.parametrize("fractional", [False, True])
+def test_spinbox_arrows_click_separately_at_different_heights(theme_name, fractional):
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionSpinBox
+    from studio.themes import stylesheet
+    from studio.widgets import SafeDoubleSpinBox, SafeSpinBox
+
+    app = QApplication.instance() or QApplication([])
+    box = SafeDoubleSpinBox() if fractional else SafeSpinBox()
+    step = 0.25 if fractional else 1
+    box.setRange(-2, 2)
+    box.setSingleStep(step)
+    box.setStyleSheet(stylesheet(theme_name))
+    box.show()
+    for height in (28, 35, 54):
+        box.resize(160, height)
+        app.processEvents()
+        box.setValue(0)
+        option = QStyleOptionSpinBox()
+        box.initStyleOption(option)
+        style = box.style()
+        upper = style.subControlRect(QStyle.CC_SpinBox, option, QStyle.SC_SpinBoxUp, box)
+        lower = style.subControlRect(QStyle.CC_SpinBox, option, QStyle.SC_SpinBoxDown, box)
+        assert box.rect().contains(upper) and box.rect().contains(lower)
+        assert not upper.intersects(lower)
+        up = QPoint(box.width() - 10, box.height() // 4)
+        down = QPoint(up.x(), box.height() * 3 // 4)
+        QTest.mouseClick(box, Qt.LeftButton, pos=up)
+        assert box.value() == step
+        QTest.mouseClick(box, Qt.LeftButton, pos=down)
+        assert box.value() == 0
+        QTest.mouseClick(box, Qt.LeftButton, pos=down)
+        assert box.value() == -step
+        box.setValue(box.minimum())
+        QTest.mouseClick(box, Qt.LeftButton, pos=down)
+        assert box.value() == box.minimum()
+        box.setValue(box.maximum())
+        QTest.mouseClick(box, Qt.LeftButton, pos=up)
+        assert box.value() == box.maximum()
+    box.close()
+    box.deleteLater()
 
 
 def test_launch_click_mode_is_separate_from_flow_input() -> None:
@@ -5112,6 +5171,96 @@ def test_publish_page_uses_safe_widgets() -> None:
     dialog.deleteLater()
     w.close()
     app.processEvents()
+
+
+def test_game_cards_show_text_and_flow_counts_with_or_without_scrollbar() -> None:
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QPoint, QRect, Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication, QLabel, QScrollArea
+    from studio.page_games import GameCard, GamePage
+
+    app = QApplication.instance() or QApplication([])
+    games = [Game(key="short", name="短名称", package="Game.exe"),
+             Game(key="long", name="长游戏名" * 8, package="com.example." + "x" * 120)]
+    games[-1].flows = [Flow(key=f"flow_{i}", label=str(i)) for i in range(12)]
+    page = GamePage()
+    page.resize(1190, 800)
+    page.bind(games)
+    page.show()
+    scroll = next(s for s in page.findChildren(QScrollArea) if s.widget() is page.list_host)
+    extra = [Game(key=f"extra_{i}", name=f"游戏 {i}") for i in range(12)]
+    for items, needs_scroll in ((games, False), (extra + games, True), (games, False)):
+        page.bind(items)
+        app.processEvents()
+        assert scroll.verticalScrollBar().isVisible() == needs_scroll
+        assert scroll.horizontalScrollBar().maximum() == 0
+        last = page.list_layout.itemAt(len(items) - 1).widget()
+        assert isinstance(last, GameCard)
+        scroll.ensureWidgetVisible(last)
+        app.processEvents()
+        viewport = scroll.viewport()
+        assert viewport.rect().contains(QRect(last.mapTo(viewport, QPoint()), last.size()))
+        labels = {label.text(): label for label in last.findChildren(QLabel)}
+        count = labels["12 流程"]
+        assert count.width() >= count.fontMetrics().horizontalAdvance(count.text())
+        for text in (last.game.name, f"{last.game.package} · {last.game.width}×{last.game.height}"):
+            label = labels[text]
+            required = label.fontMetrics().boundingRect(
+                QRect(0, 0, label.width(), 0), Qt.TextWordWrap | Qt.TextWrapAnywhere, text)
+            assert label.height() >= required.height()
+        QTest.mouseClick(last, Qt.LeftButton, pos=last.rect().center())
+        assert page.current is games[-1]
+    page.close()
+    page.deleteLater()
+
+
+def test_target_rows_fill_their_container_on_first_show_and_resize() -> None:
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+    from studio.model import Target, Workspace
+    from studio.page_publish import PublishPage
+
+    app = QApplication.instance() or QApplication([])
+    ws = Workspace()
+    ws.targets = [Target(kind="emulator", name=f"目标 {i}", window_title="很长的窗口名" * 30)
+                  for i in range(8)]
+    page = PublishPage()
+    page.bind(ws, None)
+    page.resize(1220, 750)
+    page.show()
+    for width in (1220, 1000, 1280):
+        page.resize(width, 750)
+        app.processEvents()
+        cards = page._target_cards
+        assert all(c.width() == page.target_host.width() for c in cards)
+        assert all(a.geometry().bottom() < b.y() for a, b in zip(cards, cards[1:]))
+        assert cards[-1].geometry().bottom() < page.target_host.height()
+    page.close()
+    page.deleteLater()
+
+
+def test_overview_environment_card_keeps_its_height_with_many_flows(monkeypatch) -> None:
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+    from studio.page_overview import OverviewPage
+
+    app = QApplication.instance() or QApplication([])
+    ws = demo_workspace()
+    game = ws.games[0]
+    game.flows = [Flow(key=f"flow_{i}", label=f"流程 {i}") for i in range(11)]
+    page = OverviewPage()
+    monkeypatch.setattr(page, "probe_env", lambda: None)
+    page.bind(ws, game)
+    page.resize(1200, 750)
+    page.show()
+    app.processEvents()
+    env = page.env_rows["adb"].parentWidget()
+    flows = page.flows_host.parentWidget()
+    assert env.y() == flows.y()
+    assert env.height() == env.sizeHint().height() < flows.height()
+    page.close()
+    page.deleteLater()
 
 
 def test_preview_names_match_engine_for_every_flow() -> None:

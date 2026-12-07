@@ -4,34 +4,40 @@ from __future__ import annotations
 
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QWheelEvent
-from PySide6.QtWidgets import (QComboBox, QDoubleSpinBox, QFrame, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QHBoxLayout, QLabel,
                                QLineEdit, QPushButton, QSizePolicy, QSpinBox,
-                               QTextEdit, QToolButton, QVBoxLayout, QWidget)
+                               QStyle, QStyleOptionButton, QTextEdit, QToolButton, QVBoxLayout, QWidget)
 
 from . import themes
+
+
+class ToggleSwitch(QCheckBox):
+    """Native checkbox interaction with a sliding switch indicator."""
+
+    def __init__(self, text, parent=None):
+        super().__init__(text, parent)
+        self.setObjectName("ToggleSwitch")
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        track = self.style().subElementRect(QStyle.SE_CheckBoxIndicator, option, self)
+        margin = max(2, track.height() // 6)
+        size = track.height() - 2 * margin
+        x = track.right() - margin - size + 1 if self.isChecked() else track.left() + margin
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(self.palette().windowText())
+        painter.drawEllipse(x, track.top() + margin, size, size)
 
 
 # ---------------------------------------------------------------------------
 # 防滚动误触的下拉框 / 数字框
 # ---------------------------------------------------------------------------
-#: 用户是否「已经动过」这个控件（点过、按过键、或鼠标停在上面滚过轮）。
-#: 只有动过之后，滚轮才允许改值；否则滚动页面时鼠标划过就悄悄改了选项。
-class _WheelSafe:
-    """滚轮穿过时不改值的混入。
-
-    Qt 默认让 ``QComboBox``／``QSpinBox`` 吃掉滚轮事件并改值。放在可滚动页面里，
-    用户想滚页面、鼠标恰好划过控件，值就被改了——发布页上这等于悄无声息地
-    把「操作模式」自动改成别的，非常危险。
-
-    策略（两条都要满足才让滚轮生效）：
-
-    1. **鼠标已经在控件上停留一段时间**（``ARM_DELAY_MS``，默认 400ms）。
-       滚动页面时鼠标只是扫过，停留时间远不到这个阈值；
-    2. 或者用户已经和它交互过（点过、按键过）。
-
-    这样「快速划过」永远不会改值，「停在这里想调」则照常可用。
-    不用 ``mousePressEvent`` 判定——QComboBox 内部会先消费掉鼠标事件。
-    """
+class _SpinWheelGuard:
+    """数字框在悬停片刻或键盘操作后才接收滚轮。"""
 
     #: 鼠标停留多久算"停在这里"（毫秒）
     ARM_DELAY_MS = 400
@@ -78,15 +84,18 @@ class _WheelSafe:
         super().focusOutEvent(event)
 
 
-class SafeComboBox(_WheelSafe, QComboBox):
-    """滚轮不会误改选项的下拉框。"""
+class SafeComboBox(QComboBox):
+    """收起时让页面接收滚轮，展开后的列表自行处理滚动。"""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self._init_wheel_guard()
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+        event.ignore()
 
 
-class SafeSpinBox(_WheelSafe, QSpinBox):
+class SafeSpinBox(_SpinWheelGuard, QSpinBox):
     """滚轮不会误改数字的整数框。"""
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -94,7 +103,7 @@ class SafeSpinBox(_WheelSafe, QSpinBox):
         self._init_wheel_guard()
 
 
-class SafeDoubleSpinBox(_WheelSafe, QDoubleSpinBox):
+class SafeDoubleSpinBox(_SpinWheelGuard, QDoubleSpinBox):
     """滚轮不会误改数字的小数框。"""
 
     def __init__(self, parent: QWidget | None = None) -> None:

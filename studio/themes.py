@@ -1,4 +1,4 @@
-"""视觉主题：QSS 样式表 + 矢量图标（不依赖任何图片资源）。
+"""视觉主题：QSS 样式表和矢量图标。
 
 颜色取自同一套色板，保证界面、流程卡片、按键徽章、状态色是一家人：
 
@@ -11,10 +11,21 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (QColor, QFont, QIcon, QLinearGradient, QPainter,
                            QPainterPath, QPen, QPixmap)
+from PySide6.QtWidgets import QProxyStyle, QStyle
+
+
+class StudioStyle(QProxyStyle):
+    """让 Qt 自建的下拉框（如 QInputDialog）也把滚轮交给外层。"""
+
+    def styleHint(self, hint, option=None, widget=None, returnData=None):  # noqa: N802
+        if hint == QStyle.StyleHint.SH_ComboBox_AllowWheelScrolling:
+            return 0
+        return super().styleHint(hint, option, widget, returnData)
 
 # ---------------------------------------------------------------------------
 # 色板
@@ -93,6 +104,7 @@ def stylesheet(theme_name: str = "midnight", scale: float = 1.0) -> str:
     """整份样式表。``scale`` 用于高 DPI 下统一放大圆角与内边距。"""
 
     p = theme(theme_name).palette
+    icons = Path(__file__).with_name("icons").as_posix()
     r = lambda v: max(1, int(round(v * scale)))  # noqa: E731
     light = theme_name == "daylight"
     shadow = "rgba(0,0,0,0.35)" if not light else "rgba(15,23,42,0.10)"
@@ -133,6 +145,17 @@ QPushButton#NavItem:checked {{
 
 QScrollArea {{ background: transparent; border: none; }}
 QScrollArea > QWidget > QWidget {{ background: transparent; }}
+QSlider#InputPace::groove:horizontal {{
+    height: {r(5)}px; border-radius: {r(2)}px; background: {p['line_hi']};
+}}
+QSlider#InputPace::sub-page:horizontal {{
+    background: {p['accent']}; border-radius: {r(2)}px;
+}}
+QSlider#InputPace::handle:horizontal {{
+    background: {p['accent']}; border: 1px solid {p['bg']}; border-radius: {r(7)}px;
+    width: {r(13)}px; margin: -{r(5)}px 0;
+}}
+QSlider#InputPace::handle:horizontal:focus {{ border-color: {p['text']}; }}
 QScrollBar:vertical {{
     background: {p['card']}; width: {r(14)}px; margin: 0;
     border-radius: {r(7)}px;
@@ -187,8 +210,9 @@ QPushButton#Primary {{
 QPushButton#Primary:hover {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
                 stop:0 {_lighten(p['accent'], 0.12)}, stop:1 {_lighten(p['accent2'], 0.12)}); }}
 QPushButton#Primary:disabled {{ background: {p['line']}; color: {p['dim']}; }}
-QPushButton#Ghost {{ background: transparent; border: 1px solid {p['line_hi']}; }}
-QPushButton#Ghost:hover {{ background: {p['panel2']}; }}
+QPushButton#Ghost, QPushButton#Compact {{ background: transparent; border: 1px solid {p['line_hi']}; }}
+QPushButton#Ghost:hover, QPushButton#Compact:hover {{ background: {p['panel2']}; }}
+QPushButton#Compact {{ padding: {r(2)}px {r(8)}px; }}
 QPushButton#Danger {{ background: transparent; border: 1px solid {_alpha(p['red'], 0.55)};
                       color: {p['red']}; }}
 QPushButton#Danger:hover {{ background: {_alpha(p['red'], 0.12)}; }}
@@ -216,26 +240,23 @@ QComboBox::drop-down {{
     subcontrol-origin: padding; subcontrol-position: center right;
 }}
 QComboBox::down-arrow {{
-    image: none;
-    width: 0; height: 0;
-    border-left: {r(4)}px solid transparent;
-    border-right: {r(4)}px solid transparent;
-    border-top: {r(5)}px solid {p['muted']};
+    image: url("{icons}/chevron-down.svg"); width: {r(12)}px; height: {r(8)}px;
 }}
 QComboBox QAbstractItemView {{
     background: {p['panel']}; border: 1px solid {p['line_hi']}; border-radius: {r(8)}px;
     padding: {r(4)}px; selection-background-color: {_alpha(p['accent'], 0.30)};
     outline: none;
 }}
-QSpinBox, QDoubleSpinBox {{ padding-right: {r(20)}px; }}
+QSpinBox, QDoubleSpinBox {{ padding-right: {r(24)}px; }}
+/* Qt 默认将上下按钮各分半高。百分比高度在 QSS 中会被读成固定像素。 */
 QSpinBox::up-button, QDoubleSpinBox::up-button {{
     subcontrol-origin: border; subcontrol-position: top right;
-    width: {r(18)}px; height: 50%; border: none; border-left: 1px solid {p['line']};
+    width: {r(22)}px; border: none; border-left: 1px solid {p['line']};
     background: transparent; border-top-right-radius: {r(8)}px;
 }}
 QSpinBox::down-button, QDoubleSpinBox::down-button {{
     subcontrol-origin: border; subcontrol-position: bottom right;
-    width: {r(18)}px; height: 50%; border: none; border-left: 1px solid {p['line']};
+    width: {r(22)}px; border: none; border-left: 1px solid {p['line']};
     background: transparent; border-bottom-right-radius: {r(8)}px;
 }}
 QSpinBox::up-button:hover, QSpinBox::down-button:hover,
@@ -243,12 +264,10 @@ QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {{
     background: {_alpha(p['accent'], 0.25)};
 }}
 QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
-    image: none; border-left: {r(3)}px solid transparent; border-right: {r(3)}px solid transparent;
-    border-bottom: {r(4)}px solid {p['muted']}; width: 0; height: 0; margin: 0;
+    image: url("{icons}/chevron-up.svg"); width: {r(12)}px; height: {r(8)}px;
 }}
 QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
-    image: none; border-left: {r(3)}px solid transparent; border-right: {r(3)}px solid transparent;
-    border-top: {r(4)}px solid {p['muted']}; width: 0; height: 0; margin: 0;
+    image: url("{icons}/chevron-down.svg"); width: {r(12)}px; height: {r(8)}px;
 }}
 
 QCheckBox {{ spacing: {r(8)}px; color: {p['text']}; }}
@@ -257,6 +276,10 @@ QCheckBox::indicator {{
     border: 1px solid {p['line_hi']}; background: {p['panel2']};
 }}
 QCheckBox::indicator:checked {{ background: {p['accent']}; border-color: {p['accent']}; }}
+QCheckBox#ToggleSwitch::indicator {{
+    width: {r(30)}px; height: {r(16)}px; border-radius: {r(8)}px;
+}}
+QCheckBox#ToggleSwitch::indicator:focus {{ border-color: {p['text']}; }}
 QCheckBox::indicator:hover {{ border-color: {p['accent2']}; }}
 
 QListWidget, QTreeWidget, QTableWidget, QListView, QTreeView {{
@@ -275,6 +298,7 @@ QTableWidget {{ background: {p['card']}; border: 1px solid {p['line']}; border-r
     gridline-color: {p['line']}; }}
 QTableWidget::item {{ padding: {r(5)}px; }}
 QTableWidget::item:selected {{ background: {_alpha(p['accent'], 0.25)}; }}
+QTableWidget#OcrResultsTable::item:selected {{ background: {p['line_hi']}; color: {p['text']}; }}
 
 QTabWidget::pane {{ border: 1px solid {p['line']}; border-radius: {r(12)}px;
     background: {p['panel']}; top: {r(-1)}px; }}

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 
 from PySide6.QtCore import QPoint, QRect, QSignalBlocker, QSize, Qt, Signal
@@ -17,6 +18,9 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QListWidgetItem, QMessageBox, QPushButton, QScrollArea,
                                QSpinBox, QSplitter, QVBoxLayout, QWidget)
 
+from .advanced_presets import RECIPES
+from .recipe_editor import RecipeButton
+from .scroll_options import ScrollOptionsButton
 from .presets import STAGE_CHOICES
 from . import themes
 from .model import (ACTION_LABELS, Block, Game, Match, Match as MatchModel,
@@ -25,8 +29,19 @@ from .themes import KIND_COLORS, icon
 from .widgets import (Card, clear_layout, EmptyState, hbox, Pill, SafeComboBox,
                       SafeDoubleSpinBox, SafeSpinBox, Separator)
 
-ACTION_ORDER = ["tap", "long_press", "shot", "swipe", "swipe_to", "scroll_shots",
-                "wait", "key", "input", "check", "navigate"]
+ACTION_ORDER = [*RECIPES, "tap", "long_press", "shot", "swipe", "swipe_to", "scroll_shots",
+                "wait", "key", "input", "check", "navigate", "report_stage"]
+
+
+def _stage_route_box(value, *, inherit=False):
+    box = SafeComboBox()
+    if inherit:
+        box.addItem("用积木默认", "")
+    for label, route in (("自动（跟随任务）", "auto"), ("PC（任务状态）", "pc"),
+                         ("手机（设备心跳）", "mobile")):
+        box.addItem(label, route)
+    box.setCurrentIndex(max(0, box.findData(value)))
+    return box
 
 
 class StepRowWidget(QFrame):
@@ -672,14 +687,15 @@ class BlockEditor(QDialog):
                     file_edit.setText(self.block.file)
             btn_pick.clicked.connect(use_block_file)
             row("", btn_pick)
+        elif step.action in RECIPES:
+            control = RecipeButton(step, self.game, parent=self)
+            control.changed.connect(lambda value: self._apply(step, options=value))
+            row("采集参数", control)
         elif step.action == "scroll_shots":
-            file_edit = QLineEdit(step.file)
-            file_edit.setPlaceholderText("如 12_welfare_{n}.png")
-            file_edit.editingFinished.connect(lambda: self._apply(step, file=file_edit.text().strip()))
-            row("文件名模板", file_edit)
-            spin_max = SafeSpinBox(); spin_max.setRange(1, 20); spin_max.setValue(step.scroll_max)
-            spin_max.valueChanged.connect(lambda v: self._apply(step, scroll_max=v))
-            row("最多张数", spin_max)
+            options = ScrollOptionsButton(self, self.game, step)
+            options.changed.connect(step.apply_scroll_options)
+            options.changed.connect(lambda _values: self._refresh_quiet())
+            row("滚动连拍", options)
         elif step.action == "wait":
             spin = SafeDoubleSpinBox(); spin.setRange(0.1, 600); spin.setSingleStep(0.5)
             spin.setValue(step.seconds); spin.setSuffix(" 秒")
@@ -692,6 +708,13 @@ class BlockEditor(QDialog):
             combo.setCurrentIndex(max(0, combo.findData(step.key)))
             combo.currentIndexChanged.connect(lambda _i: self._apply(step, key=combo.currentData()))
             row("系统键", combo)
+        elif step.action == "report_stage":
+            route = _stage_route_box(step.stage_route)
+            route.currentIndexChanged.connect(lambda _: self._apply(step, stage_route=route.currentData()))
+            row("上报通道", route)
+            stage_edit = QLineEdit(step.stage)
+            stage_edit.editingFinished.connect(lambda: self._apply(step, stage=stage_edit.text().strip()))
+            row("上报哪个阶段", stage_edit)
         elif step.action == "input":
             text = QLineEdit(step.text)
             text.editingFinished.connect(lambda: self._apply(step, text=text.text()))
@@ -798,6 +821,10 @@ class BlockEditor(QDialog):
 
     def _change_action(self, step: Step, action: str) -> None:
         step.action = action
+        if action in RECIPES:
+            from copy import deepcopy
+            step.options = deepcopy(RECIPES[action].defaults)
+            step.match = None
         if action in ("tap", "long_press", "shot", "check") and step.match is None:
             step.match = Match(by="press", key=(self.game.key_options() or ["bag"])[0])
         if action == "shot" and not step.file:
@@ -1106,6 +1133,8 @@ class FlowItemDialog(QDialog):
         self._step_tabs = QTabWidget()
         self._step_tabs.setDocumentMode(True)
         _block_steps = list(self.block.steps) if self.block is not None else []
+        self._repeat_key = (len(_block_steps) == 1 and _block_steps[0].is_key_press
+                            and (item.get("block") == "press_until_visible" or "attempts" in item))
         form_widget = QWidget()
         # 主表单（第 1 步那页）起个名字：控件多了以后
         # ``dialog.findChild(QFormLayout)`` 会拿到**最后创建**的那个
@@ -1119,7 +1148,10 @@ class FlowItemDialog(QDialog):
         self.edit_name = QLineEdit(str(item.get("label") or ""))
         self.edit_name.setPlaceholderText(f"留空 = 用积木原名「{origin}」")
 
-        self.edit_file = QLineEdit(str(item.get("file") or ""))
+        self._step_file = (len(_block_steps) == 1 and _block_steps[0].action == "shot"
+                           and not item.get("file"))
+        step_file = (item.get("overrides") or {}).get("file") if self._step_file else ""
+        self.edit_file = QLineEdit(str(step_file or item.get("file") or ""))
         self.edit_file.setPlaceholderText("留空 = 用积木默认的产出图")
 
         self.spin_wait = SafeDoubleSpinBox()
@@ -1129,6 +1161,9 @@ class FlowItemDialog(QDialog):
         self.spin_wait.setSuffix(" 秒")
         self.spin_wait.setSpecialValueText("（用积木默认）")
         raw = item.get("after_wait")
+        if self._repeat_key:
+            overrides = item.get("overrides") or {}
+            raw = overrides.get("after_wait", overrides.get("steps", {}).get("1", {}).get("after_wait", raw))
         self.spin_wait.setValue(float(raw) if raw is not None else -1.0)
 
         self.box_missing = SafeComboBox()
@@ -1154,6 +1189,15 @@ class FlowItemDialog(QDialog):
         self.edit_masks.setPlaceholderText("左,上,右,下; 左,上,右,下 —— 留空 = 不遮")
 
         self.edit_when = QLineEdit(_match_text(item.get("when")))
+        unless = item.get("unless") or {}
+        self.edit_unless = QLineEdit(_match_text(unless))
+        self.edit_unless.setPlaceholderText("例如 OCR:收起")
+        self.edit_unless_region = QLineEdit(_rect_text(unless.get("region")))
+        self.edit_image_group = QLineEdit(str(item.get("image_group") or ""))
+        self.edit_fallback_text = QLineEdit(str(item.get("fallback_text") or ""))
+        self.spin_attempts = SafeSpinBox()
+        self.spin_attempts.setRange(1, 20)
+        self.spin_attempts.setValue(int(item.get("attempts", 1)))
         self.edit_when.setPlaceholderText(
             "OCR:主界面　或　coords:x,y　或　用右边按钮拾取（推荐）")
 
@@ -1218,11 +1262,15 @@ class FlowItemDialog(QDialog):
         self.edit_ovr_after = QLineEdit(str(ovr.get("after_text") or ""))
         self.edit_ovr_after.setPlaceholderText(
             "留空 = 不点；可填 {{server}} 这类调度器字段")
+        self.box_ovr_route = _stage_route_box(ovr.get("stage_route", ""), inherit=True)
         self.box_ovr_stage = SafeComboBox()
+        self.box_ovr_stage.addItem("用积木默认", "")
         self.box_ovr_stage.setEditable(True)
         for _label, _value in STAGE_CHOICES:
             self.box_ovr_stage.addItem(_label, _value)
-        _cur_stage = str(ovr.get("stage") or "")
+        default_stage = (_block_steps[0].stage if _block_steps and
+                         _block_steps[0].action == "report_stage" else "")
+        _cur_stage = str(ovr.get("stage") or default_stage)
         if _cur_stage:
             _idx = self.box_ovr_stage.findData(_cur_stage)
             if _idx >= 0:
@@ -1405,6 +1453,9 @@ class FlowItemDialog(QDialog):
         # 坐标型积木如果带 region（「框选区域随机点」），这里也要能改——
         # 不然流程项里只能改"点哪"，改不了"随机范围有多大"，
         # 而范围大小恰恰是那块积木唯一需要调的东西。
+        self._picked_size = None
+        self._default_ocr_text = cur_text
+        self._default_ocr_region = _parse_rect(cur_region)
         cur_coords_region = ""
         if cur_match is not None and cur_match.region:
             cur_coords_region = _rect_text(cur_match.region)
@@ -1504,6 +1555,7 @@ class FlowItemDialog(QDialog):
             form.addRow("<b>至少几个字</b>", self.edit_ovr_min_chars)
             rows_added += 1
         if "stage" in getattr(self, "_caps", {}):
+            form.addRow("<b>上报通道</b>", self.box_ovr_route)
             form.addRow("<b>上报哪个阶段</b>", self.box_ovr_stage)
             rows_added += 1
         if "contains" in caps:
@@ -1564,15 +1616,44 @@ class FlowItemDialog(QDialog):
             label = "<b>本次最多等多久</b>" if only_timeout else "本次超时"
             form.addRow(label, self.edit_ovr_timeout)
             rows_added += 1
+        self.recipe_options = None
+        if _block_steps and _block_steps[0].action in RECIPES:
+            configured = ovr.get("steps", {}).get("1", {}).get("options", ovr.get("options"))
+            self.recipe_options = RecipeButton(_block_steps[0], self.game, configured, self)
+            self.recipe_options.is_instance = True
+            form.addRow("本次采集参数", self.recipe_options)
+            rows_added += 1
+        self.scroll_options = None
+        if _block_steps and _block_steps[0].action == "scroll_shots":
+            configured = {**ovr.get("scroll", {}), **ovr.get("steps", {}).get("1", {}).get("scroll", {})}
+            self.scroll_options = ScrollOptionsButton(self, self.game, _block_steps[0], configured)
+            form.addRow("本次滚动连拍", self.scroll_options)
+            rows_added += 1
         if "duration_ms" in caps:
             form.addRow("<b>划屏时长</b>", self.spin_duration)
             rows_added += 1
         form.addRow(_form_separator())
+        self.pending_ocr_fields = []
         if "file" in caps:
             form.addRow("产出文件名", self.edit_file)
             rows_added += 1
+            if self.block and (self.block.key == "conditional_ocr" or self.block.key.startswith("conditional_ocr_")):
+                self.ocr_source_box = SafeComboBox()
+                self.ocr_source_box.addItem("选择已配置的返回字段…", "")
+                for rule in self.game.result_ocr:
+                    for src in rule["source"].split(";"):
+                        name = src.strip().replace("{n}", "1")
+                        self.ocr_source_box.addItem(f'{rule["fieldName"]} · {src.strip()}', name)
+                self.ocr_source_box.activated.connect(
+                    lambda i: self.edit_file.setText(self.ocr_source_box.itemData(i)) if i else None)
+                controls = QHBoxLayout()
+                controls.addWidget(self.ocr_source_box, 1)
+                new_field = QPushButton("新建字段…")
+                new_field.clicked.connect(self._new_ocr_field)
+                controls.addWidget(new_field)
+                form.addRow("条件 OCR", controls)
         if "after_wait" in caps:
-            form.addRow("点完等多久", self.spin_wait)
+            form.addRow("按键后等多久" if self._repeat_key else "点完等多久", self.spin_wait)
             rows_added += 1
         form.addRow("找不到时", self.box_missing)
         if "crop" in caps:
@@ -1582,6 +1663,15 @@ class FlowItemDialog(QDialog):
             form.addRow("遮罩区域", self.edit_masks)
             rows_added += 1
         form.addRow("前置条件", _when_row(self, self.edit_when))
+        form.addRow("停止按键的条件" if self._repeat_key else "命中时跳过", self.edit_unless)
+        form.addRow("检查区域" if self._repeat_key else "跳过条件区域",
+                    _region_row(self, self.edit_unless_region, self.game))
+        if self._repeat_key:
+            form.addRow("最多按几次", self.spin_attempts)
+        if any(s.action in ("shot", "scroll_shots") for s in _block_steps) or (self.block and self.block.file):
+            form.addRow("截图大类", self.edit_image_group)
+        if any(s.action == "tap" and s.match and s.match.by == "ocr" for s in _block_steps):
+            form.addRow("备用按钮文字", self.edit_fallback_text)
         # 调度器字段：只有分支积木才加这一行（key 输入框 + 「用在哪里」下拉）
         if self.edit_dyn_field is not None and self.box_dyn_target is not None:
             dyn_row = QWidget()
@@ -1626,6 +1716,12 @@ class FlowItemDialog(QDialog):
     def invalid_fields(self) -> list[str]:
         """填了但格式不对的字段（保存前拦下来，不能静默丢弃）。"""
         bad: list[str] = []
+        if self.item.get("block") == "press_until_visible" and not self.edit_unless.text().strip():
+            bad.append("请填写按键停止条件")
+        if self.edit_unless.text().strip() and not _parse_match(self.edit_unless.text()):
+            bad.append("命中时跳过")
+        if self.edit_unless_region.text().strip() and not _parse_rect(self.edit_unless_region.text()):
+            bad.append("跳过条件区域")
         if self.edit_crop.text().strip() and _parse_rect(self.edit_crop.text()) is None:
             bad.append("裁切区域")
         if self.edit_masks.text().strip() and _parse_masks(self.edit_masks.text()) is None:
@@ -1682,6 +1778,7 @@ class FlowItemDialog(QDialog):
             "score_min": getattr(self, "edit_ovr_score", None),
             "min_chars": getattr(self, "edit_ovr_min_chars", None),
             "stage": getattr(self, "box_ovr_stage", None),
+            "stage_route": self.box_ovr_route,
             "timeout": getattr(self, "edit_ovr_timeout", None),
             "contains": getattr(self, "chk_ovr_contains", None),
             "key": getattr(self, "box_ovr_key", None),
@@ -1744,11 +1841,16 @@ class FlowItemDialog(QDialog):
             box.addRow("至少几个字", w)
             widgets["min_chars"] = w
         if "stage" in caps:
+            group = (self.item.get("overrides") or {}).get("steps", {}).get(str(index), {})
+            route = _stage_route_box(group.get("stage_route", ""), inherit=True)
+            box.addRow("上报通道", route)
+            widgets["stage_route"] = route
             w = SafeComboBox()
+            w.addItem("用积木默认", "")
             w.setEditable(True)
             for _label, _value in STAGE_CHOICES:
                 w.addItem(_label, _value)
-            cur_stage = str(getattr(step, "stage", "") or "")
+            cur_stage = str(group.get("stage") or "")
             if cur_stage:
                 _i = w.findData(cur_stage)
                 if _i >= 0:
@@ -1776,6 +1878,17 @@ class FlowItemDialog(QDialog):
                                  + (f"（当前 {_cur:g} 秒）" if _cur else ""))
             box.addRow("<b>等待秒数</b>", w)
             widgets["seconds"] = w
+        if step.action in RECIPES:
+            existing = (self.item.get("overrides") or {}).get("steps", {}).get(str(index), {})
+            button = RecipeButton(step, self.game, existing.get("options"), self)
+            button.is_instance = True
+            widgets["options"] = button
+            box.addRow("本次采集参数", button)
+        if step.action == "scroll_shots":
+            existing = (self.item.get("overrides") or {}).get("steps", {}).get(str(index), {})
+            button = ScrollOptionsButton(self, self.game, step, existing.get("scroll"))
+            widgets["scroll"] = button
+            box.addRow("本次滚动连拍", button)
         if "duration_ms" in caps:
             w = SafeDoubleSpinBox()
             w.setRange(-1.0, 5000.0)
@@ -1825,80 +1938,50 @@ class FlowItemDialog(QDialog):
             stack.extend(getattr(step, "else_steps", []) or [])
         return False
 
+    def _new_ocr_field(self):
+        from .page_ocr_results import FieldDialog
+        source = self.edit_file.text().strip() or self.block.steps[0].file
+        existing = {row["fieldKey"] for row in self.game.result_ocr + self.pending_ocr_fields}
+        editor = FieldDialog(self.game, {"source": source}, existing, self)
+        if editor.exec():
+            rule = editor.value
+            self.pending_ocr_fields.append(rule)
+            name = rule["source"].split(";")[0].strip().replace("{n}", "1")
+            self.edit_file.setText(name)
+            self.ocr_source_box.addItem(rule["fieldName"] + " · " + name, name)
+            self.ocr_source_box.setCurrentIndex(self.ocr_source_box.count()-1)
+
     def _pick_skip_region(self) -> None:
-        """框一块**不要点**的区域，追加到「跳过区块」里。
-
-        做一次性的临时行来借拾取动作：``_region_row`` 里那套
-        "挪开窗口 → 截图 → 拖框 → 写回" 已经调好了，没必要重写一遍。
-        """
-        from .picker import _alive, pick_region
-
-        holder = QLineEdit(self.edit_ovr_skip.text())
-        row = _region_row(self, holder, self.game, "跳过区块")
-        button = row.findChild(QPushButton)
-        if button is not None:
-            button.click()
-        new_text = holder.text().strip()
-        if not new_text:
-            return
-        current = self.edit_ovr_skip.text().strip()
-        self.edit_ovr_skip.setText(f"{current}; {new_text}" if current else new_text)
+        """框选成功后，把新区域追加到已有的跳过区块。"""
+        region = _pick_with_move(self, self.game)
+        if region is not None:
+            current = self.edit_ovr_skip.text().strip()
+            self.edit_ovr_skip.setText("; ".join(filter(None, (current, _rect_text(region)))))
 
     def _pick_after_text(self) -> None:
-        """拾取「轮完再点」那一项：框一块区域 → 认出里面的字 → 挑一个。
+        """从框选的那一帧读取可选项，编辑器一直保持打开。"""
+        from .ocr_probe import list_png_texts
+        from .picker import pick_region_with_image
 
-        为什么值得多做这一步：这一项在真实游戏里往往是「天下无双」这种
-        每行都出现的名字，手打容易打错一个字就整步废掉。框一下直接从识别
-        结果里挑，选出来的字符串和 OCR 看到的一字不差。
-
-        认不出（没配 OCR 地址、服务没起）就什么都不改，让用户继续手打——
-        拾取失败不该把已经填好的内容清掉。
-        """
-        from .picker import _alive, pick_region_at_window_size
-
-        top = self.window()
-        original_pos = None
-        size: tuple[int, int] = ()
-        rect = None
-        data: bytes | None = None
-        try:
-            if top is not None and _alive(top):
-                original_pos = top.pos()
-            rect, size = pick_region_at_window_size(
-                self.game.width, self.game.height, hide_widget=top,
-                window_title=self.game.name)
-            if rect is not None and size and len(size) == 2:
-                # 拾取时已经截过图，但 pick_region 只把区域带回来，没带像素，
-                # 这里按同一个窗口再抓一次——窗口还在，代价就是一次 BitBlt。
-                # 要的是 **BGRA 原始字节**（OCR 那条链路吃的就是这个），
-                # 不是 Capture 里的 QImage。
-                from .picker import find_game_window, grab_client_bytes, window_client_rect
-
-                hwnd = find_game_window(self.game.name,
-                                        expected_size=(size[0], size[1]))
-                if hwnd:
-                    grabbed = grab_client_bytes(hwnd)
-                    if grabbed is not None:
-                        data = grabbed[0]
-                        # 用实际抓到的尺寸，别用框选时那个（窗口可能刚变过）
-                        size = (window_client_rect(hwnd) or (0, 0, size[0], size[1]))[2:]
-        finally:
-            if top is not None and original_pos is not None and _alive(top):
-                top.move(original_pos)
-
-        if rect is None or data is None:
+        with _moved_for_pick(self, self.game):
+            snap = pick_region_with_image(self.game.width, self.game.height,
+                                          window_title=self.game.window_hint())
+        if snap is None:
             return
 
-        from .ocr_probe import list_texts
+        def recognize(ocr):
+            return list_png_texts(_ocr_crop_png(snap.image, snap.shot_region), ocr)
 
-        texts = list_texts(data, size[0], size[1], region=rect)
+        texts = _run_ocr(self, recognize)
+        if texts is None:
+            return
         if not texts:
             from PySide6.QtWidgets import QMessageBox
 
             QMessageBox.information(
                 self, "没认出文字",
                 "这块区域里没识别出文字。\n\n"
-                "检查「发布」页里的 OCR 服务地址是否填了、服务是否启动；"
+                "检查「设置」页里的 OCR 服务地址是否填了、服务是否启动；"
                 "也可以直接手动输入。")
             return
 
@@ -1919,52 +2002,29 @@ class FlowItemDialog(QDialog):
         拾完如果真实尺寸和脚本声明不一致，**直接把脚本分辨率改成真实的**，
         让坐标系和窗口对齐，而不是每次都换算。
         """
-        from .picker import _alive, pick_point_detail
+        from .picker import pick_point_detail
 
         if self.spin_ovr_x is None or self.spin_ovr_y is None:
             return
-        top = self.window()
-        original_pos = None
-        detail = None
-        try:
-            if top is not None and _alive(top):
-                original_pos = top.pos()
-                target = _pick_position(top, self.game.name)
-                if target is not None:
-                    top.move(target)
-                from PySide6.QtWidgets import QApplication
-                QApplication.processEvents()
-            detail = pick_point_detail(
-                int(self.game.width), int(self.game.height),
-                window_title=self.game.window_hint())
-        finally:
-            if original_pos is not None and _alive(top):
-                try:
-                    top.move(original_pos)
-                except RuntimeError:
-                    pass
+        with _moved_for_pick(self, self.game):
+            detail = pick_point_detail(self.game.width, self.game.height,
+                                       window_title=self.game.window_hint())
         if detail is None:
             return
         point, shot = detail
+        self._picked_size = shot
+        self.spin_ovr_x.setMaximum(shot[0])
+        self.spin_ovr_y.setMaximum(shot[1])
         self.spin_ovr_x.setValue(int(point[0]))
         self.spin_ovr_y.setValue(int(point[1]))
 
-        # 真实窗口和脚本声明不一致 → 把脚本分辨率对齐到真实窗口。
-        # 不这么做的话，这条坐标在别的步骤、以及以后每次拾取时都要被换算，
-        # 到处是隐性偏差。
-        if shot and len(shot) == 2 and shot[0] > 0 and shot[1] > 0:
-            if (int(shot[0]), int(shot[1])) != (int(self.game.width), int(self.game.height)):
-                old = (int(self.game.width), int(self.game.height))
-                self.game.width, self.game.height = int(shot[0]), int(shot[1])
-                QMessageBox.information(
-                    self, "已按实际窗口尺寸取点",
-                    f"截到的游戏窗口是 {shot[0]}×{shot[1]}，"
-                    f"脚本里原来写的是 {old[0]}×{old[1]}。\n\n"
-                    f"这次拾取直接按真实窗口取的，点哪就是哪——"
-                    f"坐标 ({point[0]}, {point[1]}) 没有做任何缩放。\n\n"
-                    f"同时已把本游戏的分辨率改成 {shot[0]}×{shot[1]}，"
-                    "让脚本坐标系和真实窗口对齐。\n"
-                    "记得点右上角「保存」。")
+        old = (self.game.width, self.game.height)
+        if shot != old:
+            QMessageBox.information(
+                self, "已按实际窗口尺寸取点",
+                f"拾取坐标为 ({point[0]}, {point[1]})，游戏窗口为 {shot[0]}×{shot[1]}。\n"
+                f"点「保存」后，本游戏的分辨率将从 {old[0]}×{old[1]} 改为 "
+                f"{shot[0]}×{shot[1]}。")
 
     def _pick_offset_point(self) -> None:
         """点取「相对位移」：截一张游戏画面，让用户直接点要点的位置。
@@ -1981,33 +2041,30 @@ class FlowItemDialog(QDialog):
            整图识别会丢掉小字）；
         2. 在识别结果里找「识别文字」命中的那一段，取它的中心。
         """
-        from .picker import _alive, pick_point
+        from .picker import pick_point_with_capture
+        from .ocr_probe import text_block_centre
 
-        top = self.window()
-        original_pos = None
-        try:
-            if top is not None and _alive(top):
-                original_pos = top.pos()
-                target = _pick_position(top, self.game.name)
-                if target is not None:
-                    top.move(target)
-                from PySide6.QtWidgets import QApplication
-                QApplication.processEvents()
-
-            point = pick_point(int(self.game.width), int(self.game.height),
-                               window_title=self.game.window_hint())
-        finally:
-            if original_pos is not None and _alive(top):
-                try:
-                    top.move(original_pos)
-                except RuntimeError:
-                    pass
-
-        if point is None:
+        with _moved_for_pick(self, self.game):
+            picked = pick_point_with_capture(self.game.width, self.game.height,
+                                              window_title=self.game.window_hint())
+        if picked is None:
             return
+        point, capture = picked
+        text = self.edit_ovr_text.text().strip() or self._default_ocr_text
+        region = _parse_rect(self.edit_ovr_region.text()) or self._default_ocr_region
+        if region:
+            region = _region_to_shot(region, self.game, capture.shot_width, capture.shot_height)
 
-        centre = self._text_centre()
+        def recognize(ocr):
+            data = bytes(capture.image.constBits())
+            centre = text_block_centre(data, capture.shot_width, capture.shot_height,
+                                       text, region, ocr)
+            return centre or ()
+
+        centre = _run_ocr(self, recognize) if text else ()
         if centre is None:
+            return
+        if not centre:
             QMessageBox.information(
                 self, "没找到基准点",
                 "没能在「本次限定区域」里认出识别文字，算不出相对位移。\n\n"
@@ -2024,26 +2081,6 @@ class FlowItemDialog(QDialog):
             f"识别到的文字中心：({centre[0]}, {centre[1]})\n"
             f"你点的位置：({point[0]}, {point[1]})\n\n"
             f"相对位移 = [{dx}, {dy}]（已填好）")
-
-    def _text_centre(self) -> tuple[int, int] | None:
-        """按当前限定区域裁图识别，返回「识别文字」命中段的框中心。"""
-        text = self.edit_ovr_text.text().strip()
-        if not text:
-            return None
-        region = _parse_rect(self.edit_ovr_region.text())
-        try:
-            from .picker import find_game_window, grab_client_bytes
-            from .ocr_probe import text_block_centre
-        except Exception:  # noqa: BLE001
-            return None
-        hwnd = find_game_window(self.game.name)
-        if not hwnd:
-            return None
-        grabbed = grab_client_bytes(hwnd)
-        if grabbed is None:
-            return None
-        data, width, height = grabbed
-        return text_block_centre(data, width, height, text, region)
 
     def _chosen_key(self):
         """当前选的按键。系统键手输数字要转成 **int**，别写成字符串。
@@ -2096,6 +2133,8 @@ class FlowItemDialog(QDialog):
         拒绝，等于把积木换成另一种动作。
         """
         ovr: dict = {}
+        if self._repeat_key and self.spin_wait.value() >= 0:
+            ovr["after_wait"] = round(self.spin_wait.value(), 3)
         text = self.edit_ovr_text.text().strip()
         if text:
             ovr["text"] = text
@@ -2143,12 +2182,12 @@ class FlowItemDialog(QDialog):
         # "没能落到任何一步上" → 整份流程跑不起来。
         # 只写"这块积木能覆盖的参数"才安全。
         if "stage" in getattr(self, "_caps", {}):
-            _stage = self.box_ovr_stage.currentText().strip()
-            _stage_data = self.box_ovr_stage.currentData()
-            if _stage_data:
-                ovr["stage"] = str(_stage_data)
-            elif _stage:
-                ovr["stage"] = _stage
+            route = self.box_ovr_route.currentData()
+            if route:
+                ovr["stage_route"] = route
+            stage = self._stage_value(self.box_ovr_stage)
+            if stage:
+                ovr["stage"] = stage
         timeout_text = self.edit_ovr_timeout.text().strip()
         if timeout_text:
             try:
@@ -2191,6 +2230,13 @@ class FlowItemDialog(QDialog):
         if duration >= 0:
             ovr["duration_ms"] = int(round(duration))
 
+        if self._step_file and self.edit_file.text().strip():
+            ovr["file"] = self.edit_file.text().strip()
+        if self.recipe_options is not None and self.recipe_options.override is not None:
+            ovr["options"] = self.recipe_options.override
+        if self.scroll_options is not None and self.scroll_options.overrides:
+            ovr["scroll"] = dict(self.scroll_options.overrides)
+
         # ---- 第 2 步及之后 -------------------------------------------------
         #
         # 每步各自一份参数，写进 overrides["steps"]["<序号>"]。
@@ -2208,11 +2254,18 @@ class FlowItemDialog(QDialog):
         return ovr
 
     @staticmethod
+    def _stage_value(box) -> str:
+        text = box.currentText().strip()
+        if text == box.itemText(box.currentIndex()):
+            return box.currentData() or ""
+        return text
+
+    @staticmethod
     def _collect_step_group(widgets: dict) -> dict:
         """收某一页（第 2 步及之后）填了的参数。留空 = 不覆盖。"""
         out: dict = {}
         for key in ("text", "value", "region", "score_min", "min_chars",
-                    "stage", "timeout", "seconds"):
+                    "timeout", "seconds"):
             w = widgets.get(key)
             if w is None:
                 continue
@@ -2236,6 +2289,17 @@ class FlowItemDialog(QDialog):
                     pass
             else:
                 out[key] = raw
+        if "options" in widgets and widgets["options"].override is not None:
+            out["options"] = widgets["options"].override
+        if "scroll" in widgets and widgets["scroll"].overrides:
+            out["scroll"] = dict(widgets["scroll"].overrides)
+        if "stage" in widgets:
+            stage = FlowItemDialog._stage_value(widgets["stage"])
+            if stage:
+                out["stage"] = stage
+            route = widgets["stage_route"].currentData()
+            if route:
+                out["stage_route"] = route
         w = widgets.get("contains")
         if w is not None and w.currentIndex():
             out["contains"] = w.currentIndex() == 1
@@ -2262,20 +2326,41 @@ class FlowItemDialog(QDialog):
                   "<b>区域</b> 写 左,上,右,下（如 100,200,600,900）"
                 + hint)
             return
+        if self.pending_ocr_fields:
+            self.game.result_ocr.extend(self.pending_ocr_fields)
+            self.pending_ocr_fields.clear()
+        if self._picked_size is not None:
+            self.game.width, self.game.height = self._picked_size
         super().accept()
 
     def result_patch(self) -> dict:
         """要写回流程项的字段（空值 = 删掉该覆盖，回落到积木默认）。"""
         patch: dict = {}
+        if self.spin_attempts.value() > 1:
+            patch["attempts"] = self.spin_attempts.value()
+        unless_text = self.edit_unless.text().strip()
+        original = self.item.get("unless")
+        unless = dict(original) if original and unless_text == _match_text(original) else _parse_match(unless_text)
+        if unless:
+            region = _parse_rect(self.edit_unless_region.text())
+            if region:
+                unless["region"] = region
+            elif unless.get("by") == "ocr":
+                unless.pop("region", None)
+            patch["unless"] = unless
+        if group := self.edit_image_group.text().strip():
+            patch["image_group"] = group
+        if fallback := self.edit_fallback_text.text().strip():
+            patch["fallback_text"] = fallback
         name = self.edit_name.text().strip()
         origin = self.block.label if self.block else ""
         if name and name != origin:
             patch["label"] = name
         file_name = self.edit_file.text().strip()
-        if file_name:
+        if file_name and not self._step_file:
             patch["file"] = file_name
         wait = float(self.spin_wait.value())
-        if wait >= 0:
+        if wait >= 0 and not self._repeat_key:
             patch["after_wait"] = round(wait, 3)
         missing = ["", "retry", "skip", "stop"][self.box_missing.currentIndex()]
         if missing:
@@ -2286,7 +2371,9 @@ class FlowItemDialog(QDialog):
         masks = _parse_masks(self.edit_masks.text())
         if masks:
             patch["masks"] = masks
-        when = _parse_match(self.edit_when.text())
+        original_when = self.item.get("when")
+        text = self.edit_when.text()
+        when = original_when if text == _match_text(original_when) else _parse_match(text)
         if when:
             patch["when"] = when
         # 调度器字段：只有分支积木才有这一行；留空就删掉（回落到"不看调度器"）
@@ -2334,7 +2421,7 @@ def _when_row(dialog: QWidget, line: QLineEdit) -> QWidget:
         "生成后：未勾 → 执行点击；已勾 → 自动跳过。")
 
     def _pick() -> None:
-        from .picker import _alive, pick_region
+        from .picker import _alive
         from .ocr_probe import bright_ratio_of
 
         game = _game_of(dialog)
@@ -2409,36 +2496,28 @@ def _when_row(dialog: QWidget, line: QLineEdit) -> QWidget:
     return holder
 
 
-def _pick_with_move(dialog: QWidget, game, point_mode: bool = False):
-    """把对话框挪开 → 拾取 → 挪回来。区域/取点共用这一段。"""
-    from .picker import _alive, pick_region
+@contextmanager
+def _moved_for_pick(dialog: QWidget, game):
+    """移开编辑器。隐藏正在 exec 的对话框会让 Qt 提前结束本次编辑。"""
+    from .picker import _alive
 
     top = dialog.window()
-    original_pos = None
+    original = top.pos()
+    target = _pick_position(top, game.window_hint())
+    if target is not None:
+        top.move(target)
     try:
-        if _alive(top):
-            original_pos = top.pos()
-            target = _pick_position(top, game.name)
-            if target is not None:
-                top.move(target)
-            from PySide6.QtWidgets import QApplication
-            QApplication.processEvents()
-        if point_mode:
-            from .picker import pick_point
-            return pick_point(int(game.width), int(game.height),
-                              window_title=game.window_hint())
-        return pick_region(int(game.width), int(game.height),
-                           hide_widget=None, window_title=game.window_hint())
+        yield
     finally:
-        if original_pos is not None and _alive(top):
-            try:
-                top.move(original_pos)
-            except RuntimeError:
-                pass
+        if target is not None and _alive(top):
+            top.move(original)
 
-    button.clicked.connect(_pick)
-    box.addWidget(button)
-    return holder
+
+def _pick_with_move(dialog: QWidget, game):
+    from .picker import pick_region
+
+    with _moved_for_pick(dialog, game):
+        return pick_region(int(game.width), int(game.height), window_title=game.window_hint())
 
 
 def _game_of(dialog: QWidget):
@@ -2477,36 +2556,9 @@ def _region_row(dialog: QWidget, line: QLineEdit, game: Game,
         "  python tools\\pick_coords.py <游戏窗口标题>")
 
     def _pick() -> None:
-        from .picker import _alive, pick_region
+        from .picker import _alive
 
-        # 拾取前后的窗口操作要**尽可能少**。
-        #
-        # 反复踩到的崩溃是 qwindows.dll+0x5c135 的 `mov rcx,[rbx+0x68]`
-        # ——传入的对象指针是 NULL，也就是对已销毁的 QWindow 后端做窗口
-        # 操作。所以这里只做"挪开让出画面"和"挪回来"两件事，
-        # 其余 show/raise/activate/setWindowOpacity 一概不碰。
-        #
-        # 关于挪到哪：**不能写死屏幕左上角**，那样对话框会跑到屏幕角落，
-        # 看着完全不像 studio 的一部分。这里按"主窗口中心"来算，
-        # 让对话框留在用户视线附近，同时避开游戏窗口所在的区域。
-        top = dialog.window()
-        original_pos = None
-        try:
-            if _alive(top):
-                original_pos = top.pos()
-                target = _pick_position(top, game.name)
-                if target is not None:
-                    top.move(target)
-                from PySide6.QtWidgets import QApplication
-                QApplication.processEvents()
-            region = pick_region(int(game.width), int(game.height), hide_widget=None,
-                                 window_title=game.window_hint())
-        finally:
-            if original_pos is not None and _alive(top):
-                try:
-                    top.move(original_pos)
-                except RuntimeError:
-                    pass
+        region = _pick_with_move(line.window(), game)
         if not _alive(line):
             return
         if region is None:
@@ -2587,19 +2639,74 @@ def _ocr_region_text(game, dialog: QWidget | None = None) -> tuple[str, str]:
 
     from .ocr_probe import read_png_region_text
 
-    png = _image_to_png(snap.image)
-    if not png:
-        return "", "拿到的截图是空的，再点一次试试。"
-    # 注意：这里给的是 **PNG**，所以用 read_png_region_text。
-    # 把 PNG 塞进 read_region_text（它要的是 BGRA 原始像素）会长度对不上，
-    # 直接返回空串，表现出来就是"随便框哪都认不出字"。
-    text = read_png_region_text(png, snap.shot_region)
+    def recognize(ocr):
+        png = _ocr_crop_png(snap.image, snap.shot_region)
+        return read_png_region_text(png, ocr=ocr)
+
+    text = _run_ocr(dialog, recognize)
+    if text is None:
+        return "", ""
     if not text:
         return "", ("框里没认出字。\n"
                     "• 框太小或框歪了（把整行字都框进去，宽一点没关系）\n"
                     "• OCR 服务没开（「设置」页里配的地址）\n"
                     "• 那块本来就没什么字")
     return text, ""
+
+
+def _ocr_crop_png(image, region) -> bytes:
+    from .ocr_probe import CROP_MARGIN
+
+    left, top, right, bottom = region
+    box = QRect(left, top, right - left, bottom - top)
+    box = box.adjusted(-CROP_MARGIN, -CROP_MARGIN, CROP_MARGIN, CROP_MARGIN)
+    box = box.intersected(image.rect())
+    return _image_to_png(image.copy(box)) if not box.isEmpty() else b""
+
+
+def _run_ocr(parent, recognize):
+    """让用户可以取消慢请求。后台线程只持有截图及识别参数。"""
+    from concurrent.futures import Future
+    from threading import Thread
+
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QProgressDialog
+    from .ocr_probe import _service_ocr
+    from .picker import _alive
+
+    # 在主线程取当前工作区配置。后台请求只持有地址和截图。
+    owner = parent
+    while owner is not None and getattr(owner, "ws", None) is None:
+        owner = owner.parentWidget()
+    url = owner.ws.settings.ocr_url if owner is not None else None
+    result = Future()
+
+    def worker():
+        try:
+            result.set_result(recognize(_service_ocr(url)))
+        except Exception as error:
+            result.set_exception(error)
+
+    progress = QProgressDialog("正在识别所选画面…", "取消", 0, 0, parent)
+    progress.setWindowTitle("OCR 识别")
+    progress.setMinimumDuration(0)
+    poll = QTimer(progress)
+
+    def finish_if_ready():
+        if result.done():
+            progress.accept()
+
+    poll.timeout.connect(finish_if_ready)
+    poll.start(30)
+    Thread(target=worker, daemon=True, name="studio-ocr").start()
+    try:
+        if progress.exec() == QDialog.Accepted and result.done():
+            return result.result()
+        return None
+    finally:
+        if _alive(progress):
+            poll.stop()
+            progress.deleteLater()
 
 
 def _image_to_png(image) -> bytes:
@@ -2645,15 +2752,9 @@ def _text_with_ocr_row(dialog: QWidget, line: QLineEdit, game_of) -> QWidget:
         game = game_of()
         if game is None:
             return
-        from PySide6.QtWidgets import QApplication, QMessageBox
-
         from .picker import _alive
 
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            text, why = _ocr_region_text(game, dialog)
-        finally:
-            QApplication.restoreOverrideCursor()
+        text, why = _ocr_region_text(game, line.window())
         if not _alive(line):
             return
         if not text:

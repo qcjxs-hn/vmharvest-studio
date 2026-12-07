@@ -25,12 +25,9 @@ CROP_MARGIN = 6
 def crop_image_bytes(data: bytes, width: int, height: int,
                      region: Iterable[int] | None) -> tuple[bytes, int, int]:
     """把 BGRA 原始像素裁到 ``region``，返回 ``(png_bytes, dx, dy)``。"""
+    if width <= 0 or height <= 0 or len(data) < width * height * 4:
+        return b"", 0, 0
     left, top = 0, 0
-    try:
-        from PIL import Image
-    except ImportError:
-        return _encode_png(data, width, height), 0, 0
-
     if region:
         try:
             left = max(0, int(region[0]) - CROP_MARGIN)
@@ -46,10 +43,11 @@ def crop_image_bytes(data: bytes, width: int, height: int,
     else:
         right, bottom = width, height
 
-    # 字节数和宽高对不上就别硬喂给 PIL：frombuffer 会抛 ValueError，
-    # 截屏偶尔拿回半帧（窗口刚变大/刚启动）时不能让上层崩溃。
-    if len(data) < width * height * 4:
-        return b"", 0, 0
+    try:
+        from PIL import Image
+    except ImportError:
+        return _encode_png(data, width, height, left, top, right, bottom), left, top
+
     try:
         image = Image.frombuffer("RGBA", (width, height), data, "raw", "BGRA", 0, 1)
         crop = image.crop((left, top, right, bottom)).convert("RGB")
@@ -60,14 +58,14 @@ def crop_image_bytes(data: bytes, width: int, height: int,
     return buffer.getvalue(), left, top
 
 
-def _encode_png(data: bytes, width: int, height: int) -> bytes:
-    """没有 PIL 时，退回"不裁"，但仍要把 BGRA 转成 PNG 交给 OCR。"""
+def _encode_png(data: bytes, width: int, height: int, left: int, top: int,
+                right: int, bottom: int) -> bytes:
+    """用 Qt 编码选区，支持未安装 Pillow 的环境。"""
     try:
         from PySide6.QtGui import QImage
     except ImportError:
         return b""
     image = QImage(data, width, height, width * 4, QImage.Format_RGB32)
-    buffer = io.BytesIO()
     # QImage 不能直接写 bytes，用 Qt 的保存到 QBuffer
     try:
         from PySide6.QtCore import QBuffer, QByteArray
@@ -75,7 +73,7 @@ def _encode_png(data: bytes, width: int, height: int) -> bytes:
         array = QByteArray()
         buf = QBuffer(array)
         buf.open(QBuffer.WriteOnly)
-        image.copy().save(buf, "PNG")
+        image.copy(left, top, right - left, bottom - top).save(buf, "PNG")
         buf.close()
         return bytes(array.data())
     except Exception:  # noqa: BLE001
@@ -273,36 +271,32 @@ def _norm(text: str) -> str:
     return "".join(keep)
 
 
-def _service_ocr():
-    """拿到 studio 配置里那个 OCR 服务地址，建一个可用的识别器。"""
-    try:
-        from .model import Settings
-        import urllib.request
-        import json
+class _HttpOcr:
+    name = "studio-http"
+
+    def __init__(self, url: str):
+        self.url = url.strip().rstrip("/")
+
+    def recognize(self, png: bytes, width: int = 0, height: int = 0):
         import base64
+        import json
+        import urllib.request
 
-        settings = _load_settings()
-        url = (getattr(settings, "ocr_url", "") or "").strip() if settings else ""
-        if not url:
-            return None
+        if not self.url:
+            return []
+        body = json.dumps({"image": base64.b64encode(png).decode("ascii")}).encode()
+        request = urllib.request.Request(
+            self.url + "/ocr/json", data=body,
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(request, timeout=30) as response:
+            payload = json.loads(response.read().decode("utf-8", "replace"))
+        return _parse(payload)
 
-        class _HttpOcr:
-            name = "studio-http"
 
-            def recognize(self, png: bytes, width: int = 0, height: int = 0):
-                body = json.dumps({
-                    "image": base64.b64encode(png).decode("ascii"),
-                }).encode()
-                request = urllib.request.Request(
-                    url.rstrip("/") + "/ocr/json", data=body,
-                    headers={"Content-Type": "application/json"}, method="POST")
-                with urllib.request.urlopen(request, timeout=30) as response:
-                    payload = json.loads(response.read().decode("utf-8", "replace"))
-                return _parse(payload)
-
-        return _HttpOcr()
-    except Exception:  # noqa: BLE001
-        return None
+def _service_ocr(url: str | None = None):
+    if url is None:
+        url = getattr(_load_settings(), "ocr_url", "")
+    return _HttpOcr(url or "")
 
 
 def _parse(payload):
@@ -356,6 +350,11 @@ def list_texts(data: bytes, width: int, height: int,
     调用方据此退回手动输入，不报错。
     """
     png, _dx, _dy = crop_image_bytes(data, width, height, region)
+    return list_png_texts(png, ocr, width, height)
+
+
+def list_png_texts(png: bytes, ocr=None, width: int = 0, height: int = 0) -> list[str]:
+    """按阅读顺序列出去重后的候选文字。"""
     if not png:
         return []
     if ocr is None:

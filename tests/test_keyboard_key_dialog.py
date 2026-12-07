@@ -37,6 +37,37 @@ def _dialog():
     return FlowItemDialog(game, {"id": "i1", "block": "keyboard_key"}, None)
 
 
+def test_key_retry_has_one_graph_exit_and_keeps_its_settings(app):
+    from studio.dialogs import FlowItemDialog
+    from studio.flowgraph import FlowGraphView
+    from studio.model import Flow
+
+    game = Game(key="test", name="test")
+    presets.install_presets(game)
+    item = {"id": "menu", "kind": "block", "block": "press_until_visible",
+            "label": "精灵前打开主菜单", "unless": {"by": "ocr", "text": "收起"},
+            "attempts": 3, "overrides": {"key": "esc", "after_wait": 1.4}}
+    confirm = {"id": "confirm", "kind": "block", "block": "wait_text_strict"}
+    flow = Flow(key="full", items=[item, confirm], edges=[["menu", "confirm"]])
+    game.flows = [flow]
+    graph = FlowGraphView()
+    graph.bind(game, flow)
+
+    assert graph._branch_of("menu") is None
+    assert graph._out_starts("menu") == [graph._port_out("menu")]
+    assert graph._edges() == [("menu", "confirm")]
+    assert graph._label_of(item)[1] == "看到「收起」就继续\n最多按 3 次 ESC"
+    assert game.expanded_steps(flow)[0].action == "branch"
+
+    dialog = FlowItemDialog(game, item, None)
+    assert dialog.spin_wait.value() == 1.4
+    assert dialog.result_patch()["overrides"]["after_wait"] == 1.4
+    dialog.spin_wait.setValue(2.3)
+    patch = dialog.result_patch()
+    assert patch["attempts"] == 3 and patch["unless"] == item["unless"]
+    assert "after_wait" not in patch and patch["overrides"]["after_wait"] == 2.3
+
+
 def test_key_row_is_present(app):
     """用户反馈 1：这一行必须出现在表单里。"""
     dialog = _dialog()

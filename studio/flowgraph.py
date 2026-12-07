@@ -82,6 +82,8 @@ class FlowGraphView(QWidget):
         self.game: Game | None = None
         self.flow: Flow | None = None
         self._positions: dict[str, QPoint] = {}
+        self._paint_nodes: dict[str, dict] | None = None
+        self._paint_steps: dict[int, list] | None = None
         self.selection: list[str] = []
         self._anchor = ""
         # 拖拽状态
@@ -151,26 +153,11 @@ class FlowGraphView(QWidget):
         self.update()
 
     def _items(self) -> list[dict]:
-        """参与流程的项，**按列表顺序**。备注便签不参与执行，单独拎出来。
-
-        这里顺手挡掉一类脏数据：同一个节点同时出现在 ``items`` 和
-        ``floating`` 里（接进流程时没从 floating 摘干净）。那种节点会
-        一边拿到执行序号、一边又被画成虚线"未接入"，自相矛盾。
-        以 ``items`` 里的身份为准——它既然在流程里，就不是游离的。
-        """
+        """参与执行的积木和片段，按列表顺序排列。"""
         if self.flow is None:
             return []
-        floating_ids = {str(i.get("id") or "") for i in self.flow.floating}
-        out: list[dict] = []
-        for item in self.flow.items:
-            if item.get("kind", "block") not in ("block", "fragment"):
-                continue
-            item_id = str(item.get("id") or "")
-            # 在 items 里就不该同时在 floating
-            if item_id and item_id in floating_ids:
-                floating_ids.discard(item_id)
-            out.append(item)
-        return out
+        return [item for item in self.flow.items
+                if item.get("kind", "block") in ("block", "fragment")]
 
     def _notes(self) -> list[dict]:
         if self.flow is None:
@@ -236,6 +223,8 @@ class FlowGraphView(QWidget):
         return self._items() + self._notes() + self._floating()
 
     def _by_id(self, item_id: str) -> dict | None:
+        if self._paint_nodes is not None:
+            return self._paint_nodes.get(item_id)
         return next((i for i in self._all_nodes() if str(i.get("id") or "") == item_id), None)
 
     def _pos_of(self, item_id: str) -> QPoint:
@@ -388,15 +377,7 @@ class FlowGraphView(QWidget):
 
     # --- 分支 ----------------------------------------------------------
     def _branch_of(self, item_id: str) -> dict | None:
-        """这个节点里有条件分支吗？有就返回第一个分支步骤的信息。
-
-        分支是**积木里的一个步骤**（``action == "branch"``），不是流程项。
-        引擎语义（``runner._run_branch``）：命中跑 ``then``、没命中跑 ``else``，
-        **两段跑完都继续主流程的下一步**——不是跳到流程里别的节点。
-        所以图上两个出口要汇合到同一个下游节点，不能各连一个。
-
-        返回 ``{"then": n, "else": n, "jump_to": str, "label": str}``。
-        """
+        """找出控制流程出口的分支。积木内部的判断可以在后续步骤汇合。"""
         item = self._by_id(item_id)
         if item is None or item.get("kind") == "note":
             return None
@@ -404,7 +385,17 @@ class FlowGraphView(QWidget):
             steps = self._expand_one(item)
         except Exception:  # noqa: BLE001
             return None
-        branch = next((s for s in steps if s.action == "branch"), None)
+        branches = [s for s in steps if s.action == "branch"]
+        if not branches:
+            return None
+        branch = next((s for s in branches if s.then_to or s.else_to or s.jump_to), None)
+        if branch is None:
+            if steps[-1].action == "branch":
+                branch = steps[-1]
+            elif self.flow and any(len(e) > 2 and e[0] == item_id and e[2] in ("then", "else")
+                                   for e in self.flow.link_edges()):
+                # 已连接的分支口仍可见、可编辑。
+                branch = branches[0]
         if branch is None:
             return None
         # Match 没有 label()，只有 Step 有；分支的说明就用步骤名
@@ -1011,6 +1002,18 @@ class FlowGraphView(QWidget):
         return numbers
 
     def _paint(self, painter: QPainter) -> None:
+        # 端口、分支和节点标题会反复读取同一项。缓存只在此次绘制内有效。
+        self._paint_nodes = {}
+        self._paint_steps = {}
+        try:
+            for item in self._all_nodes():
+                self._paint_nodes.setdefault(str(item.get("id") or ""), item)
+            self._paint_graph(painter)
+        finally:
+            self._paint_nodes = None
+            self._paint_steps = None
+
+    def _paint_graph(self, painter: QPainter) -> None:
         rects = self._node_rects()
         floating = self._floating()
         if not rects and not floating and not self._notes():
@@ -1384,8 +1387,11 @@ class FlowGraphView(QWidget):
         font.setPixelSize(11)
         painter.setFont(font)
         painter.setPen(QColor("#7E8CA6"))
-        painter.drawText(QRectF(text_left, rect.top() + 34, text_w, 18),
-                         Qt.AlignLeft | Qt.AlignVCenter, _elide(painter, subtitle, text_w))
+        lines = subtitle.split("\n", 1)
+        top = rect.top() + (30 if len(lines) == 2 else 34)
+        for line_index, line in enumerate(lines):
+            painter.drawText(QRectF(text_left, top + line_index * 15, text_w, 18),
+                             Qt.AlignLeft | Qt.AlignVCenter, _elide(painter, line, text_w))
 
         # 入点（顶部中间）：连线扎进来的地方。以前只画出点，用户看到
         # 线连到节点上却找不到"点"，以为接不上。
@@ -1619,6 +1625,17 @@ class FlowGraphView(QWidget):
         return title, self._subtitle(item, block)
 
     def _subtitle(self, item: dict, block) -> str:
+        condition = item.get("unless") or {}
+        if condition and len(block.steps) == 1 and block.steps[0].is_key_press:
+            step = block.steps[0]
+            overrides = item.get("overrides") or {}
+            per_step = overrides.get("steps", {}).get("1", {})
+            default_key = step.match.key if step.action == "tap" else step.key
+            key = overrides.get("key", per_step.get("key", default_key))
+            key_label = "+".join(map(str, key)) if isinstance(key, list) else str(key)
+            text = condition.get("text") if condition.get("by") == "ocr" else ""
+            stop = f"看到「{text}」就继续" if text else "满足条件就继续"
+            return f"{stop}\n最多按 {item.get('attempts', 1)} 次 {key_label.upper()}"
         names = self._real_step_names(item, block)
         if not names:
             return f"{len(block.steps)} 步"
@@ -1640,13 +1657,19 @@ class FlowGraphView(QWidget):
     def _expand_one(self, item: dict) -> list:
         from .model import Flow
 
+        if self._paint_steps is not None and id(item) in self._paint_steps:
+            return self._paint_steps[id(item)]
         probe = Flow(key=self.flow.key, label=self.flow.label, items=[dict(item)])
         saved = self.game.flows
         self.game.flows = [*(f for f in saved if f is not self.flow), probe]
         try:
-            return self.game.expanded_steps(probe)
+            # 画布的连线只表达流程走向；按键积木自己负责重试。
+            steps = self.game.expanded_steps(probe, expand_retries=False)
         finally:
             self.game.flows = saved
+        if self._paint_steps is not None:
+            self._paint_steps[id(item)] = steps
+        return steps
 
     # ------------------------------------------------------------------
     # 交互

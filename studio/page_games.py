@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QRect, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
                                QFormLayout, QFrame, QGridLayout,
                                QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
-                               QScrollArea, QSpinBox, QStackedWidget, QVBoxLayout, QWidget)
+                               QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QVBoxLayout, QWidget)
 
 from . import themes
 # 限定区域的「输入框 + 拾取」那一套在 dialogs 里已经有现成的，直接复用：
@@ -75,16 +75,10 @@ def _ocr_text_cell(page: QWidget, line: QLineEdit, multiline: bool = False) -> Q
         game = page.current if hasattr(page, "current") else None
         if game is None:
             return
-        from PySide6.QtWidgets import QApplication, QMessageBox
-
         from .dialogs import _ocr_region_text
         from .picker import _alive
 
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            text, why = _ocr_region_text(game, page)
-        finally:
-            QApplication.restoreOverrideCursor()
+        text, why = _ocr_region_text(game, line.window())
         if not _alive(line):
             return
         if not text:
@@ -249,6 +243,29 @@ def _dismiss_action_label(entry: dict) -> str:
     return "点这个字"
 
 
+class _GameCardText(QLabel):
+    """长包名也能折行，测量和绘制使用同一组换行规则。"""
+
+    _flags = Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWordWrap | Qt.TextWrapAnywhere
+
+    def __init__(self, text: str) -> None:
+        super().__init__(text)
+        self.setTextFormat(Qt.PlainText)
+        self.setWordWrap(True)
+        policy = self.sizePolicy()
+        policy.setHorizontalPolicy(QSizePolicy.Ignored)
+        self.setSizePolicy(policy)
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802
+        bounds = QRect(0, 0, max(1, width), 0)
+        return self.fontMetrics().boundingRect(bounds, self._flags, self.text()).height()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        self.style().drawItemText(painter, self.contentsRect(), self._flags, self.palette(),
+                                  self.isEnabled(), self.text(), self.foregroundRole())
+
+
 class GameCard(QFrame):
     """游戏卡片（左侧列表项）。"""
 
@@ -258,30 +275,29 @@ class GameCard(QFrame):
         super().__init__(parent)
         self.game = game
         self._active = False
-        self.setFixedHeight(76)
+        self.setMinimumHeight(76)
         self.setCursor(Qt.PointingHandCursor)
-        layout = QHBoxLayout(self)
+        layout = QGridLayout(self)
         layout.setContentsMargins(14, 10, 14, 10)
-        layout.setSpacing(12)
+        layout.setHorizontalSpacing(10)
+        layout.setVerticalSpacing(3)
         self.badge = QLabel(game.icon or "🎮")
         self.badge.setFixedSize(44, 44)
         self.badge.setAlignment(Qt.AlignCenter)
-        layout.addWidget(self.badge)
-        column = QVBoxLayout()
-        column.setSpacing(3)
-        name = QLabel(game.name)
+        layout.addWidget(self.badge, 0, 0, 2, 1)
+        name = _GameCardText(game.name)
         font = QFont()
         font.setPixelSize(14)
         font.setBold(True)
         name.setFont(font)
-        column.addWidget(name)
-        sub = QLabel(f"{game.package} · {game.width}×{game.height}")
+        layout.addWidget(name, 0, 1)
+        sub = _GameCardText(f"{game.package} · {game.width}×{game.height}")
         sub.setObjectName("Dim")
-        column.addWidget(sub)
-        layout.addLayout(column, 1)
+        layout.addWidget(sub, 1, 1, 1, 2)
         flows = QLabel(f"{len(game.flows)} 流程")
         flows.setObjectName("Dim")
-        layout.addWidget(flows)
+        layout.addWidget(flows, 0, 2, Qt.AlignRight | Qt.AlignVCenter)
+        layout.setColumnStretch(1, 1)
         self._refresh_style()
 
     def _refresh_style(self) -> None:
@@ -552,7 +568,7 @@ class GamePage(QWidget):
         preset_row.addWidget(preset_hint)
         for caption, text, action in DISMISS_PRESETS:
             btn = QPushButton(caption)
-            btn.setObjectName("Ghost")
+            btn.setObjectName("Compact")
             btn.setFixedHeight(26)
             btn.clicked.connect(lambda _c=False, t=text, a=action: self._preset_dismiss(t, a))
             preset_row.addWidget(btn)
@@ -605,7 +621,7 @@ class GamePage(QWidget):
         preset_rules.addWidget(lbl)
         for caption, rule in FAILURE_PRESETS:
             btn = QPushButton(caption)
-            btn.setObjectName("Ghost")
+            btn.setObjectName("Compact")
             btn.setFixedHeight(26)
             btn.clicked.connect(lambda _c=False, r=rule: self._preset_rule(r))
             preset_rules.addWidget(btn)
@@ -941,28 +957,28 @@ class GamePage(QWidget):
         # 这一行以前只有上移/下移/移除，**文字和动作都改不了**——
         # 配错一条就只能删掉重加。给个"编辑"。
         edit = QPushButton("编辑")
-        edit.setObjectName("Ghost")
+        edit.setObjectName("Compact")
         edit.setFixedHeight(26)
         edit.setMinimumWidth(52)
         edit.setToolTip("改这条规则：认到什么字、怎么关掉它")
         edit.clicked.connect(lambda _c=False, i=index: self._edit_dismiss(i))
         line.addWidget(edit)
         up = QPushButton("上移")
-        up.setObjectName("Ghost")
+        up.setObjectName("Compact")
         up.setFixedHeight(26)
         up.setMinimumWidth(52)
         up.setEnabled(index > 0)
         up.clicked.connect(lambda _c=False, i=index: self._move_dismiss(i, -1))
         line.addWidget(up)
         down = QPushButton("下移")
-        down.setObjectName("Ghost")
+        down.setObjectName("Compact")
         down.setFixedHeight(26)
         down.setMinimumWidth(52)
         down.setEnabled(index < len(self.current.dismiss) - 1)
         down.clicked.connect(lambda _c=False, i=index: self._move_dismiss(i, 1))
         line.addWidget(down)
         btn = QPushButton("移除")
-        btn.setObjectName("Ghost")
+        btn.setObjectName("Compact")
         btn.setFixedHeight(26)
         btn.clicked.connect(lambda _c=False, i=index: self._remove_dismiss(i))
         line.addWidget(btn)
@@ -1167,28 +1183,28 @@ class GamePage(QWidget):
         line.addWidget(text, 1)
         # 和弹窗处理那几行一样：只有上移/下移/移除时配错一条就得删掉重加。
         edit = QPushButton("编辑")
-        edit.setObjectName("Ghost")
+        edit.setObjectName("Compact")
         edit.setFixedHeight(26)
         edit.setMinimumWidth(52)
         edit.setToolTip("改这条规则：触发条件、阈值和动作")
         edit.clicked.connect(lambda _c=False, i=index: self._edit_rule(i))
         line.addWidget(edit)
         up = QPushButton("上移")
-        up.setObjectName("Ghost")
+        up.setObjectName("Compact")
         up.setFixedHeight(26)
         up.setMinimumWidth(52)
         up.setEnabled(index > 0)
         up.clicked.connect(lambda _c=False, i=index: self._move_rule(i, -1))
         line.addWidget(up)
         down = QPushButton("下移")
-        down.setObjectName("Ghost")
+        down.setObjectName("Compact")
         down.setFixedHeight(26)
         down.setMinimumWidth(52)
         down.setEnabled(index < len(self.current.failure.rules) - 1)
         down.clicked.connect(lambda _c=False, i=index: self._move_rule(i, 1))
         line.addWidget(down)
         btn = QPushButton("移除")
-        btn.setObjectName("Ghost")
+        btn.setObjectName("Compact")
         btn.setFixedHeight(26)
         btn.clicked.connect(lambda _c=False, i=index: self._remove_rule(i))
         line.addWidget(btn)
@@ -1432,21 +1448,21 @@ class GamePage(QWidget):
         label.setWordWrap(True)
         line.addWidget(label, 1)
         up = QPushButton("上移")
-        up.setObjectName("Ghost")
+        up.setObjectName("Compact")
         up.setFixedHeight(26)
         up.setMinimumWidth(52)
         up.setEnabled(index > 0)
         up.clicked.connect(lambda _c=False, i=index: self._move_slot(i, -1))
         line.addWidget(up)
         down = QPushButton("下移")
-        down.setObjectName("Ghost")
+        down.setObjectName("Compact")
         down.setFixedHeight(26)
         down.setMinimumWidth(52)
         down.setEnabled(index < len(self.current.launch.slots) - 1)
         down.clicked.connect(lambda _c=False, i=index: self._move_slot(i, 1))
         line.addWidget(down)
         btn = QPushButton("移除")
-        btn.setObjectName("Ghost")
+        btn.setObjectName("Compact")
         btn.setFixedHeight(26)
         btn.clicked.connect(lambda _c=False, i=index: self._remove_slot(i))
         line.addWidget(btn)

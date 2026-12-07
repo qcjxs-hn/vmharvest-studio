@@ -45,7 +45,12 @@ class PresetGroup:
     color: str
 
 
+from .advanced_presets import RECIPES
+from copy import deepcopy
+
+
 PRESET_GROUPS: tuple[PresetGroup, ...] = (
+    PresetGroup("advanced", "跨游戏采集", "页面、集合、字段、视角与断点恢复", "#39BBA4"),
     PresetGroup("base", "通用积木", "等待 · 识别点击 · 等待变化，换游戏不用重做", "#22D3EE"),
     PresetGroup("keys", "模拟器按键", "按 MuMu 里配好的键位：最快，没配好自动退回点坐标", "#5B8DEF"),
     PresetGroup("vision", "图像识别", "图标/图形由图像模型认（极验滑块题这类 OCR 认不出的）", "#F472B6"),
@@ -134,6 +139,10 @@ def _ocr_click_region(_game: Game) -> list[Step]:
     return [_step("点「确定」", "tap",
                   match=_ocr("确定", region=[120, 560, 600, 760]),
                   timeout=10.0, after_wait=0.8)]
+
+
+def _ocr_choice(_game: Game) -> list[Step]:
+    return [_step("点击匹配的按钮", "tap", match=_ocr("确定"), timeout=8.0, after_wait=0.8)]
 
 
 def _shape_click(_game: Game) -> list[Step]:
@@ -422,7 +431,7 @@ CODE_WAIT_TIMEOUT = 120.0
 #: 不同游戏不一样，以后还会加，写死枚举等于每加一个就要改一次 studio。
 STAGE_CHOICES: tuple[tuple[str, str], ...] = (
     ("success（登录成功，9004/9006 认这个）", "success"),
-    ("login_success（登录成功，8001~8003 认这个）", "login_success"),
+    ("login_success（登录成功，8001~8004 认这个）", "login_success"),
     ("capturing（开始采集）", "capturing"),
 )
 
@@ -448,14 +457,7 @@ def _scan_tap_list(_game: Game) -> list[Step]:
 
 
 def _report_stage(_game: Game) -> list[Step]:
-    """向调度器上报执行阶段（引擎 ``action="report_stage"``）。
-
-    调度器靠 heartbeat 里的 stage 判断"登录过了没有"，据此触发登录成功
-    回调。exe 自己只报 launching / waiting_ready / capturing，
-    **"登录成功"发生在脚本内部**，只有流程知道——所以要由积木来报。
-
-    放在登录完成、准备开始采集的那一刻。
-    """
+    """在流程确认登录成功时，通过当前任务的协议上报。"""
     return [_step("上报阶段 success", "report_stage", stage="success")]
 
 
@@ -561,11 +563,18 @@ def _swipe_to_bottom(_game: Game) -> list[Step]:
                   duration_ms=450)]
 
 
+def _selected_shot(_game: Game) -> list[Step]:
+    return [_step("等选中标记后截图", "shot",
+                  match=Match(by="color", region=[0, 0, 4, 4], brightness=140,
+                              bright_ratio=0.72, ratio_tolerance=0.28),
+                  file="selected.png", timeout=5.0, on_missing="stop")]
+
+
 def _scroll_shots(_game: Game) -> list[Step]:
     return [_step("滑动到最底并截图", "scroll_shots",
-                  match=_ocr("背包"),
                   timeout=15.0, on_missing="skip", after_wait=0.6,
-                  from_point=[360, 980], to_point=[360, 380],
+                  from_point=[_game.width // 2, _game.height * 3 // 4],
+                  to_point=[_game.width // 2, _game.height // 4],
                   duration_ms=500, scroll_max=5, scroll_same=2,
                   file="scroll_{n}.png")]
 
@@ -672,6 +681,10 @@ PRESETS: tuple[Preset, ...] = (
            "只在指定矩形里找文字，速度快、不会误点别处同名按钮。\n"
            "⚠ region 是占位值，改成框住目标文字的范围（[左,上,右,下]）。",
            _ocr_click_region, ("改 match.text 和 region（[左,上,右,下]）",)),
+    Preset("press_until_visible", "按键直到看到目标", "base", "⌨",
+           "每次按键前检查停止条件。目标已出现就结束，可在流程项里设置按键、识别区域和尝试次数。", _press_key),
+    Preset("ocr_choice", "点击首选或备用文字", "base", "◎",
+           "在同一画面优先查找首选文字，找不到就查找备用文字。只点击一次。", _ocr_choice),
     Preset("coord_click", "坐标点击", "base", "◈",
            "直接按屏幕坐标点一个固定位置，不做识别。\n"
            "适合纯图形按钮（图标、叉号、箭头）这种 OCR 认不出的东西。\n"
@@ -737,12 +750,8 @@ PRESETS: tuple[Preset, ...] = (
             "列表比一屏长：填「翻页」——拖动方向或滚轮",
             "最多等多久在流程项里改（默认 30 秒）")),
     Preset("report_stage", "上报阶段给调度器", "base", "📤",
-           "**告诉调度器流程走到哪一步了**，最典型的是登录成功。\n\n"
-           "调度器靠心跳里的阶段判断有没有登录过，据此触发**登录成功回调**。\n"
-           "exe 自己只会报启动中/等渲染/开始采集，\n"
-           "而登录成功发生在流程内部，只有脚本知道。\n\n"
-           "放在登录完成、要开始采集的那一刻。\n"
-           "阶段名可在流程项里改（默认 success）。",
+           "在确认登录成功后上报阶段。PC 任务通过任务状态返回 login_stage，"
+           "手机任务通过设备心跳发送 stage。上报通道和阶段名都可在流程项里选择。",
            _report_stage,
            ("阶段名可改：success / login_success / capturing / 自定义",
             "放在登录成功之后、采集动作之前")),
@@ -894,10 +903,23 @@ PRESETS: tuple[Preset, ...] = (
            _shot_generic,
            ("把 file「01_capture.png」改成你要的名字（ASCII）",
             "把 match.text「截图目标」换成确认界面用的那段字")),
+    Preset("conditional_ocr", "条件识别并回传 OCR 字段", "shot", "▣",
+           "在这个流程位置取一张图，按「OCR 识别返回」的字段规则筛选物品并回传。"
+           "⚠ 在流程项里选择或新建返回字段，确认来源文件名。滚动连拍已有截图时可直接在返回页选整组。",
+           lambda game: [_step("取图供条件 OCR 识别", "shot",
+                               match=Match(by="coords", x=game.width//2, y=game.height//2),
+                               file="ocr_fields.png", after_wait=0.0)]),
+    Preset("selected_shot", "选中标记出现后截图", "shot", "▣",
+           "⚠ 请在流程项里框选当前标签变亮的区域。选中标记出现后保存本页。", _selected_shot),
     Preset("scroll_shots", "滚动连拍（到底自动停）", "shot", "❏",
            "边滑边截，连续 2 帧画面相同即认为到底。\n"
            "文件名用 {n} 占位，自动编号从 1 开始。",
            _scroll_shots),
+) + tuple(
+    Preset(key, recipe.label, "advanced", "◇", recipe.purpose,
+           lambda game, k=key, r=recipe: [_step(r.label, k, options=deepcopy(r.defaults), on_missing="stop")],
+           (recipe.example,))
+    for key, recipe in RECIPES.items()
 )
 
 
@@ -948,6 +970,7 @@ def block_color(block) -> str:
 # ---------------------------------------------------------------------------
 #: 动作 -> 允许在流程项 overrides 里覆盖的参数（照抄引擎，改这里要同步）
 OVERRIDABLE_BY_ACTION: dict[str, set[str]] = {
+    **{key: {"options"} for key in RECIPES},
     # 与引擎 blocks.OVERRIDABLE 保持一一对应。改一处必须改另一处，
     # 否则界面给出的输入框在引擎那边会被 RuleError 拒绝。
     # offset：识别到文字后往旁边挪多少（"识别协议文字、点左边的方框"）。
@@ -964,6 +987,7 @@ OVERRIDABLE_BY_ACTION: dict[str, set[str]] = {
               "timeout", "offset"},
     "shot": {"text", "region", "score_min", "contains", "min_chars", "timeout",
              "file", "masks", "crop"},
+    "scroll_shots": {"scroll", "after_wait"},
     "swipe": {"duration_ms", "after_wait"},
     "swipe_to": {"duration_ms", "after_wait"},
     "wait": {"seconds"},
@@ -971,7 +995,7 @@ OVERRIDABLE_BY_ACTION: dict[str, set[str]] = {
     # 这一步不看屏幕，所以没有 text/region/score_min 那些。
     "wait_code": {"timeout"},
     # 上报阶段：只能改阶段名。不看屏幕，也不等待。
-    "report_stage": {"stage"},
+    "report_stage": {"stage", "stage_route"},
     # 区域内逐个点：目标文字、区域、超时，外加**翻页方式**。
     # after_text = 逐个点完之后再单独点这一项（可填 {{调度器字段}}），
     # 典型用法是把目标项用 skip 框住，让它躲过逐个点、留到最后点。

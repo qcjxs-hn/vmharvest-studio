@@ -232,23 +232,15 @@ def find_game_window(title_hint: str = "", allow_launcher: bool = False,
     return 0
 
 
-def describe_visible_windows(limit: int = 12) -> str:
-    """列出当前**看得见的**顶层窗口：标题 + 客户区尺寸。
-
-    用途：找不到游戏窗口时把这份清单摆给用户看。用户明明看着窗口在那儿，
-    回一句"没找到"等于没信息——游戏窗口标题常常和游戏名不一样
-    （启动器拉起的游戏，窗口可能叫别的名字）。
-
-    只列有标题、可见、客户区够大的窗口；自身的 studio 窗口也列进去，
-    用户至少能认出"哪个是游戏"。
-    """
+def visible_client_windows() -> list[tuple[int, str, int, int]]:
+    """可选的顶层窗口，保留句柄以区分同名客户端。"""
     if sys.platform != "win32":
-        return "（只有 Windows 支持自动列窗口）"
+        return []
     import ctypes
     from ctypes import wintypes
 
     user32 = ctypes.WinDLL("user32", use_last_error=True)
-    rows: list[tuple[str, int, int]] = []
+    rows: list[tuple[int, str, int, int]] = []
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def callback(hwnd, _lparam):
@@ -268,18 +260,25 @@ def describe_visible_windows(limit: int = 12) -> str:
         height = rect.bottom - rect.top
         if width < 64 or height < 64:
             return True          # 工具条/托盘图标之类，列出来只会干扰
-        rows.append((title, width, height))
+        rows.append((hwnd, title, width, height))
         return True
 
+    user32.EnumWindows(callback, 0)
+    return sorted(rows, key=lambda r: -(r[2] * r[3]))
+
+
+def describe_visible_windows(limit: int = 12) -> str:
+    """返回适合在窗口选择提示中展示的标题和客户区尺寸。"""
+    if sys.platform != "win32":
+        return "（只有 Windows 支持自动列窗口）"
     try:
-        user32.EnumWindows(callback, 0)
+        rows = visible_client_windows()
     except OSError:
         return "（列举窗口失败）"
     if not rows:
         return "（一个可见窗口都没有？先把游戏窗口打开）"
-    rows.sort(key=lambda r: -(r[1] * r[2]))
     shown = rows[:max(1, limit)]
-    lines = [f"   · {title}　{width}×{height}" for title, width, height in shown]
+    lines = [f"   · {title}　{width}×{height}" for _, title, width, height in shown]
     if len(rows) > len(shown):
         lines.append(f"   …… 还有 {len(rows) - len(shown)} 个没列出来")
     return "\n".join(lines)
@@ -812,7 +811,7 @@ class RegionPicker(QDialog):
                 if shown.isEmpty():
                     return
             src = QRectF(shown)
-            painter.drawImage(src, image, src)
+            painter.drawImage(QRectF(rect), image, src)
         painter.setPen(QPen(QColor("#22D3EE"), 2))
         painter.drawRect(rect.adjusted(0, 0, -1, -1))
         self._draw_size(painter, rect)
@@ -833,9 +832,10 @@ class RegionPicker(QDialog):
             return rect
         kx = image.width() / max(1, self.width())
         ky = image.height() / max(1, self.height())
-        return QRect(round(rect.left() * kx), round(rect.top() * ky),
-                     max(1, round(rect.width() * kx)),
-                     max(1, round(rect.height() * ky)))
+        left, top = round(rect.left() * kx), round(rect.top() * ky)
+        right = round((rect.x() + rect.width()) * kx)
+        bottom = round((rect.y() + rect.height()) * ky)
+        return QRect(left, top, max(1, right - left), max(1, bottom - top))
 
     def _paint_crosshair(self, painter: QPainter) -> None:
         """取点模式：在鼠标位置画准星 + 实时坐标，让用户看清会点在哪。"""
@@ -968,9 +968,9 @@ class RegionPicker(QDialog):
             self.update()
             return
         self._result = self.capture.to_game(rect)
-        self._result_shot = [rect.left(), rect.top(),
-                             rect.left() + rect.width(),
-                             rect.top() + rect.height()]
+        pixels = self._to_image_rect(rect.intersected(self.rect()))
+        self._result_shot = [pixels.x(), pixels.y(),
+                             pixels.x() + pixels.width(), pixels.y() + pixels.height()]
         self.accept()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
@@ -1042,6 +1042,9 @@ def pick_region(game_width: int, game_height: int,
     if app is None:
         return None
 
+    # hide() 会让正在 exec() 的编辑器提前返回 Rejected。
+    if isinstance(hide_widget, QDialog) and hide_widget.isModal():
+        hide_widget = None
     was_visible = hide_widget.isVisible() if hide_widget is not None else False
     # 记下隐藏前的"启用"状态：模态对话框在 exec() 期间会把主窗口 disable 掉，
     # 如果拾取过程中发生异常/提前返回，主窗口会永远停在 disabled——
@@ -1143,6 +1146,9 @@ def pick_region_at_window_size(game_width: int, game_height: int,
     if app is None:
         return None, ()
 
+    # hide() 会让正在 exec() 的编辑器提前返回 Rejected。
+    if isinstance(hide_widget, QDialog) and hide_widget.isModal():
+        hide_widget = None
     was_visible = hide_widget.isVisible() if hide_widget is not None else False
     was_enabled = hide_widget.isEnabled() if hide_widget is not None else True
     if hide_widget is not None:
@@ -1239,8 +1245,16 @@ def pick_point_detail(game_width: int, game_height: int,
     返回的真实尺寸交给调用方，用来把 ``game.width/height`` 对齐到真实窗口。
     用户取消返回 ``None``。
     """
-    from PySide6.QtCore import QEventLoop
+    picked = pick_point_with_capture(game_width, game_height, window_title, delay_ms)
+    if picked is None:
+        return None
+    point, capture = picked
+    return point, (capture.shot_width, capture.shot_height)
 
+
+def pick_point_with_capture(game_width: int, game_height: int,
+                            window_title: str = "", delay_ms: int = 320):
+    """在同一帧上取点和识别文字，返回截图像素坐标。"""
     app = QGuiApplication.instance()
     if app is None:
         return None
@@ -1260,8 +1274,7 @@ def pick_point_detail(game_width: int, game_height: int,
         point = picker.point()
         if point is None:
             return None
-        return ((int(point[0]), int(point[1])),
-                (capture.shot_width, capture.shot_height))
+        return point, capture
     finally:
         if picker is not None:
             picker.deleteLater()
@@ -1270,58 +1283,62 @@ def pick_point_detail(game_width: int, game_height: int,
 def _capture_blocking(game_width: int, game_height: int,
                       window_title: str, delay_ms: int,
                       timeout_ms: int = 4000,
-                      allow_launcher: bool = False) -> Capture | None:
-    """等 ``delay_ms`` 之后截一张图，**主线程全程不会被卡住**。
-
-    为什么要用普通 Python 线程
-    --------------------------
-    ``QScreen.grabWindow()`` 是同步的 Qt GUI 调用，遇到独占全屏 / DirectX
-    游戏会几秒甚至几十秒不返回。它在主线程跑的话，Qt 定时器同样跑在主线程，
-    主线程一被堵住，任何兜底超时都不会触发，界面就此冻死。实测：加了同线程
-    定时器兜底，30 秒的卡顿依然是 30 秒。
-
-    所以：
-    1. 截图走 grab_client_bytes（纯 ctypes BitBlt），任意线程可用；
-    2. 用 threading.Thread 在后台抓，**不用 QThread**——QThread 卡在原生
-       调用里时，PySide6 销毁它会 abort 整个进程（实测退出码 0xC0000409）；
-    3. 主线程用 thread.join(timeout) 等，超时就放弃，走取消路径。
-
-    后台线程若真卡住了，它只是个 daemon 线程，不影响主界面也不挡退出。
-    """
+                      allow_launcher: bool = False, window_handle: int | None = None) -> Capture | None:
+    """在后台截取客户区，等待时让 Qt 继续处理定时器和绘制事件。"""
     import threading
-    import time
+    from PySide6.QtCore import QEventLoop
 
-    hwnd = find_game_window(window_title, allow_launcher=allow_launcher,
-                            expected_size=(int(game_width), int(game_height)))
-    state: dict[str, object] = {"data": None}
+    state = {}
 
     def worker() -> None:
         try:
+            hwnd = window_handle
+            if hwnd is None:
+                hwnd = find_game_window(window_title, allow_launcher=allow_launcher,
+                                        expected_size=(int(game_width), int(game_height)))
+            elif is_iconic(hwnd) and restore_window(hwnd) == "failed":
+                return
             if hwnd:
                 state["data"] = grab_client_bytes(hwnd)
-        except Exception:  # noqa: BLE001 —— 截图失败就当没截到
-            state["data"] = None
+                if window_handle is not None and state["data"] and _looks_blank(state["data"][0]):
+                    state["data"] = None
+                state["origin"] = window_client_rect(hwnd)
+        except (OSError, ValueError):
+            pass
 
+    loop = QEventLoop()
+    deadline = QTimer()
+    deadline.setSingleShot(True)
+    deadline.timeout.connect(loop.quit)
     if delay_ms > 0:
-        # 等窗口真正隐藏；这一步很短，且必须让主线程把重绘处理完
-        from PySide6.QtCore import QEventLoop, QTimer
-        loop = QEventLoop()
-        QTimer.singleShot(delay_ms, loop.quit)
-        loop.exec()
+        deadline.start(delay_ms)
+        loop.exec(QEventLoop.ExcludeUserInputEvents)
 
     thread = threading.Thread(target=worker, daemon=True, name="studio-grab")
     thread.start()
-    thread.join(max(0.5, timeout_ms / 1000.0))
+    poll = QTimer()
+
+    def finish_if_ready():
+        if not thread.is_alive():
+            loop.quit()
+
+    poll.timeout.connect(finish_if_ready)
     if thread.is_alive():
-        # 放弃等待：daemon 线程随进程结束，不拖住界面
+        poll.start(16)
+        deadline.start(max(1, timeout_ms))
+        loop.exec(QEventLoop.ExcludeUserInputEvents)
+        poll.stop()
+    if thread.is_alive():
         return None
 
     grabbed = state.get("data")
     if not isinstance(grabbed, tuple) or len(grabbed) != 3:
         return None
     data, shot_w, shot_h = grabbed
+    if min(shot_w, shot_h) <= 0 or len(data) < shot_w * shot_h * 4:
+        return None
     # QImage 在主线程创建，且必须 copy() 脱离 bytes 缓冲
-    origin = window_client_rect(hwnd) if hwnd else None
+    origin = state.get("origin")
     return Capture(
         image=bytes_to_image(data, shot_w, shot_h),
         origin=QPoint(origin[0], origin[1]) if origin else QPoint(0, 0),

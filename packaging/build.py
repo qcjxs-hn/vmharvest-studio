@@ -154,8 +154,10 @@ def pyinstaller_command(onefile: bool, version_file: Path) -> list[str]:
         "--workpath", str(BUILD / ("work-onefile" if onefile else "work-onedir")),
         "--specpath", str(BUILD),
         "--paths", str(ROOT),
+        "--collect-data", "pypinyin",
         # 随程序分发的示例工作区（首次启动直接载入）
         "--add-data", f"{EXAMPLE}{os.pathsep}.",
+        "--add-data", f"{ROOT / 'studio' / 'icons'}{os.pathsep}studio/icons",
     ]
     # Qt 控件的中文翻译（确定/取消/保存/是/否 都在 qtbase_zh_CN.qm 里）。
     # 不带的话打包后按钮又是英文——源码运行时能看到中文，exe 里反而没有，

@@ -57,6 +57,59 @@ def test_inline_rename_keeps_edited_tab_selected(page):
     assert page.game.active_flow == "default"
 
 
+def test_game_pace_slider_survives_save_and_publish(page, tmp_path):
+    from studio.publish import game_from_flow_json, game_to_flow_json
+
+    game = page.game
+    old_input = game_to_flow_json(game).get("input")
+    assert page.pace_value.text() == "关闭"
+    QTest.keyClick(page.pace_slider, Qt.Key_End)
+    assert game.input_mode.pace_level == 20
+    assert "2 秒" in page.pace_value.text()
+
+    path = tmp_path / "workspace.json"
+    Workspace(games=[game]).save(path)
+    saved = Workspace().load(path).games[0]
+    published = game_to_flow_json(saved)
+    assert published["input"]["pace_level"] == 20
+    assert game_from_flow_json(published).input_mode.pace_level == 20
+
+    other = Game(key="other")
+    page.bind(other)
+    assert page.pace_slider.value() == 0
+    page.bind(game)
+    assert page.pace_slider.value() == 20
+    QTest.keyClick(page.pace_slider, Qt.Key_Home)
+    assert page.pace_value.text() == "关闭"
+    assert game_to_flow_json(game).get("input") == old_input
+    page.bind(None)
+    assert not page.pace_slider.isEnabled()
+
+
+def test_interaction_switches_are_independent_and_per_game(page, tmp_path):
+    from studio.publish import game_from_flow_json, game_to_flow_json
+    first = page.game
+    second = Game(key="another")
+    for field in page.input_switches:
+        page.input_switches[field].click()
+        exported = game_to_flow_json(first)
+        wire = exported["input"]
+        assert wire[field] and "pace_level" not in wire
+        assert sum(bool(wire.get(k)) for k in page.input_switches) == 1
+        assert getattr(game_from_flow_json(exported).input_mode, field)
+        page.bind(second)
+        assert not any(w.isChecked() for w in page.input_switches.values())
+        page.bind(first)
+        assert page.input_switches[field].isChecked()
+        page.input_switches[field].click()
+    first.input_mode.contact_ms = 120
+    first.input_mode.stable_frames = 4
+    path = Workspace(games=[first,second]).save(tmp_path/"workspace.json")
+    saved, other = Workspace().load(path).games
+    assert saved.input_mode.contact_ms == 120 and saved.input_mode.stable_frames == 4
+    assert "input" not in game_to_flow_json(other)
+
+
 def test_toolbar_copies_editing_flow_with_its_edges(page, tmp_path):
     source = page.current_flow()
     QTest.mouseClick(page.btn_dup, Qt.LeftButton)

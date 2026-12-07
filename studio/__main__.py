@@ -166,13 +166,13 @@ def _run(args: argparse.Namespace) -> int:
     from PySide6.QtWidgets import QApplication
 
     from .main_window import MainWindow
-    from .themes import app_icon
+    from .themes import StudioStyle, app_icon
 
     app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setApplicationName("vmharvest-studio")
     app.setApplicationDisplayName("vmharvest-studio")
     app.setOrganizationName("vmharvest")
-    app.setStyle("Fusion")
+    app.setStyle(StudioStyle("Fusion"))
     # 必须先装翻译再建窗口：Qt 在控件创建时就把按钮文案翻好存进去，
     # 装晚了已创建的那批还是英文。
     _install_translators(app)
@@ -222,7 +222,6 @@ def _run(args: argparse.Namespace) -> int:
     else:
         window.show()
         _bring_to_front(window)
-    _install_modal_guard(window)
     return app.exec()
 
 
@@ -324,100 +323,6 @@ def _install_native_dumper(log_path: Path) -> None:
             crashdump.install_trace(str(log_path))
     except Exception:  # noqa: BLE001 —— 记录器装不上也不能影响启动
         pass
-
-
-def _install_modal_guard(window) -> None:
-    """兜住嵌套模态留下的"主窗口被禁用"状态。
-
-    Qt 用 ``EnableWindow(parent, FALSE)`` 实现模态。正常关闭时它会还原，
-    但嵌套模态（主窗口 → 积木编辑 → 流程项参数 → 区域拾取器）里，中间层
-    被 ``hide()`` 过再 ``show()`` 回来时，Qt 可能把"该不该还原"算错，
-    主窗口就永远停在 disabled：进程活着、界面在、**点哪都没反应，
-    连关闭按钮都点不动**。
-
-    这里装一个**后台线程**守护：主窗口一被发现是 disabled、同时进程里
-    已经没有可见的模态子窗口，就说明那个对话框早就关了，直接解锁。
-
-    为什么不用 Qt 定时器：主线程卡在模态 ``exec()`` 里时，主线程上的
-    QTimer 根本得不到执行机会（实测失效）。用后台线程 + 纯 Win32 调用，
-    即使界面完全卡住也能操作窗口状态。
-    """
-    def check() -> None:
-        # 注意：这个函数跑在**后台线程**里，不能用 Qt 定时器驱动。
-        # 主线程一旦卡在模态 exec() 里，主线程上的 QTimer 完全没有机会
-        # 触发——之前就是这么失效的。窗口状态用纯 Win32 查，解锁也用
-        # Win32 做，全程不碰 Qt 对象，跨线程是安全的。
-        try:
-            if not main_hwnd:
-                return
-            if not user32.IsWindowVisible(main_hwnd):
-                return
-            if user32.IsWindowEnabled(main_hwnd):
-                return
-            # 主窗口被禁用时，检查进程里还有没有别的可见模态窗口
-            if _has_visible_modal(window, main_hwnd):
-                return
-            user32.EnableWindow(main_hwnd, True)
-            user32.SetForegroundWindow(main_hwnd)
-            try:
-                with open(guard_log, "a", encoding="utf-8") as handle:
-                    handle.write("[守护] 检测到主窗口被禁用且无对话框，已自动解锁\n")
-            except (OSError, TypeError):
-                pass
-        except Exception:  # noqa: BLE001
-            pass
-
-    import ctypes
-    import threading
-    import time
-    from ctypes import wintypes
-
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    # 主线程上先取好窗口句柄：winId() 会碰 Qt 内部，放到后台线程调不安全
-    try:
-        main_hwnd = int(window.winId())
-    except Exception:  # noqa: BLE001
-        return
-    import pathlib as _pathlib
-
-    guard_log = str(_pathlib.Path(__file__).resolve().parents[1] / "studio-error.log")
-
-    def _has_visible_modal(main_window, main_hwnd: int) -> bool:
-        """主窗口之外，还有没有可见且被启用的顶层窗口（=真的对话框开着）。"""
-        result = {"found": False}
-
-        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-        def cb(hwnd, _l):
-            if hwnd == main_hwnd or result["found"]:
-                return True
-            pid = wintypes.DWORD()
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            my_pid = wintypes.DWORD()
-            user32.GetWindowThreadProcessId(main_hwnd, ctypes.byref(my_pid))
-            if pid.value != my_pid.value:
-                return True
-            if not user32.IsWindowVisible(hwnd):
-                return True
-            # 输入法/输入法关联的窗口不算对话框
-            cls = ctypes.create_unicode_buffer(256)
-            user32.GetClassNameW(hwnd, cls, 256)
-            name = cls.value
-            if any(tag in name for tag in ("SoPY", "IME", "MSCTF", "Sogou",
-                                           "PopupDropShad", "_q_titlebar",
-                                           "Observer")):
-                return True
-            result["found"] = True
-            return True
-
-        user32.EnumWindows(cb, 0)
-        return result["found"]
-
-    def loop() -> None:
-        while True:
-            time.sleep(1.5)
-            check()
-
-    threading.Thread(target=loop, daemon=True, name="studio-modal-guard").start()
 
 
 def _bring_to_front(window) -> None:

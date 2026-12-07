@@ -1,5 +1,6 @@
 # vmharvest-studio 依赖
 # Python 3.10+
 PySide6>=6.5
+pypinyin>=0.55,<0.56
 cryptography>=41
 pywin32>=306; sys_platform == 'win32'

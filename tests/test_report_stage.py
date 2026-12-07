@@ -77,6 +77,20 @@ def test_reports_stage():
     assert got == ["success"]
 
 
+@pytest.mark.parametrize("runtime,route,ok", [
+    ("pc", "pc", True), ("mobile", "mobile", True), ("mobile", "auto", True),
+    ("pc", "mobile", False), ("mobile", "pc", False),
+])
+def test_stage_route_selects_only_the_claimed_task(runtime, route, ok):
+    got = []
+    session = _Session(got.append)
+    session.channel.stage_route = runtime
+    step = Step.parse({"name": "阶段", "action": "report_stage", "stage": "success",
+                       "stage_route": route}, "t")
+    assert _run_report_stage(step, session, lambda _: None).ok == ok
+    assert got == (["success"] if ok else [])
+
+
 def test_no_reporter_is_not_a_failure():
     """采集端没接上报通道：只少一个通知，采集照跑。"""
     out = _run_report_stage(_step(), _Session(None), lambda _m: None)
@@ -117,6 +131,28 @@ def test_stage_roundtrips_through_dict():
     assert raw.get("stage") == "success"
     back = StudioStep.from_dict(raw)
     assert back.stage == "success"
+
+
+def test_stage_route_editor_roundtrip(app):
+    from studio.dialogs import FlowItemDialog
+    from studio.publish import game_to_flow_json
+    from vmharvest.flows import FlowBook
+
+    game = _game()
+    block = game.block_by_key("report_stage")
+    block.steps.append(StudioStep(name="第二次", action="report_stage", stage="capturing"))
+    flow = Flow(key="full", items=[{"kind": "block", "block": block.key, "id": "x"}])
+    game.flows = [flow]
+    item = flow.items[0]
+    dlg = FlowItemDialog(game, item, None, flow)
+    for combo, route in [(dlg.box_ovr_route, "pc"), (dlg._step_widgets[2]["stage_route"], "mobile")]:
+        combo.setCurrentIndex(combo.findData(route))
+    item["overrides"] = dlg.overrides_patch()
+    reopened = FlowItemDialog(game, item, None, flow)
+    assert reopened.overrides_patch() == item["overrides"]
+    book = FlowBook.parse(game_to_flow_json(game))
+    steps = book.flows["full"].expand(book.library)
+    assert [(s.stage, s.stage_route) for s in steps] == [("success", "pc"), ("capturing", "mobile")]
 
 
 def test_stage_is_overridable():

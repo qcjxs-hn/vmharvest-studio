@@ -13,9 +13,14 @@
 from __future__ import annotations
 
 import time
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from pathlib import Path
+from typing import Callable
+from urllib import error as urlerror
+from urllib import request as urlrequest
+from urllib.parse import urlsplit
 
-from PySide6.QtCore import QSize, QThread, Qt, Signal
+from PySide6.QtCore import QSize, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
                                QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel,
@@ -26,7 +31,7 @@ from . import publish as pub
 from .model import (AndroidInputSetting, Game, InputSetting, Issue, ModelSetting,
                     OcrSetting, SpeedSetting, Target,
                     Workspace, new_id)
-from urllib.parse import urlsplit
+from .server import ReleaseServer
 
 from .themes import icon
 from .widgets import (Card, clear_layout, EmptyState, hbox, LogView, PageHeader,
@@ -106,6 +111,8 @@ class TargetCard(QFrame):
         column = QVBoxLayout()
         column.setSpacing(1)
         name = QLabel(target.name)
+        name.setToolTip(target.name)
+        name.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         font = QFont()
         font.setPixelSize(13)
         font.setBold(True)
@@ -118,6 +125,7 @@ class TargetCard(QFrame):
                   "version_server": target.release_dir or "请选择服务器数据目录",
                   }.get(target.kind, target.kind)
         sub = QLabel(detail)
+        sub.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         sub.setObjectName("Dim")
         sub.setToolTip(detail)
         column.addWidget(sub)
@@ -326,9 +334,15 @@ class PublishPage(QWidget):
         self.current_target: Target | None = None
         self.worker: PushWorker | None = None
         self._tokens: dict[str, str] = {}
-        self._target_cards_host: QWidget | None = None
         self._target_cards: list[TargetCard] = []
-        self._servers: dict[int, object] = {}
+        self._servers: dict[int, ReleaseServer] = {}
+        self._io = ThreadPoolExecutor(max_workers=4, thread_name_prefix="publish-io")
+        self._jobs: dict[str, tuple[Future, Callable]] = {}
+        self._job_timer = QTimer(self)
+        self._job_timer.setInterval(40)
+        self._job_timer.timeout.connect(self._finish_jobs)
+        self._wanted_probe: int | None = None
+        self._warn_if_offline = False
         self._loading_games = False
         self._build()
 
@@ -375,9 +389,10 @@ class PublishPage(QWidget):
         self.push_game_hint.setWordWrap(True)
         card_card.add(self.push_game_hint)
         self.target_host = QWidget()
+        self.target_host.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.target_layout = QVBoxLayout(self.target_host)
-        self.target_layout.setContentsMargins(0, 0, 4, 0)
-        self.target_layout.setSpacing(6)
+        self.target_layout.setContentsMargins(0, 0, 0, 0)
+        self.target_layout.setSpacing(8)
         card_card.add(self.target_host)
         left.addWidget(card_card)
 
@@ -730,7 +745,7 @@ class PublishPage(QWidget):
         self._rebuild_targets()
         self.refresh_validation()
         self._refresh_version_hint()
-        self._refresh_server_card()
+        self._refresh_server_card(probe=self.isVisible())
         self._refresh_ocr_card(); self._refresh_cv_card()
         self._refresh_input_card()
         self._refresh_speed_card()
@@ -773,6 +788,7 @@ class PublishPage(QWidget):
         self._refresh_version_hint()
         self._refresh_ocr_card(); self._refresh_cv_card()
         self._refresh_input_card()
+        self._refresh_speed_card()
 
     def _refresh_push_game_hint(self) -> None:
         if self.game is None:
@@ -785,66 +801,35 @@ class PublishPage(QWidget):
             f"这次推的是「{self.game.name}」{other}；只是这次，不改顶部的当前游戏。")
 
     def _rebuild_targets(self) -> None:
-        """重建目标卡片。
-
-        卡片用**绝对定位**放在一个高度固定为「行数×行高」的容器里：QBoxLayout
-        在高度不足时会把卡片压扁到重叠（实测 4 张挤在 187px 里），而这里每张
-        卡片的 y 都是算出来的，永远不会叠。
-        """
-        holder = self.target_host
-        old = self._target_cards_host
-        if old is not None:
-            # 保留父子关系，别 setParent(None)——那样它会变成游离顶层窗口泄漏
-            old.hide()
-            old.deleteLater()
+        """每行固定高度，宽度跟随滚动区的可用空间。"""
+        clear_layout(self.target_layout)
+        self._target_cards.clear()
         targets = list(self.ws.targets) if self.ws else []
-        row_h, gap = 64, 8
-        fresh = QWidget(holder)
-        fresh.setFixedHeight(max(1, len(targets)) * (row_h + gap) - gap if targets else 120)
-        self._target_cards_host = fresh
-        outer = holder.layout()
-        if outer is None:
-            outer = QVBoxLayout(holder)
-            outer.setContentsMargins(0, 0, 0, 0)
-            holder.setLayout(outer)
-        outer.addWidget(fresh)
-        outer.addStretch(1)
-        self._target_cards: list[TargetCard] = []
-
         if not targets:
-            empty = EmptyState("还没有推送目标", "点右上角「新目标」", fresh)
-            empty.setGeometry(0, 0, 340, 118)
-            empty.show()
+            self.target_layout.addWidget(EmptyState("还没有推送目标", "点右上角「新目标」"))
             self.current_target = None
-            fresh.show()
             return
-        if self.current_target is None or self.current_target.id not in [t.id for t in targets]:
-            self.current_target = targets[0]
-        width = max(300, holder.width() - 8)
-        for index, target in enumerate(targets):
-            card = TargetCard(target, fresh)
-            card.setGeometry(0, index * (row_h + gap), width, row_h)
+        selected_id = self.current_target.id if self.current_target is not None else None
+        self.current_target = next((t for t in targets if t.id == selected_id), targets[0])
+        for target in targets:
+            card = TargetCard(target, self.target_host)
+            self.target_layout.addWidget(card)
             card.clicked.connect(self.select_target)
             card.editRequested.connect(self.edit_target)
             card.set_active(self.current_target is not None and target.id == self.current_target.id)
-            card.show()
             self._target_cards.append(card)
-        fresh.show()
 
-    def resizeEvent(self, event) -> None:  # noqa: N802
-        super().resizeEvent(event)
-        host = self._target_cards_host
-        if host is None:
-            return
-        width = max(300, self.target_host.width() - 8)
-        for index, card in enumerate(self._target_cards):
-            card.setGeometry(0, index * 72, width, 64)
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._refresh_server_card()
 
     def select_target(self, ident: str) -> None:
         if self.ws is None:
             return
-        self.current_target = next((t for t in self.ws.targets if t.id == ident), None)
-        self._rebuild_targets()
+        targets = self.ws.targets
+        self.current_target = next((t for t in targets if t.id == ident), targets[0] if targets else None)
+        for card in self._target_cards:
+            card.set_active(card.target is self.current_target)
         self._refresh_version_hint()
         self._refresh_server_card()
         self._refresh_ocr_card(); self._refresh_cv_card()
@@ -874,7 +859,32 @@ class PublishPage(QWidget):
             root = Path.cwd() / root
         return root / "script-releases"
 
-    def _refresh_server_card(self) -> None:
+    def _run_job(self, key: str, work: Callable, finished: Callable) -> None:
+        """后台只处理 I/O，由页面的计时器在 GUI 线程交付结果。"""
+        if key not in self._jobs:
+            self._jobs[key] = (self._io.submit(work), finished)
+            self._job_timer.start()
+
+    def _finish_jobs(self) -> None:
+        for key, (future, finished) in list(self._jobs.items()):
+            if not future.done():
+                continue
+            del self._jobs[key]
+            try:
+                result = future.result()
+            except Exception as error:
+                self.log.log(f"发布页操作失败：{error}", "error")
+                self.notify.emit(str(error), "error")
+                if key == f"serve:{self._server_port()}":
+                    self._refresh_server_card()
+            else:
+                finished(result)
+        if not self._jobs:
+            self._job_timer.stop()
+
+    def _refresh_server_card(self, *, probe: bool = True, warn_if_offline: bool = False) -> None:
+        self._wanted_probe = None
+        self._warn_if_offline = warn_if_offline
         target = self.current_target
         independent = target is not None and target.kind == "version_server"
         self.chk_sync.setEnabled(not independent)
@@ -891,30 +901,55 @@ class PublishPage(QWidget):
         # 本进程没建 server，但端口上确实有个能应答的服务（--resume 恢复的、
         # 或另一个实例）——如实显示"运行中"，否则用户会一直去点启动，
         # 每次都撞上自己报 WinError 10048，看起来就是"点了没反应"。
-        external = "" if active else self._existing_server(port)
-        if active:
-            self.serve_pill.setText("运行中")
+        if f"serve:{port}" in self._jobs:
+            self._set_server_status("操作中…")
+        elif active:
+            self._set_server_status("运行中")
+        elif probe:
+            self._wanted_probe = port
+            self._set_server_status("检查中…")
+            self._probe_server(port)
+        else:
+            self._set_server_status("未启动")
+        url = (target.publish_url or f"http://<本机IP>:{port}").rstrip("/")
+        self.serve_url.setText(f"{url}/releases/latest.json")
+        self.serve_hint.setText(
+            "模拟器里填 http://10.0.2.2:%d；真机填 http://<本机内网IP>:%d" % (port, port))
+
+    def _probe_server(self, port: int) -> None:
+        def finished(external: str) -> None:
+            wanted = self._wanted_probe
+            if wanted == port:
+                self._set_server_status("运行中（已有服务）" if external else "未启动")
+                if self._warn_if_offline and not external:
+                    self.log.log(
+                        f"提示：发布服务没在运行。采集端拉不到新版本——"
+                        f"点上方「启动服务」把 {port} 端口开起来。", "warn")
+            elif wanted is not None:
+                self._probe_server(wanted)
+
+        probe = self._existing_server
+        self._run_job("serve-status", lambda: probe(port), finished)
+
+    def _set_server_status(self, status: str) -> None:
+        self.serve_pill.setText(status)
+        self.btn_serve.setEnabled(status != "操作中…")
+        if status == "运行中":
             self.serve_pill.set_color("#22C55E")
             self.btn_serve.setText("停止服务")
             self.btn_serve.setObjectName("Danger")
-        elif external:
-            self.serve_pill.setText("运行中（已有服务）")
+        elif status == "运行中（已有服务）":
             self.serve_pill.set_color("#22C55E")
             self.btn_serve.setText("已在运行")
             self.btn_serve.setObjectName("Ghost")
         else:
             # 端口上可能还有别人的服务（上次没关干净的 http.server 之类）
-            self.serve_pill.setText("未启动")
             self.serve_pill.set_color("#8B9AB5")
-            self.btn_serve.setText("启动服务")
+            self.btn_serve.setText("请稍候" if status == "操作中…" else "启动服务")
             self.btn_serve.setObjectName("Primary")
         # 换 objectName 后要重新应用样式表，否则按钮不变色
         self.btn_serve.style().unpolish(self.btn_serve)
         self.btn_serve.style().polish(self.btn_serve)
-        url = (target.publish_url or f"http://<本机IP>:{port}").rstrip("/")
-        self.serve_url.setText(f"{url}/releases/latest.json")
-        self.serve_hint.setText(
-            "模拟器里填 http://10.0.2.2:%d；真机填 http://<本机内网IP>:%d" % (port, port))
 
     def _ensure_server(self, expect_version: str = "") -> tuple[bool, str]:
         """确保发布服务在跑，并确认端口上返回的就是 ``expect_version``。"""
@@ -922,23 +957,28 @@ class PublishPage(QWidget):
         if target is None or target.kind not in ("app", "desktop"):
             return True, ""
         port = self._server_port()
+        ok, message = self._start_server(self._server_for_target(port), expect_version)
+        self._refresh_server_card()
+        return ok, message
+
+    def _server_for_target(self, port: int) -> ReleaseServer:
         root = self._release_root()
         server = self._servers.get(port)
         if server is None:
-            from .server import ReleaseServer
-
             server = ReleaseServer(root, host="0.0.0.0", port=port)
             self._servers[port] = server
         else:
             server.release_dir = root
+        return server
+
+    @staticmethod
+    def _start_server(server: ReleaseServer, expect_version: str = "") -> tuple[bool, str]:
         if not server.start():
-            self._refresh_server_card()
             # 端口被占：最常见的是上一次的应用实例或手动起的 http.server
             hint = (f"{server.error}\n"
-                    f"端口 {port} 上的旧服务会继续返回**旧脚本**，手机/采集端就永远"
+                    f"端口 {server.port} 上的旧服务会继续返回**旧脚本**，手机/采集端就永远"
                     f"报「已是最新」。\n做法：关掉占用该端口的程序，或在目标里换个端口。")
             return False, hint
-        self._refresh_server_card()
         ok, message = server.local_check(expect_version=expect_version)
         if not ok and "旧版本" in message:
             message += ("\n（该端口被别的进程占用，本应用的服务没能接管。"
@@ -947,36 +987,44 @@ class PublishPage(QWidget):
 
     def toggle_server(self) -> None:
         target = self.current_target
-        if target is None:
+        if target is None or target.kind not in ("app", "desktop"):
             return
         port = self._server_port()
-        server = self._servers.get(port)
-        if server is not None and server.running:
-            server.stop()
-            self.log.log(f"发布服务已停止（端口 {port}）", "warn")
-        else:
-            # 端口上可能已经有服务在跑（上次 restore 起来的、或别的实例）。
-            # 先去点一下：能连上就直接认，别去 bind —— 那只会撞上自己报 10048。
-            existing = self._existing_server(port)
+        key = f"serve:{port}"
+        if key in self._jobs:
+            return
+        server = self._server_for_target(port)
+        stopping = server.running
+        probe = self._existing_server
+        start = self._start_server
+
+        def change_service() -> tuple[str, str, str]:
+            if stopping:
+                server.stop()
+                return "未启动", f"发布服务已停止（端口 {port}）", "warn"
+            existing = probe(port)
             if existing:
-                self.log.log(
-                    f"✓ 端口 {port} 上已经有一个发布服务在跑（{existing}），"
-                    "不用再启动。要换端口请在目标里改。", "ok")
-                self._refresh_server_card()
-                return
-            ok, message = self._ensure_server()
-            self.log.log(f"{'✓' if ok else '✗'} {message}", "ok" if ok else "error")
-        self._refresh_server_card()
+                return ("运行中（已有服务）", f"✓ 端口 {port} 上已经有一个发布服务在跑（{existing}），"
+                        "不用再启动。要换端口请在目标里改。", "ok")
+            ok, message = start(server)
+            return ("运行中" if server.running else "未启动",
+                    f"{'✓' if ok else '✗'} {message}", "ok" if ok else "error")
 
-    def _existing_server(self, port: int) -> str:
+        def finished(result: tuple[str, str, str]) -> None:
+            status, message, level = result
+            self.log.log(message, level)
+            current = self.current_target
+            if current and current.kind in ("app", "desktop") and self._server_port() == port:
+                self._set_server_status(status)
+
+        self._run_job(key, change_service, finished)
+        self._refresh_server_card(probe=False)
+
+    @staticmethod
+    def _existing_server(port: int) -> str:
         """端口上已有可用服务就返回说明串，否则空串。"""
-        from .server import ReleaseServer
-
-        server = self._servers.get(port)
-        if server is None:
-            server = ReleaseServer(self._release_root(), host="0.0.0.0", port=port)
         try:
-            return server.probe_existing()
+            return ReleaseServer(None, port=port).probe_existing()
         except Exception:  # noqa: BLE001 - 探测失败就当没有
             return ""
 
@@ -984,11 +1032,6 @@ class PublishPage(QWidget):
         for server in list(self._servers.values()):
             server.stop()
         self._servers.clear()
-        # 状态灯跟着复位，别让界面显示着「运行中」其实已经停了
-        try:
-            self._refresh_server_card()
-        except RuntimeError:
-            pass      # 关闭过程中控件可能已被销毁
 
     # ------------------------------------------------------------------
     # OCR 模式（写进 flow.json，推给 exe / app）
@@ -1076,7 +1119,7 @@ class PublishPage(QWidget):
         self.cv_url.setText(setting.remote_url)
         need_url = setting.mode in ("remote", "auto")
         self.cv_url.setEnabled(need_url)
-        self.btn_cv_probe.setEnabled(need_url)
+        self.btn_cv_probe.setEnabled(need_url and "cv-health" not in self._jobs)
         self.cv_score.setText("" if setting.score_min == 0.25 else f"{setting.score_min:g}")
         self.cv_score.setPlaceholderText(f"0~1，默认 0.25（当前 {setting.score_min:g}）")
         self.cv_models_dir.setText("" if setting.models_dir == "models" else setting.models_dir)
@@ -1193,24 +1236,7 @@ class PublishPage(QWidget):
             self.notify.emit(f"远程图像服务地址已改为 {url}", "ok")
 
     def _probe_cv(self) -> None:
-        """测一下远程图像服务是否可达（本机测得通 ≠ 设备也通，会提示）。"""
-        from urllib import error as urlerror
-        from urllib import request as urlrequest
-
-        url = self.cv_url.text().strip().rstrip("/")
-        if not url:
-            self.notify.emit("先填远程图像服务地址", "warn")
-            return
-        try:
-            with urlrequest.urlopen(f"{url}/health", timeout=5) as response:
-                body = response.read(8192).decode("utf-8", "replace")
-            self.notify.emit(f"远程图像服务可达（状态码 {response.status}）", "ok")
-            self.log.log(f"✓ 图像服务健康检查：{url}/health → {body[:120]}", "ok")
-        except urlerror.HTTPError as error:
-            self.notify.emit(f"图像服务有响应但状态异常：状态码 {error.code}", "warn")
-        except (urlerror.URLError, OSError) as error:
-            self.notify.emit(f"连不上 {url}：{error}", "error")
-            self.log.log(f"✗ 图像服务 {url} 不可达：{error}", "error")
+        self._probe_health("cv-health", "图像服务", self.cv_url, self.btn_cv_probe)
 
     def _refresh_ocr_card(self) -> None:
         target = self.current_target
@@ -1226,7 +1252,7 @@ class PublishPage(QWidget):
         self.ocr_url.setText(setting.remote_url)
         need_url = setting.mode in ("remote", "auto")
         self.ocr_url.setEnabled(need_url)
-        self.btn_ocr_probe.setEnabled(need_url)
+        self.btn_ocr_probe.setEnabled(need_url and "ocr-health" not in self._jobs)
         # 检测精度：(limit, side) → 下拉项
         detect_key = "default"
         if setting.detect is not None:
@@ -1378,24 +1404,40 @@ class PublishPage(QWidget):
             self.notify.emit(f"远程 OCR 地址已改为 {url}", "ok")
 
     def _probe_ocr(self) -> None:
-        """测一下远程 OCR 是否可达（在本机测得通 ≠ 设备也通，会提示）。"""
-        from urllib import error as urlerror
-        from urllib import request as urlrequest
+        self._probe_health("ocr-health", "OCR", self.ocr_url, self.btn_ocr_probe)
 
-        url = self.ocr_url.text().strip().rstrip("/")
+    def _probe_health(self, key: str, name: str, field: QLineEdit, button: QPushButton) -> None:
+        url = field.text().strip().rstrip("/")
         if not url:
-            self.notify.emit("先填远程 OCR 地址", "warn")
+            self.notify.emit(f"先填远程{name}地址", "warn")
             return
-        try:
-            with urlrequest.urlopen(f"{url}/health", timeout=5) as response:
-                body = response.read(8192).decode("utf-8", "replace")
-            ok = response.status == 200
-            self.notify.emit(f"远程文字识别可达（状态码 {response.status}）", "ok")
-            self.log.log(f"✓ OCR 健康检查：{url}/health → {body[:120]}", "ok")
-        except urlerror.HTTPError as error:
-            self.notify.emit(f"远程文字识别返回状态码 {error.code}", "error")
-        except Exception as error:  # noqa: BLE001
-            self.notify.emit(f"连不上远程 OCR：{error}", "error")
+        if key in self._jobs:
+            return
+        button.setEnabled(False)
+        button.setText("检测中…")
+
+        def check() -> tuple[str, str, str]:
+            try:
+                with urlrequest.urlopen(f"{url}/health", timeout=5) as response:
+                    body = response.read(8192).decode("utf-8", "replace")
+                    return (f"远程{name}可达（状态码 {response.status}）",
+                            f"✓ {name}健康检查：{url}/health → {body[:120]}", "ok")
+            except urlerror.HTTPError as error:
+                message = f"{name} {url} 返回状态码 {error.code}"
+                return message, message, "error" if key == "ocr-health" else "warn"
+            except Exception as error:
+                message = f"连不上{name} {url}：{error}"
+                return message, message, "error"
+
+        def finished(result: tuple[str, str, str]) -> None:
+            message, detail, level = result
+            self.log.log(detail, level)
+            button.setText("测远程")
+            button.setEnabled(field.isEnabled())
+            if field.text().strip().rstrip("/") == url:
+                self.notify.emit(message, level)
+
+        self._run_job(key, check, finished)
 
     def _refresh_version_hint(self) -> None:
         """提示下一个自动版本号。"""
@@ -1499,7 +1541,7 @@ class PublishPage(QWidget):
             more = QLabel(f"… 还有 {len(issues) - 12} 条")
             more.setObjectName("Dim")
             self.issues_layout.addWidget(more)
-        self.btn_push.setEnabled(not errors and self.current_target is not None)
+        self.btn_push.setEnabled(not errors and self.current_target is not None and self.worker is None)
 
     # ------------------------------------------------------------------
     def start_push(self) -> None:
@@ -1566,31 +1608,29 @@ class PublishPage(QWidget):
 
     def _on_finished(self, ok: bool, result) -> None:
         self.progress.setVisible(False)
-        self.btn_push.setEnabled(True)
         self.btn_cancel.setEnabled(False)
         self.status_pill.setText("推送成功" if ok else "推送失败")
         self.status_pill.set_color("#22C55E" if ok else "#EF4444")
+        worker = self.worker
         self.worker = None
+        self.refresh_validation()
+        same_target = worker is not None and self.current_target is worker.target
+        same_game = worker is not None and self.game is worker.game
         self._last_result = result
         if result is not None and getattr(result, "directory", None):
             self._render_files(result)
             if self.chk_open.isChecked() and ok:
                 self._open_dir()
         if ok and result is not None and getattr(result, "version", ""):
-            self.f_version.clear()
-            self.f_notes.clear()
+            if same_target and same_game:
+                if self.f_version.text().strip() == worker.version:
+                    self.f_version.clear()
+                if self.f_notes.text().strip() == worker.notes:
+                    self.f_notes.clear()
             self._refresh_version_hint()
         # 推送只负责生成文件，**不自动启停服务**——服务完全由「发布服务」卡片上的
         # 按钮手动控制。推完如果服务没在跑，就提醒一句，别擅自起进程。
-        self._refresh_server_card()
-        target = self.current_target
-        if ok and target is not None and target.kind in ("app", "desktop"):
-            port = self._server_port()
-            running = self._servers.get(port)
-            if running is None or not running.running:
-                self.log.log(
-                    f"提示：发布服务没在运行。采集端拉不到新版本——"
-                    f"点上方「启动服务」把 {port} 端口开起来。", "warn")
+        self._refresh_server_card(warn_if_offline=ok and same_target)
 
     def _render_files(self, result) -> None:
         clear_layout(self.files_layout)
@@ -1646,6 +1686,13 @@ class PublishPage(QWidget):
         if worker is not None and worker.isRunning():
             worker.wait(wait_ms)
         self.worker = None
+        self._job_timer.stop()
+        self._io.shutdown(wait=False, cancel_futures=True)
+        # 已开始的启停动作须在关端口前结束。只读的状态和健康检查可自行退出。
+        for key, (future, _finished) in self._jobs.items():
+            if key.startswith("serve:") and future.running():
+                wait([future])
+        self._jobs.clear()
         self.shutdown_servers()
 
     # ------------------------------------------------------------------

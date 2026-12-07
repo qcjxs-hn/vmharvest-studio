@@ -101,7 +101,7 @@ def flow_to_json(flow: Flow, game: "Game | None" = None) -> dict[str, Any]:
     * 禁用的积木写成 ``{block, disabled: true}``。
     """
     #: 流程项里可以写进 flow.json 的覆盖参数（动作类型不在其中——它属于积木定义）
-    overrides = ("label", "file", "after_wait", "on_missing", "crop", "masks")
+    overrides = ("label", "file", "after_wait", "on_missing", "crop", "masks", "image_group", "fallback_text", "attempts")
     if flow.python_source is not None:
         flow.validate_python()
         return {"label": flow.label or flow.key, "blocks": [],
@@ -168,7 +168,7 @@ def flow_to_json(flow: Flow, game: "Game | None" = None) -> dict[str, Any]:
             value = item.get(key)
             if value not in (None, "", []):
                 payload[key] = copy.deepcopy(value)
-        for key in ("when", "skip_if"):
+        for key in ("when", "skip_if", "unless"):
             value = item.get(key)
             if isinstance(value, dict) and value:
                 payload[key] = copy.deepcopy(value)
@@ -185,7 +185,7 @@ def flow_to_json(flow: Flow, game: "Game | None" = None) -> dict[str, Any]:
         # 分支的两条出口：换成目标流程项的名字（引擎按名字跳）
         sides = targets.get(str(item.get("id") or ""), {})
         for side, field in (("then", "then_to"), ("else", "else_to")):
-            target_name = name_of.get(sides.get(side, ""), "")
+            target_name = name_of.get(sides.get(side, ""), "") or item.get(field, "")
             if target_name:
                 payload[field] = target_name
         # 一个参数都没有就退回最简写法 "名字"
@@ -321,11 +321,13 @@ def game_to_flow_json(game: Game) -> dict[str, Any]:
         segment = game.input_mode.as_dict()
         if segment != {"mode": "auto"}:
             payload["input"] = segment
+    if game.result_ocr:
+        payload["result_ocr"] = game.ocr_fields_at_game_size()
     # 协议里段的顺序不影响解析，但固定顺序 diff 更干净
     # ⚠ 这里是**白名单**：上面写了却没列进 order 的段会被静默丢掉。
     order = ["schema", "game", "account", "login", "dismiss", "failure", "advance",
              "keymap", "blocks", "flows", "python_flows", "flow", "fragments", "ocr", "input",
-             "speed", "fast", "vision"]
+             "speed", "fast", "vision", "result_ocr"]
     return {key: payload[key] for key in order if key in payload}
 
 
@@ -474,6 +476,7 @@ def game_from_flow_json(raw: dict[str, Any], name: str = "",
         height=int(meta.get("height") or 1280),
         servers=[str(s) for s in meta.get("servers", [])],
         dispatcher_game_id=_int_or_zero(meta.get("dispatcher_game_id")),
+        result_ocr=json.loads(json.dumps(raw.get("result_ocr") or [])),
         fields=json.loads(json.dumps(meta.get("fields") or [], ensure_ascii=False)),
     )
     for name_, value in (raw.get("keymap") or {}).items():
@@ -520,16 +523,38 @@ def game_from_flow_json(raw: dict[str, Any], name: str = "",
                 item: dict[str, Any] = {"kind": "block", "block": str(entry.get("block")),
                                         "disabled": bool(entry.get("disabled")), "id": new_id()}
                 # 流程项参数覆盖：读不出来就丢，会导致重新推送时悄悄改行为
-                for field_name in ("label", "file", "after_wait", "on_missing",
-                                   "crop", "masks", "when", "skip_if",
+                for field_name in ("label", "file", "after_wait", "on_missing", "then_to", "else_to",
+                                   "crop", "masks", "when", "skip_if", "unless", "image_group", "fallback_text", "attempts",
                                    "overrides", "dynamic"):
                     if field_name in entry and entry[field_name] not in (None, "", {}):
                         item[field_name] = copy.deepcopy(entry[field_name])
                 items.append(item)
-        game.flows.append(Flow(key=str(key), label=str((value or {}).get("label") or key),
-                               description=str((value or {}).get("description") or ""),
-                               extends=str((value or {}).get("extends") or ""),
-                               items=items))
+        flow = Flow(key=str(key), label=str((value or {}).get("label") or key),
+                    description=str((value or {}).get("description") or ""),
+                    extends=str((value or {}).get("extends") or ""), items=items)
+        if any(i.get("then_to") or i.get("else_to") for i in items):
+            # Keep the exported fall-through order and restore named branch exits on the canvas.
+            named = {}
+            for entry in items:
+                block = game.block_by_key(entry["block"])
+                label = entry.get("label") or (block.label if block else entry["block"])
+                named.setdefault(label, entry["id"])
+            for entry in items:
+                named.setdefault(entry["block"], entry["id"])
+            flow.ensure_edges()
+            for entry in items:
+                for side in ("then", "else"):
+                    field = side + "_to"
+                    dst = named.get(entry.get(field))
+                    if not dst or dst == entry["id"]:
+                        continue
+                    edge = [entry["id"], dst]
+                    if edge in flow.edges:
+                        flow.edges[flow.edges.index(edge)] = [*edge, side]
+                    else:
+                        flow.edges.append([*edge, side])
+                    entry.pop(field)
+        game.flows.append(flow)
     game.fragments = json.loads(json.dumps(raw.get("fragments") or {}, ensure_ascii=False))
     game.advance = []
     for item in raw.get("advance", []):
