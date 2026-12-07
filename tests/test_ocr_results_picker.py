@@ -136,3 +136,40 @@ def test_unmatched_title_can_pick_an_exact_window_handle(monkeypatch):
     monkeypatch.setattr(picker.RegionPicker, "exec", lambda self: QDialog.Rejected)
     editor.pick_window()
     assert targets == [102] and editor.region.text() == ""
+
+
+def test_item_rule_from_image_roundtrips_with_series_and_game_resolution(monkeypatch, tmp_path):
+    from studio import ocr_item_options as opts
+    from studio.presets import preset_by_key
+
+    app = QApplication.instance() or QApplication([])
+    game = Game(width=180, height=120)
+    editor = FieldDialog(game, {"source":"bag_{n}.png; details.png", "fieldKey":"quality", "fieldName":"品质"}, set(), None)
+    editor.region.setText("0,0,180,120")
+    cfg = opts.ItemOptions(editor, {})
+    cfg.columns.setValue(2)
+    sample = QImage(180, 120, QImage.Format_RGB32)
+    sample.fill(QColor("#2196ab"))
+    path = tmp_path/"sample.png"
+    assert sample.save(str(path))
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a:(str(path),""))
+    coords = iter([(150,60), (20,60), [3,4,21,30], [4,10,80,60]])
+    monkeypatch.setattr(opts,"pick_pixels",lambda *a, **kw: next(coords))
+    cfg.load(False)
+    assert cfg.cell.size().toTuple() == (90,120)
+    cfg.pick_color()
+    cfg.select("icon_box")
+    cfg.select("text_box")
+    cfg.combine.setCurrentIndex(1)
+    cfg.accept()
+    editor.items = cfg.value
+    editor.accept()
+    game.result_ocr.append(editor.value)
+    game.rescale(360,240)
+    rule = game_to_flow_json(game)["result_ocr"][0]
+    assert rule["region"] == [0,0,360,240] and rule["source"] == "bag_{n}.png; details.png"
+    assert rule["items"]["filters"][0]["colors"] == ["#2196ab"]
+    assert rule["items"]["filters"][1]["signature"] == "2196ab"*64
+    assert rule["items"]["textBox"] == opts.local_box([4,10,80,60],90,120)
+    assert game_from_flow_json(game_to_flow_json(game)).result_ocr == [rule]
+    assert preset_by_key("conditional_ocr").build(game)[0].action == "shot"

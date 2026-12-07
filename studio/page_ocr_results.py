@@ -171,8 +171,11 @@ class FieldDialog(QDialog):
             hwnd, hint, _, _ = windows[choices.index(choice)]
         # 隐藏正在 exec() 的编辑器会结束编辑。仅在抓取期间让它和主窗口透明。
         windows = [self]
-        if self.parentWidget() and self.parentWidget().window() is not self:
-            windows.append(self.parentWidget().window())
+        ancestor = self.parentWidget()
+        while ancestor:
+            if ancestor.isWindow() and ancestor not in windows:
+                windows.append(ancestor)
+            ancestor = ancestor.parentWidget()
         modal = QApplication.activeModalWidget()
         if modal and modal not in windows:
             windows.append(modal)

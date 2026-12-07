@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+import re
 
 from PySide6.QtCore import QPoint, QRect, QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter
@@ -2326,6 +2327,13 @@ class FlowItemDialog(QDialog):
                   "<b>区域</b> 写 左,上,右,下（如 100,200,600,900）"
                 + hint)
             return
+        if hasattr(self, "ocr_source_box"):
+            name = self.edit_file.text().strip() or self.block.steps[0].file
+            patterns = [re.escape(p.strip()).replace(r"\{n\}", "[0-9]+")
+                        for rule in self.game.result_ocr + self.pending_ocr_fields for p in rule["source"].split(";")]
+            if not any(re.fullmatch(pattern, name) for pattern in patterns):
+                QMessageBox.warning(self, "请选择返回字段", "这张图还没有对应的字段。请选择已有字段，或点「新建字段」设置识别范围和条件。")
+                return
         if self.pending_ocr_fields:
             self.game.result_ocr.extend(self.pending_ocr_fields)
             self.pending_ocr_fields.clear()
