@@ -57,7 +57,7 @@ HIDDEN = [
     "studio.widgets", "studio.toast", "studio.diagrams", "studio.server",
     "studio.page_overview", "studio.page_games", "studio.page_keys",
     "studio.page_flows", "studio.page_publish", "studio.page_settings",
-    "studio.page_help",
+    "studio.page_help", "studio.launchpage",
 ]
 
 # 用不到的模块，去掉能省不少体积
@@ -67,7 +67,7 @@ EXCLUDES = [
     "PySide6.QtQml", "PySide6.QtMultimedia", "PySide6.QtMultimediaWidgets",
     "PySide6.QtBluetooth", "PySide6.QtNfc", "PySide6.QtPositioning",
     "PySide6.QtSensors", "PySide6.QtSerialPort", "PySide6.QtTest", "PySide6.QtSql",
-    "tkinter", "matplotlib", "numpy", "scipy", "pandas", "PIL", "pytest", "IPython",
+    "tkinter", "matplotlib", "scipy", "pandas", "pytest", "IPython", "torch", "tensorflow", "paddle", "paddleocr", "paddlex",
 ]
 
 VERSION_INFO = """# UTF-8
@@ -154,7 +154,12 @@ def pyinstaller_command(onefile: bool, version_file: Path) -> list[str]:
         "--workpath", str(BUILD / ("work-onefile" if onefile else "work-onedir")),
         "--specpath", str(BUILD),
         "--paths", str(ROOT),
+        "--paths", str(ROOT.parent / "vmharvest"),
+        "--hidden-import", "vmharvest.screen_query",
         "--collect-data", "pypinyin",
+        "--collect-data", "rapidocr",
+        "--collect-submodules", "rapidocr",
+        "--collect-binaries", "onnxruntime",
         # 随程序分发的示例工作区（首次启动直接载入）
         "--add-data", f"{EXAMPLE}{os.pathsep}.",
         "--add-data", f"{ROOT / 'studio' / 'icons'}{os.pathsep}studio/icons",

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QRect, QSize, Qt, Signal
+from PySide6.QtCore import QRect, QSize, Qt, Signal, QTimer
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
                                QFormLayout, QFrame, QGridLayout,
@@ -46,10 +46,12 @@ FAILURE_PRESETS = (
     ("黑屏就停", FailureRule(when="blank", action="stop")),
     ("掉线重进", FailureRule(when="text", text="连接失败", action="relaunch")),
     ("连挂两步停", FailureRule(when="fail_streak", count=2, action="stop")),
+    ("连挂回退两步", FailureRule(when="fail_streak", count=2, action="retry_steps", retry_steps=2)),
 )
 
 
-def _ocr_text_cell(page: QWidget, line: QLineEdit, multiline: bool = False) -> QHBoxLayout:
+def _ocr_text_cell(page: QWidget, line: QLineEdit, multiline: bool = False,
+                   *, popup_trigger: bool = False) -> QHBoxLayout:
     """给一个文字输入框配上「框选识别」按钮。
 
     本软件里凡是需要填"界面上那串字"的地方都该有它：不用手打，
@@ -78,7 +80,7 @@ def _ocr_text_cell(page: QWidget, line: QLineEdit, multiline: bool = False) -> Q
         from .dialogs import _ocr_region_text
         from .picker import _alive
 
-        text, why = _ocr_region_text(game, line.window())
+        text, why = _ocr_region_text(game, line.window(), popup_trigger=popup_trigger)
         if not _alive(line):
             return
         if not text:
@@ -231,6 +233,8 @@ def _calibrate_steps(steps, model, new_w: int, new_h: int) -> int:
 
 
 def _dismiss_action_label(entry: dict) -> str:
+    if "tap_region" in entry:
+        return "点限定区中心"
     if "press" in entry:
         return f"按 {str(entry['press']).upper()}"
     if "key" in entry:
@@ -470,6 +474,11 @@ class GamePage(QWidget):
         res_line.addWidget(self.f_w)
         res_line.addWidget(QLabel("×"))
         res_line.addWidget(self.f_h)
+        self.btn_pick_size = QPushButton("拾取窗口")
+        self.btn_pick_size.setObjectName("Ghost")
+        self.btn_pick_size.setToolTip("拾取脚本参考尺寸，已有坐标按比例换算；运行时跟随各界面的实际大小。")
+        self.btn_pick_size.clicked.connect(self._pick_window_size)
+        res_line.addWidget(self.btn_pick_size)
         res_line.addSpacing(16)
         res_line.addWidget(QLabel("图标"))
         res_line.addWidget(self.f_icon)
@@ -532,6 +541,15 @@ class GamePage(QWidget):
         stats.add(self.active_hint)
         self.detail_layout.addWidget(stats)
 
+        redaction = Card("截图打码", "共用区域应用于这个游戏的业务截图。可在流程里的截图积木上追加或替换。")
+        self.redaction_button = QPushButton()
+        self.redaction_button.clicked.connect(self._edit_redaction)
+        redaction.add(self.redaction_button)
+        batch_button = QPushButton("多图打码 · 逐张设置 / 批量应用…")
+        batch_button.clicked.connect(self._batch_redaction)
+        redaction.add(batch_button)
+        self.detail_layout.addWidget(redaction)
+
         # 「进游戏推进序列」（advance）已经去掉了：进游戏交给 flow 流程做，
         # 在这页再配一份会跟流程打架——两份都想点按钮，谁先谁后说不清。
         # 数据里的 advance 字段仍然照常读写（老脚本不丢），只是这里不再给入口。
@@ -540,6 +558,12 @@ class GamePage(QWidget):
         dis = Card("弹窗处理",
                    "每次找东西失败，先按顺序试这里的规则，命中就关掉再重试。"
                    "最多连关 3 个；公告这类位置乱跳的建议用 ESC 关")
+        self.popup_inbox = QPushButton("弹窗收件箱…")
+        self.popup_inbox.clicked.connect(self._open_popup_inbox)
+        self._inbox_timer = QTimer(self)
+        self._inbox_timer.timeout.connect(self._refresh_inbox)
+        self._inbox_timer.start(10000)
+        dis.add(self.popup_inbox)
         self.dis_host = QWidget()
         self.dis_layout = QVBoxLayout(self.dis_host)
         self.dis_layout.setContentsMargins(0, 0, 0, 0)
@@ -551,15 +575,14 @@ class GamePage(QWidget):
         self.dis_text = QLineEdit()
         self.dis_text.setPlaceholderText("弹窗上认得出的字，如「今日不再提示」「版本公告」")
         self.dis_act = SafeComboBox()
-        for caption, data in (("点这个字", "tap"), ("按 ESC", "esc"),
+        for caption, data in (("点这个字", "tap"), ("点击限定区", "tap_region"), ("按 ESC", "esc"),
                               ("按返回键", "back"), ("按 Home", "home")):
             self.dis_act.addItem(caption, data)
         self.dis_act.setToolTip(
-            "点这个字：点 OCR 命中的文字本身（按钮文字要选得够特别，别只写「确定」）\n"
-            "按 ESC / 返回键 / Home：适合按钮位置乱跳的公告弹窗，比点坐标稳")
+            "点这个字会点击 OCR 命中的文字。点击限定区可以单独拾取按钮位置。")
         btn_dis_add = QPushButton("＋ 添加")
         btn_dis_add.clicked.connect(self._add_dismiss)
-        dis_add.addLayout(_ocr_text_cell(self, self.dis_text), 0, 0)
+        dis_add.addLayout(_ocr_text_cell(self, self.dis_text, popup_trigger=True), 0, 0)
         dis_add.addWidget(self.dis_act, 0, 1)
         dis_add.addWidget(btn_dis_add, 0, 2)
         preset_row = QHBoxLayout()
@@ -673,28 +696,56 @@ class GamePage(QWidget):
         timeout_row.addStretch(1)
         launch.add_layout(timeout_row)
 
+        stop_row = QHBoxLayout()
+        stop_row.addWidget(QLabel("空闲预启动停在"))
+        self.stop_page_thumb = QLabel()
+        self.stop_page_thumb.setFixedSize(100, 58)
+        self.stop_page_thumb.setAlignment(Qt.AlignCenter)
+        stop_row.addWidget(self.stop_page_thumb)
+        self.stop_page_status = QLabel("未设置（沿用启动到游戏窗口）")
+        self.stop_page_status.setWordWrap(True)
+        stop_row.addWidget(self.stop_page_status, 1)
+        self.btn_pick_stop_page = QPushButton("拾取停止页面")
+        self.btn_pick_stop_page.clicked.connect(self._pick_stop_page)
+        stop_row.addWidget(self.btn_pick_stop_page)
+        self.btn_clear_stop_page = QPushButton("清除")
+        self.btn_clear_stop_page.clicked.connect(self._clear_stop_page)
+        stop_row.addWidget(self.btn_clear_stop_page)
+        launch.add_layout(stop_row)
+        launch.add(_hint_label("先把启动器打开到希望停留的页面，再拾取该页独有且稳定的文字或图案。"
+                               "识别到页面后停止预启动；没有任务时不填写区服。"))
+        self.cbo_prewarm_flow = SafeComboBox()
+        self.cbo_task_flow = SafeComboBox()
+        for caption, combo in (("入口之后的预启动流程", self.cbo_prewarm_flow),
+                               ("接单后继续的流程", self.cbo_task_flow)):
+            line = QHBoxLayout()
+            line.addWidget(QLabel(caption))
+            line.addWidget(combo, 1)
+            launch.add_layout(line)
+            combo.currentIndexChanged.connect(self._apply_launch)
+        self.f_launch_required_fields = QLineEdit()
+        self.f_launch_required_fields.setPlaceholderText("如 server，或 region, server")
+        field_line = QHBoxLayout()
+        field_line.addWidget(QLabel("接单后必需参数"))
+        field_line.addWidget(self.f_launch_required_fields, 1)
+        launch.add_layout(field_line)
+        self.f_launch_required_fields.editingFinished.connect(self._apply_launch)
+        launch.add(_hint_label("先执行上方入口按钮，再执行预启动流程，到达拾取页面后等待任务。"
+                               "预启动流程只能使用不需要任务信息的步骤。"
+                               "流程在「流程编排」中配置，所有游戏共用执行机制。"
+                               "接单流程用 {{server}}、{{region}} 等任务参数；缺少必需参数时停止，避免选错区服。"))
+
         launch.add(Separator())
 
-        # --- HID 输入（写进 launch.hid）----------------------------------
-        #
-        # 走自签名虚拟 HID 驱动发键鼠，绕开 SendInput/PostMessage：
-        # 不抢焦点、物理光标不动，游戏看到的是真设备。
-        #
-        # 放 launch 里而不是 input 里（exe 定的）：HID 是**启动/部署**层面
-        # 的东西——驱动得先装好、每个窗口要绑哪一路光标，都是机器属性，
-        # 跟"这次采集怎么点"不是一回事。
+        # 采集端从 launch.hid 读取窗口设备的鼠标模式。
         self.cbo_hid_mode = SafeComboBox()
         for value in LaunchSetting.HID_MODES:
             self.cbo_hid_mode.addItem(LaunchSetting.HID_LABELS[value], value)
-        self.cbo_hid_mode.setToolTip(
-            "走虚拟 HID 驱动发键鼠，不抢窗口焦点、物理光标不动。\n\n"
-            "不用：照旧 SendInput/PostMessage，多个任务排队用一个光标。\n"
-            "多光标并行：多开时每个游戏窗口各用一个 HID 光标，互不抢。\n\n"
-            "前提：目标机器要装好 VirtualHid 驱动（管理员 + 测试签名）。")
+        self.cbo_hid_mode.setToolTip("选择采集端向绑定窗口发送鼠标操作的方式。")
         self.cbo_hid_mode.currentIndexChanged.connect(self._on_hid_mode_changed)
         hid_row = QHBoxLayout()
         hid_row.setSpacing(8)
-        cap_hid = QLabel("HID 输入")
+        cap_hid = QLabel("窗口鼠标")
         cap_hid.setObjectName("Muted")
         hid_row.addWidget(cap_hid)
         hid_row.addWidget(self.cbo_hid_mode, 1)
@@ -771,6 +822,7 @@ class GamePage(QWidget):
                 self.cbo_window_size.addItem("不固定（用模拟器自己的）", [0, 0])
             else:
                 self.cbo_window_size.addItem(f"{width} × {height}", [width, height])
+        self.cbo_window_size.addItem("跟随当前界面（自动换算坐标）", "follow")
         self.cbo_window_size.addItem("自定义…", "custom")
         self.cbo_window_size.setToolTip(
             "启动后把游戏窗口客户区固定成这个尺寸。\n\n"
@@ -880,13 +932,14 @@ class GamePage(QWidget):
         self.f_note.setText(game.note)
         self._loading = False
         self._refresh_stats()
+        self._refresh_redaction()
         self._rebuild_dismiss()
         self._load_failure(game)
         self._load_launch(game)
 
     def _set_enabled(self, value: bool) -> None:
         for widget in (self.f_name, self.f_key, self.f_package, self.f_activity,
-                       self.f_w, self.f_h, self.f_icon, self.f_note, self.f_servers,
+                       self.f_w, self.f_h, self.btn_pick_size, self.f_icon, self.f_note, self.f_servers,
                        self.f_game_id, self.dis_text, self.dis_act, self.f_slot,
                        self.rule_when, self.rule_arg, self.rule_action,
                        self.chk_click_launcher, self.chk_prefer_launcher, self.chk_check,
@@ -923,7 +976,54 @@ class GamePage(QWidget):
     # ------------------------------------------------------------------
     # 弹窗处理（game.dismiss）
     # ------------------------------------------------------------------
+    def _open_popup_inbox(self) -> None:
+        from .agent_feedback import open_inbox
+        open_inbox(self)
+        self._refresh_inbox()
+
+    def _refresh_inbox(self) -> None:
+        if self.current is None or not self.popup_inbox.isVisible():
+            return
+        from .agent_feedback import inbox_entries
+        count = len(inbox_entries(self.current.key))
+        self.popup_inbox.setText(f"弹窗收件箱（{count}）" if count else "弹窗收件箱…")
+
+    def _refresh_redaction(self):
+        count = len(self.current.redaction.get("regions", []))
+        self.redaction_button.setText(f"编辑共用打码区域 · {count} 处" if count else "框选共用打码区域…")
+
+    def _edit_redaction(self):
+        from .redaction_editor import RedactionDialog
+        game = self.current
+        if game is None:
+            return
+        dialog = RedactionDialog(game, game.redaction, self, shared=True)
+        if dialog.exec() == QDialog.Accepted:
+            game.redaction = dialog.policy()
+            game.updated = now_iso()
+            self._refresh_redaction()
+            self.changed.emit()
+        dialog.deleteLater()
+
+    def _batch_redaction(self):
+        from .redaction_editor import BatchRedactionDialog, shot_targets
+        game = self.current
+        if not game:
+            return
+        targets = shot_targets(game)
+        if not targets:
+            QMessageBox.information(self, "多图打码", "请先在流程中添加业务截图积木。")
+            return
+        dialog = BatchRedactionDialog(game, targets, self)
+        if dialog.exec() == QDialog.Accepted:
+            dialog.apply_changes()
+            self._refresh_redaction()
+            game.updated = now_iso()
+            self.changed.emit()
+        dialog.deleteLater()
+
     def _rebuild_dismiss(self) -> None:
+        self._refresh_inbox()
         clear_layout(self.dis_layout)
         game = self.current
         if game is None:
@@ -948,14 +1048,12 @@ class GamePage(QWidget):
         line.addWidget(num)
         match = entry.get("match") if isinstance(entry.get("match"), dict) else entry
         text = str(match.get("text") or "").strip()
-        label = QLabel(f"看到「{text}」" if text else "看到（未填文字）")
+        label = _GameCardText(f"看到「{text}」" if text else "看到（未填文字）")
         line.addWidget(label, 1)
         action = _dismiss_action_label(entry)
         act = QLabel(action)
         act.setObjectName("Dim")
         line.addWidget(act)
-        # 这一行以前只有上移/下移/移除，**文字和动作都改不了**——
-        # 配错一条就只能删掉重加。给个"编辑"。
         edit = QPushButton("编辑")
         edit.setObjectName("Compact")
         edit.setFixedHeight(26)
@@ -985,29 +1083,31 @@ class GamePage(QWidget):
         row.setStyleSheet("background: rgba(255,255,255,0.04); border-radius: 8px;")
         return row
 
-    def _edit_dismiss(self, index: int) -> None:
-        """改一条弹窗规则：认什么字 + 怎么关掉它。
-
-        以前这一行只有上移/下移/移除，文字和动作**都改不了**，
-        配错一个关键字就得删掉重加，还得重新排位置。
-        """
+    def _edit_dismiss(self, index: int | None, *, new_entry: dict | None = None) -> None:
+        """编辑识别条件和弹窗动作。"""
         game = self.current
-        if game is None or not (0 <= index < len(game.dismiss)):
+        if game is None or (index is not None and not 0 <= index < len(game.dismiss)):
             return
-        entry = game.dismiss[index]
+        entry = game.dismiss[index] if index is not None else new_entry
+        if entry is None:
+            return
         match = entry.get("match") if isinstance(entry.get("match"), dict) else entry
         old_text = str(match.get("text") or "")
         old_region = match.get("region")
-        old_action = "esc"
+        click_region = entry.get("tap_region")
+        old_action = "tap"
         if entry.get("key"):
             old_action = str(entry.get("key")).lower()
         elif entry.get("press"):
-            old_action = "esc"
-        elif entry.get("tap"):
-            old_action = "tap"
+            old_action = str(entry["press"])
+        elif "tap_region" in entry or "tap" in entry:
+            old_action = "tap_region"
+            if click_region is None and isinstance(entry.get("tap"), (list, tuple)) and len(entry["tap"]) == 2:
+                x, y = entry["tap"]
+                click_region = [x, y, x + 1, y + 1]
 
         dialog = QDialog(self)
-        dialog.setWindowTitle(f"编辑弹窗规则 {index + 1}")
+        dialog.setWindowTitle(f"编辑弹窗规则 {index + 1}" if index is not None else "添加弹窗规则")
         dialog.setMinimumWidth(500)
         form = QFormLayout(dialog)
         f_text = QLineEdit(old_text)
@@ -1018,23 +1118,32 @@ class GamePage(QWidget):
         # 结果把正常界面关掉了。框住弹窗区域就没有这个问题。
         f_region = QLineEdit(_region_text(old_region))
         f_region.setPlaceholderText(
-            "左,上,右,下 —— 留空 = 全屏找（容易被常驻文字骗到）")
+            "左,上,右,下，留空时全屏识别")
         f_action = SafeComboBox()
-        for caption, data in (("按 ESC / 返回键（推荐）", "esc"),
-                              ("按 Home 键", "home"),
-                              ("点这段文字本身", "tap")):
+        for caption, data in (("按 ESC 键", "esc"),
+                              ("点这段文字本身", "tap"),
+                              ("点击限定区", "tap_region"),
+                              ("按返回键", "back"),
+                              ("按 Home 键", "home")):
             f_action.addItem(caption, data)
-        f_action.setCurrentIndex(max(0, f_action.findData(old_action)))
-        form.addRow("认到这段字", f_text)
-        form.addRow("限定区域", _region_pick_row(self, f_region, game, "弹窗位置"))
+        if f_action.findData(old_action) < 0:
+            f_action.addItem(_dismiss_action_label(entry), old_action)
+        f_action.setCurrentIndex(f_action.findData(old_action))
+        form.addRow("认到这段字", _ocr_text_cell(self, f_text, popup_trigger=True))
+        form.addRow("识别限定区", _region_pick_row(dialog, f_region, game, "提示文字"))
         form.addRow("怎么关掉", f_action)
-        hint = QLabel(
-            "限定区域很重要：「公告」「活动」这类字在主界面上常常也有一个常驻按钮，"
-            "全屏搜会被它骗到——明明没有弹窗，却每步都按一次 ESC，把正常界面关掉。\n"
-            "框住弹窗真正出现的那块区域（一般在屏幕中间）就没有这个问题。\n\n"
-            "按 ESC / 返回键：适合按钮位置会乱跳的公告弹窗，比点坐标稳。\n"
-            "点这段文字本身：直接点 OCR 命中的那个位置——按钮文字要选得够特别，"
-            "别只写「确定」，容易点到别处。")
+        f_click = QLineEdit(_region_text(click_region))
+        f_click.setPlaceholderText("拾取要点击的按钮，或填写 左,上,右,下")
+        click_row = _region_pick_row(dialog, f_click, game, "按钮位置")
+        form.addRow("点击限定区", click_row)
+
+        def show_click_region():
+            form.setRowVisible(click_row, f_action.currentData() == "tap_region")
+
+        f_action.currentIndexChanged.connect(show_click_region)
+        show_click_region()
+        hint = QLabel("识别文字只填提示中的关键短句，例如「客户端版本过低」。"
+                      "选择「点击限定区」后，识别到提示就点击按钮框中心。")
         hint.setObjectName("Dim")
         hint.setWordWrap(True)
         form.addRow("", hint)
@@ -1042,25 +1151,53 @@ class GamePage(QWidget):
         buttons.button(QDialogButtonBox.Ok).setText("保存")
         buttons.button(QDialogButtonBox.Ok).setObjectName("Primary")
         buttons.button(QDialogButtonBox.Cancel).setText("取消")
-        buttons.accepted.connect(dialog.accept)
+
+        def save_rule():
+            if not f_text.text().strip():
+                QMessageBox.warning(dialog, "弹窗规则", "请填写识别文字。")
+                return
+            for field, required, label in ((f_region, False, "识别限定区"),
+                                           (f_click, True, "点击限定区")):
+                if required and f_action.currentData() != "tap_region":
+                    continue
+                if not required and not field.text().strip():
+                    continue
+                rect = _parse_rect(field.text())
+                if not rect or not (0 <= rect[0] < rect[2] <= game.width
+                                    and 0 <= rect[1] < rect[3] <= game.height):
+                    QMessageBox.warning(dialog, "弹窗规则", f"请在游戏画面内拾取{label}。")
+                    field.setFocus()
+                    return
+            dialog.accept()
+
+        buttons.accepted.connect(save_rule)
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
         if dialog.exec() != QDialog.Accepted:
             return
 
         text = f_text.text().strip()
-        if not text:
-            self.notify.emit("「认到这段字」不能为空，规则没改", "warn")
+        region = _parse_rect(f_region.text())
+        action = str(f_action.currentData())
+        updated_match = dict(match, text=text)
+        updated_match.pop("region", None)
+        if region:
+            updated_match["region"] = region
+        new_rect = _parse_rect(f_click.text()) if action == "tap_region" else None
+        if action == old_action and (action != "tap_region" or new_rect == click_region):
+            # 保留导入规则的原始按键或单点坐标，以及匹配选项。
+            updated = dict(entry)
+        else:
+            updated = self._dismiss_entry(text, action, region, new_rect)
+        if "match" in updated:
+            updated["match"] = updated_match
+        else:
+            updated = updated_match
+        if index is None:
+            self._append_dismiss(updated)
+            self.dis_text.clear()
             return
-        raw_region = f_region.text().strip()
-        region = _parse_rect(raw_region) if raw_region else None
-        if raw_region and region is None:
-            self.notify.emit(
-                "「限定区域」格式不对（要 左,上,右,下 四个整数），规则没改", "warn")
-            return
-        # 用现成的构造函数重拼一条，保证写法和引擎 _parse_dismiss 一致
-        game.dismiss[index] = self._dismiss_entry(
-            text, str(f_action.currentData()), region=region)
+        game.dismiss[index] = updated
         game.updated = now_iso()
         self._rebuild_dismiss()
         self.changed.emit()
@@ -1077,7 +1214,7 @@ class GamePage(QWidget):
         self.changed.emit()
 
     def _dismiss_entry(self, text: str, action: str,
-                       region: list[int] | None = None) -> dict:
+                       region: list[int] | None = None, click_region: list[int] | None = None) -> dict:
         """按动作拼一条 dismiss 规则。
 
         写法和引擎 ``rules._parse_dismiss`` 对齐（实测过的，不是照文档抄的）：
@@ -1087,7 +1224,7 @@ class GamePage(QWidget):
           取不到 ``by`` 直接报错，整份脚本加载失败）
         * ``{"match": {...}, "press": "esc"}`` 走模拟器映射键
         * ``{"match": {...}, "key": "back"|"home"}`` 走安卓按键（**只能这两个**）
-        * ``{"match": {...}, "tap": [x, y]}`` 绝对**整数像素**坐标
+        * 点击限定区保存按钮框 ``tap_region``，发布时写成 ``tap: [x, y]`` 中心点
 
         ``match`` 之外不能再加任何键，注释 ``"//"`` 也不行。
 
@@ -1100,6 +1237,8 @@ class GamePage(QWidget):
             match["region"] = [int(v) for v in region]
         if action == "tap":
             return match
+        if action == "tap_region":
+            return {"match": match, "tap_region": click_region}
         if action == "esc":
             return {"match": match, "press": "esc"}
         if action in ("back", "home"):
@@ -1111,6 +1250,9 @@ class GamePage(QWidget):
         if self.current is None or not text:
             return
         action = self.dis_act.currentData() or "tap"
+        if action == "tap_region":
+            self._edit_dismiss(None, new_entry=self._dismiss_entry(text, action))
+            return
         self.dis_text.clear()
         self._append_dismiss(self._dismiss_entry(text, action))
 
@@ -1258,6 +1400,16 @@ class GamePage(QWidget):
         f_rounds.setRange(1, 20)
         f_rounds.setValue(max(1, int(rule.rounds)))
         f_rounds.setSuffix(" 轮")
+        f_retry_steps = SafeSpinBox()
+        f_retry_steps.setObjectName("FailureRetrySteps")
+        f_retry_steps.setRange(1, 1000)
+        f_retry_steps.setValue(max(1, int(rule.retry_steps)))
+        f_retry_steps.setSuffix(" 步（含当前步）")
+        f_max_hits = SafeSpinBox()
+        f_max_hits.setObjectName("FailureMaxHits")
+        f_max_hits.setRange(1, 100)
+        f_max_hits.setValue(max(1, int(rule.max_hits)))
+        f_max_hits.setSuffix(" 次")
 
         form.addRow("当出现", f_when)
         form.addRow("要认的文字", _ocr_text_cell(self, f_text))
@@ -1266,6 +1418,8 @@ class GamePage(QWidget):
         form.addRow("就执行", f_action)
         form.addRow("等多久", f_seconds)
         form.addRow("最多重来", f_rounds)
+        form.addRow("重试最近几步", f_retry_steps)
+        form.addRow("规则最多触发", f_max_hits)
 
         def sync_rows() -> None:
             """只显示当前「当」和「就」用得上的那几行。"""
@@ -1276,7 +1430,9 @@ class GamePage(QWidget):
                     (f_count, when == "fail_streak"),
                     (f_frames, when == "frozen"),
                     (f_seconds, action == "wait"),
-                    (f_rounds, action == "relaunch")):
+                    (f_rounds, action == "relaunch"),
+                    (f_retry_steps, action == "retry_steps"),
+                    (f_max_hits, action in {"retry", "retry_steps", "wait", "dismiss"})):
                 widget.setVisible(visible)
                 # QFormLayout 里隐藏控件后标签还占着行，一并藏
                 label = form.labelForField(widget) if form.labelForField(widget) else None
@@ -1309,6 +1465,8 @@ class GamePage(QWidget):
         rule.frames = int(f_frames.value())
         rule.seconds = float(f_seconds.value())
         rule.rounds = int(f_rounds.value())
+        rule.retry_steps = int(f_retry_steps.value())
+        rule.max_hits = int(f_max_hits.value())
         game.updated = now_iso()
         self._rebuild_rules()
         self.changed.emit()
@@ -1393,6 +1551,18 @@ class GamePage(QWidget):
             _hi = self.cbo_hid_mode.findData(launch.hid_mode)
             self.cbo_hid_mode.setCurrentIndex(max(0, _hi))
             self.f_window_title.setText(launch.window_title)
+            for combo, selected, empty in (
+                    (self.cbo_prewarm_flow, launch.prewarm_flow, "仅执行上方入口按钮"),
+                    (self.cbo_task_flow, launch.task_flow, "未设置")):
+                combo.clear()
+                combo.addItem(empty, "")
+                for flow in game.flows:
+                    if flow.enabled:
+                        combo.addItem(flow.label or flow.key, flow.key)
+                if selected and combo.findData(selected) < 0:
+                    combo.addItem(f"{selected}（流程不存在，请重新选择）", selected)
+                combo.setCurrentIndex(max(0, combo.findData(selected)))
+            self.f_launch_required_fields.setText(", ".join(launch.required_fields))
         finally:
             self._loading = False
         self._sync_click_mode()
@@ -1401,19 +1571,113 @@ class GamePage(QWidget):
         self._rebuild_slots()
         self._refresh_launch_hint()
         self._refresh_window_title_hint()
+        self._refresh_stop_page()
+
+    def _refresh_stop_page(self) -> None:
+        import base64
+        from PySide6.QtGui import QPixmap
+
+        page = self.current.launch.stop_page if self.current and self.current.launch else {}
+        self.stop_page_thumb.clear()
+        self.btn_clear_stop_page.setEnabled(bool(page))
+        if not page:
+            self.stop_page_status.setText("未设置（沿用启动到游戏窗口）")
+            return
+        try:
+            pixmap = QPixmap()
+            if not pixmap.loadFromData(base64.b64decode(page.get("image_png", ""))):
+                raise ValueError("无法读取样图")
+            self.stop_page_thumb.setPixmap(pixmap.scaled(100, 58, Qt.KeepAspectRatio,
+                                                        Qt.SmoothTransformation))
+            self.stop_page_status.setText("已拾取：到达此画面后等待任务")
+        except (ValueError, TypeError):
+            self.stop_page_status.setText("样图无效，请重新拾取")
+
+    def _pick_stop_page(self) -> None:
+        if self.current is None or getattr(self, "_stop_page_picking", False):
+            return
+        from PySide6.QtWidgets import QApplication
+        from .picker import CaptureError, pick_region_with_image, _alive
+        from .launchpage import stop_page_from_snapshot
+
+        game = self.current
+        top = self.window()
+        visible = top.isVisible()
+        enabled = top.isEnabled()
+        snapshot = None
+        error = ""
+        self._stop_page_picking = True
+        self.btn_pick_stop_page.setEnabled(False)
+        self.stop_page_status.setText("正在读取目标窗口画面…")
+        try:
+            top.hide()
+            QApplication.processEvents()
+            snapshot = pick_region_with_image(game.width, game.height, game.window_hint(),
+                                              allow_launcher=True, raise_on_error=True)
+        except CaptureError as exc:
+            error = str(exc)
+        finally:
+            if _alive(self):
+                self._stop_page_picking = False
+                self.btn_pick_stop_page.setEnabled(True)
+                self._refresh_stop_page()
+            if _alive(top) and visible:
+                top.show()
+                if enabled and not top.isEnabled():
+                    top.setEnabled(True)
+        if not _alive(self) or self.current is not game:
+            return
+        if error:
+            self.stop_page_status.setText(f"拾取失败：{error}")
+            self.notify.emit(error, "warn")
+            return
+        if snapshot is None:
+            return
+        try:
+            page = stop_page_from_snapshot(snapshot)
+        except ValueError as exc:
+            QMessageBox.information(self, "重新拾取停止页面", str(exc))
+            return
+        self._ensure_launch().stop_page = page
+        self._ensure_launch().phase_configured = True
+        self.current.updated = now_iso()
+        self._refresh_stop_page()
+        self._refresh_launch_hint()
+        self.changed.emit()
+
+    def _clear_stop_page(self) -> None:
+        if self.current is None:
+            return
+        self._ensure_launch().stop_page = {}
+        self._ensure_launch().phase_configured = True
+        self.current.updated = now_iso()
+        self._refresh_stop_page()
+        self._refresh_launch_hint()
+        self.changed.emit()
 
     def _on_hid_mode_changed(self, _index: int) -> None:
         self._apply_launch()
 
     def _sync_hid_hint(self) -> None:
-        """HID 选了「多光标并行」时说清楚它靠什么、需要什么。"""
+        """显示所选鼠标模式在采集端的使用条件。"""
         mode = self.cbo_hid_mode.currentData() or "off"
-        if mode == "parallel":
+        if mode == "window":
+            self.hid_hint.setText("需要采集器 0.1.35 或以上。每台设备独立记录位置和按键，"
+                                  "整段手势发给绑定窗口。适用于接受 Win32 鼠标消息的程序。")
+            self.hid_hint.setVisible(True)
+        elif mode == "touch":
+            self.hid_hint.setText("需要采集器 0.1.37 或以上。请并排显示窗口，"
+                                  "每台设备可以独立轻触、长按或滑动；触摸可能改变系统焦点。")
+            self.hid_hint.setVisible(True)
+        elif mode == "multimouse":
             self.hid_hint.setText(
-                "多光标并行：多开时每个游戏窗口各用一个 HID 光标，互不抢。"
-                "具体绑哪一路由采集端按设备序号自动分配，这里不用选。\n"
-                "前提：目标机器上要装好 VirtualHid 驱动——studio 只把这个开关写进 "
-                "launch.json，不替你装驱动。")
+                "每台采集设备独占一个 MultiMouse 席位，点击和拖动发到各自绑定的窗口。"
+                "目标窗口须提供 MultiMouse.Seat.v2 接收端。")
+            self.hid_hint.setVisible(True)
+        elif mode == "parallel":
+            self.hid_hint.setText(
+                "采集端按设备序号分配 VirtualHid 鼠标。请在采集电脑安装 VirtualHid 驱动，"
+                "并在 MouseMux V3 中开启 Multiplex 和本机 Web SDK。")
             self.hid_hint.setVisible(True)
         else:
             self.hid_hint.setVisible(False)
@@ -1561,6 +1825,40 @@ class GamePage(QWidget):
                 f"留空 = 按游戏名「{game.name}」找窗口。\n"
                 "游戏窗口标题和游戏名不一样时（很常见），这里必须填窗口上那几个字。")
 
+    def _pick_window_size(self) -> None:
+        from PySide6.QtCore import QSignalBlocker
+        from .picker import CaptureError
+        from .window_size_picker import pick_client_size
+
+        game = self.current
+        if game is None:
+            return
+        try:
+            size = pick_client_size(self)
+        except CaptureError as exc:
+            self.notify.emit(str(exc), "warn")
+            return
+        if size is None or self.current is not game:
+            return
+        width, height = size
+        min_w, max_w = self.f_w.minimum(), self.f_w.maximum()
+        min_h, max_h = self.f_h.minimum(), self.f_h.maximum()
+        if not (min_w <= width <= max_w and min_h <= height <= max_h):
+            self.notify.emit(f"拾取到 {width}×{height}，脚本参考尺寸支持宽 {min_w}–{max_w}、高 {min_h}–{max_h}。", "warn")
+            return
+        count = game.rescale(width, height)
+        launch = self._ensure_launch()
+        launch.follow_window_size = True
+        launch.window_size = None
+        with QSignalBlocker(self.f_w), QSignalBlocker(self.f_h):
+            self.f_w.setValue(width)
+            self.f_h.setValue(height)
+        self._sync_window_size()
+        self._rebuild_list()
+        game.updated = now_iso()
+        self._after_resolution_change()
+        self.notify.emit(f"参考尺寸 {width}×{height}，已换算 {count} 处坐标；运行时跟随当前界面。", "ok")
+
     def _pick_window_title(self) -> None:
         """列出当前可见窗口，点一个填进「游戏窗口标题」。"""
         from .picker import describe_visible_windows, find_game_window
@@ -1617,6 +1915,10 @@ class GamePage(QWidget):
                 "现在全是默认值，不会生成 launch.json；改动任意一项就会开始推送。")
             return
         parts = []
+        if launch.stop_page:
+            parts.append("空闲时停在拾取页面")
+        if launch.task_flow:
+            parts.append(f"接单后继续：{launch.task_flow}")
         parts.append(f"要开 {len(launch.slots)} 个：" + "、".join(launch.slots)
                      if launch.slots else "入口：内置通用词")
         parts.append("点启动器按钮" if launch.click_launcher else "不点启动器按钮")
@@ -1627,7 +1929,9 @@ class GamePage(QWidget):
         if not launch.prefer_launcher:
             parts.append("直接启动本体")
         parts.append(f"等窗口 {launch.launch_timeout_s:.0f} 秒")
-        if launch.window_size is not None:
+        if launch.follow_window_size:
+            parts.append("窗口跟随当前界面")
+        elif launch.window_size is not None:
             parts.append(f"窗口固定 {launch.window_size[0]}×{launch.window_size[1]}")
         self.launch_hint.setText("推送时另附 launch.json —— " + " · ".join(parts))
 
@@ -1641,7 +1945,15 @@ class GamePage(QWidget):
         launch.click_mode = self.cbo_click_mode.currentData() or "auto"
         launch.launch_timeout_s = float(self.spin_timeout.value())
         launch.prefer_launcher = self.chk_prefer_launcher.isChecked()
+        launch.prewarm_flow = self.cbo_prewarm_flow.currentData() or ""
+        launch.task_flow = self.cbo_task_flow.currentData() or ""
+        if launch.prewarm_flow or launch.task_flow or launch.stop_page:
+            launch.phase_configured = True
+        launch.required_fields = list(dict.fromkeys(
+            s.strip().lower() for s in self.f_launch_required_fields.text().replace("，", ",").split(",")
+            if s.strip()))
         launch.window_size = self._window_size_value()
+        launch.follow_window_size = self.cbo_window_size.currentData() == "follow"
         launch.hid_mode = self.cbo_hid_mode.currentData() or "off"
         self._sync_click_mode()
         self._sync_hid_hint()
@@ -1694,7 +2006,9 @@ class GamePage(QWidget):
         launch = (self.current.launch if self.current else None) or LaunchSetting()
         size = launch.window_size
         self.cbo_window_size.blockSignals(True)
-        if size is None:
+        if launch.follow_window_size:
+            index = self.cbo_window_size.findData("follow")
+        elif size is None:
             index = self.cbo_window_size.findData([0, 0])
         else:
             index = self.cbo_window_size.findData([size[0], size[1]])
@@ -1867,6 +2181,14 @@ class GamePage(QWidget):
                 changed += 1
         for block in game.blocks:
             changed += _calibrate_steps(block.steps, model, new_w, new_h)
+        policies = [game.redaction]
+        for items in [*(flow.items for flow in game.flows), *(flow.floating for flow in game.flows),
+                      *game.fragments.values()]:
+            policies.extend(item["redaction"] for item in items if isinstance(item, dict) and "redaction" in item)
+        for policy in [*policies, *(child for p in policies for child in p.get("by_file", {}).values())]:
+            for zone in policy.get("regions", []):
+                zone["region"] = convert_value(zone["region"], model, new_w, new_h)
+                changed += 1
         for flow in game.flows:
             for item in flow.items:
                 ovr = item.get("overrides")
@@ -1886,6 +2208,10 @@ class GamePage(QWidget):
             if inner.get("region"):
                 inner["region"] = convert_value(inner["region"], model, new_w, new_h)
                 changed += 1
+            for key in ("tap_region", "tap"):
+                if entry.get(key):
+                    entry[key] = convert_value(entry[key], model, new_w, new_h)
+                    changed += 1
         launch = getattr(game, "launch", None)
         if launch is not None and launch.window_size is not None:
             launch.window_size = (new_w, new_h)

@@ -101,12 +101,13 @@ def flow_to_json(flow: Flow, game: "Game | None" = None) -> dict[str, Any]:
     * 禁用的积木写成 ``{block, disabled: true}``。
     """
     #: 流程项里可以写进 flow.json 的覆盖参数（动作类型不在其中——它属于积木定义）
-    overrides = ("label", "file", "after_wait", "on_missing", "crop", "masks", "image_group", "fallback_text", "attempts")
+    overrides = ("label", "file", "after_wait", "on_missing", "crop", "masks", "redaction", "image_group", "fallback_text", "attempts")
     if flow.python_source is not None:
         flow.validate_python()
         return {"label": flow.label or flow.key, "blocks": [],
                 **({"description": flow.description} if flow.description else {})}
     items: list[Any] = []
+    item_ids = []
     order = flow.run_order()
 
     # 分支跳转：引擎用 ``then_to`` / ``else_to`` **按名字**跳
@@ -152,6 +153,8 @@ def flow_to_json(flow: Flow, game: "Game | None" = None) -> dict[str, Any]:
     # 沿着连线从上往下走：走不到的（没接上的）不推出去、也不跑。
     for item in order:
         kind = item.get("kind")
+        if item.get("block") or (kind == "step" and item.get("step")):
+            item_ids.append(str(item.get("id") or ""))
         if kind == "step" and item.get("step"):
             items.append(dict(item["step"]))
             continue
@@ -191,6 +194,8 @@ def flow_to_json(flow: Flow, game: "Game | None" = None) -> dict[str, Any]:
         # 一个参数都没有就退回最简写法 "名字"
         items.append(payload if len(payload) > 1 else name)
     payload_out: dict[str, Any] = {"label": flow.label or flow.key, "blocks": items}
+    if any(item_ids):
+        payload_out["item_ids"] = item_ids
     if flow.description:
         payload_out["description"] = flow.description
     if flow.extends:
@@ -212,32 +217,55 @@ def _unconfigured_coord_template(block: Block) -> bool:
 
 
 def game_for_release(game: Game) -> Game:
-    """仅排除仍是出厂状态、在发布内容里没有引用的坐标键模板。工作区保留它。"""
-    block = game.block_by_key("coord_key")
-    if block is None or not _unconfigured_coord_template(block):
-        return game
-    if sum(b.key == block.key for b in game.blocks) != 1 or any(b.use == block.key for b in game.blocks):
-        return game
-    if any(item.get("block") == block.key for flow in game.flows for item in flow.items):
-        return game
+    """工作区保留通用模板，旧采集器无需解析未使用的新动作。"""
+    from .advanced_presets import RECIPES
 
-    def mentions(value):
+    def mentions(value, key):
         if isinstance(value, dict):
-            return any(mentions(v) for v in value.values())
+            return any(mentions(v, key) for v in value.values())
         if isinstance(value, list):
-            return any(mentions(v) for v in value)
-        return value == block.key
+            return any(mentions(v, key) for v in value)
+        return value == key
 
-    if mentions(game.fragments):
+    omitted = set()
+    for key in ("coord_key", "qr_capture", "icon_property"):
+        block = game.block_by_key(key)
+        if block is None or sum(b.key == key for b in game.blocks) != 1:
+            continue
+        if any(b.use == key for b in game.blocks) or mentions(game.fragments, key):
+            continue
+        if any(item.get("block") == key for flow in game.flows for item in flow.items):
+            continue
+        if key == "coord_key":
+            if _unconfigured_coord_template(block):
+                omitted.add(key)
+        elif (len(block.steps) == 1 and block.steps[0].action == key
+              and block.steps[0].options == RECIPES[key].defaults):
+            omitted.add(key)
+    if not omitted:
         return game
     view = copy.copy(game)
-    view.blocks = [b for b in game.blocks if b is not block]
+    view.blocks = [b for b in game.blocks if b.key not in omitted]
     return view
+
+
+def _publish_outcome_models(node):
+    if isinstance(node, list):
+        for item in node:
+            _publish_outcome_models(item)
+    elif isinstance(node, dict):
+        learning = node.get("learning")
+        if isinstance(learning, dict) and learning.get("schema") == "outcome_pairs_v1":
+            node["learning"] = {"active": learning["active"]} if "active" in learning else {}
+        for item in node.values():
+            _publish_outcome_models(item)
 
 
 def game_to_flow_json(game: Game) -> dict[str, Any]:
     """整份 ``flow.json``：只含协议规定的段。"""
     game = game_for_release(game)
+    from .redaction import validate_game
+    validate_game(game)
     coord_key = game.block_by_key("coord_key")
     if coord_key is not None and _unconfigured_coord_template(coord_key):
         raise ValueError("按坐标键使用了占位符，请在键位页配置真实坐标键")
@@ -253,6 +281,7 @@ def game_to_flow_json(game: Game) -> dict[str, Any]:
             "width": game.width,
             "height": game.height,
             "servers": list(game.servers),
+            **({"redaction": copy.deepcopy(game.redaction)} if game.redaction else {}),
             # 采集端按这个数字认游戏（窗口设备/远程机靠它自动选脚本）。
             # 没配就不写，采集端会用调度器游戏表 + 内置表兜底。
             **({"dispatcher_game_id": int(game.dispatcher_game_id)}
@@ -272,6 +301,18 @@ def game_to_flow_json(game: Game) -> dict[str, Any]:
     # 以下段只在用户确实配置过时才写，避免往协议里塞空壳
     if game.fragments:
         payload["fragments"] = json.loads(json.dumps(game.fragments, ensure_ascii=False))
+    # A shot inside the block reads step overrides. Top-level crop/masks
+    # apply only to the additional image requested via BlockCall.file.
+    for entries in [*(f["blocks"] for f in flows.values()), *payload.get("fragments", {}).values()]:
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("file") or not (entry.get("crop") or entry.get("masks")):
+                continue
+            block = game.block_by_key(entry.get("block", ""))
+            if not block or block.file or len(block.steps) != 1 or block.steps[0].action != "shot":
+                continue
+            for field in ("crop", "masks"):
+                if entry.get(field):
+                    entry.setdefault("overrides", {})[field] = entry.pop(field)
     if game.advance:
         rows: list[dict[str, Any]] = []
         for match in game.advance:
@@ -282,7 +323,7 @@ def game_to_flow_json(game: Game) -> dict[str, Any]:
             rows.append(entry)
         payload["advance"] = rows
     if game.dismiss:
-        payload["dismiss"] = json.loads(json.dumps(game.dismiss, ensure_ascii=False))
+        payload["dismiss"] = game.exported_dismiss()
     # 突发失败策略：单独一份 failure.json 才是主入口，但这里也带一份，
     # 老采集端不认那个文件时照样能按整套失败兜底跑。
     if game.failure is not None:
@@ -323,6 +364,8 @@ def game_to_flow_json(game: Game) -> dict[str, Any]:
             payload["input"] = segment
     if game.result_ocr:
         payload["result_ocr"] = game.ocr_fields_at_game_size()
+    for part in ("blocks", "flows", "fragments"):
+        _publish_outcome_models(payload.get(part))
     # 协议里段的顺序不影响解析，但固定顺序 diff 更干净
     # ⚠ 这里是**白名单**：上面写了却没列进 order 的段会被静默丢掉。
     order = ["schema", "game", "account", "login", "dismiss", "failure", "advance",
@@ -377,7 +420,7 @@ def failure_to_json(game: Game) -> dict[str, Any]:
     if game.dispatcher_game_id:
         payload["game"]["dispatcher_game_id"] = int(game.dispatcher_game_id)
     if game.dismiss:
-        payload["dismiss"] = json.loads(json.dumps(game.dismiss, ensure_ascii=False))
+        payload["dismiss"] = game.exported_dismiss()
     if game.failure is not None:
         failure = game.failure.as_dict()
         if failure:
@@ -477,6 +520,7 @@ def game_from_flow_json(raw: dict[str, Any], name: str = "",
         servers=[str(s) for s in meta.get("servers", [])],
         dispatcher_game_id=_int_or_zero(meta.get("dispatcher_game_id")),
         result_ocr=json.loads(json.dumps(raw.get("result_ocr") or [])),
+        redaction=copy.deepcopy(meta.get("redaction", {})),
         fields=json.loads(json.dumps(meta.get("fields") or [], ensure_ascii=False)),
     )
     for name_, value in (raw.get("keymap") or {}).items():
@@ -524,7 +568,7 @@ def game_from_flow_json(raw: dict[str, Any], name: str = "",
                                         "disabled": bool(entry.get("disabled")), "id": new_id()}
                 # 流程项参数覆盖：读不出来就丢，会导致重新推送时悄悄改行为
                 for field_name in ("label", "file", "after_wait", "on_missing", "then_to", "else_to",
-                                   "crop", "masks", "when", "skip_if", "unless", "image_group", "fallback_text", "attempts",
+                                   "crop", "masks", "redaction", "when", "skip_if", "unless", "image_group", "fallback_text", "attempts",
                                    "overrides", "dynamic"):
                     if field_name in entry and entry[field_name] not in (None, "", {}):
                         item[field_name] = copy.deepcopy(entry[field_name])
@@ -660,7 +704,21 @@ def releases_dir(root: Path | str) -> Path:
     「填到端口自动补 /releases」，这里做同样的宽容处理。
     """
     path = Path(root)
+    if path.parent.name.lower() == "releases" and path.name in ("dev", "prod"):
+        return path
     return path if path.name.lower() == "releases" else path / "releases"
+
+
+def channel_dir(root: Path, channel: str) -> Path:
+    if channel not in ("dev", "prod"):
+        raise ValueError("请选择开发或生产脚本环境")
+    base = releases_dir(root)
+    if base.name in ("dev", "prod"):
+        base = base.parent
+    target = base / channel
+    if target.resolve() != base.resolve() / channel:
+        raise ValueError("脚本环境目录不能重定向")
+    return target
 
 
 @contextmanager
@@ -723,6 +781,7 @@ def _signing_key(root: Path):
 
 
 def _write_index(path: Path, body: bytes, signature: bytes | None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     signature_path = path.with_suffix(".json.sig")
     previous = signature_path.read_bytes() if signature_path.exists() else None
     if signature is None:
@@ -739,6 +798,40 @@ def _write_index(path: Path, body: bytes, signature: bytes | None) -> None:
         raise
 
 
+def refresh_game_id_indexes(releases_root: Path) -> int:
+    """为所有既有发布补齐编号入口，不改变原清单字节或签名。"""
+    root = releases_dir(releases_root)
+    indexes = {}
+    for path in sorted(root.glob("*/latest.json")):
+        if not GAME_KEY_RE.fullmatch(path.parent.name):
+            continue
+        body = path.read_bytes()
+        latest = json.loads(body)
+        if latest.get("game_key") != path.parent.name:
+            continue
+        version = str(latest.get("version") or "")
+        if not VERSION_RE.fullmatch(version):
+            continue
+        flow = path.parent / version / "flow.json"
+        if not flow.resolve().is_relative_to(root.resolve()):
+            continue
+        data = flow.read_bytes()
+        declared_file = next((f for f in latest.get("files", [])
+                              if f.get("path") == "flow.json"), {})
+        if hashlib.sha256(data).hexdigest() != declared_file.get("sha256"):
+            raise ValueError(f"{path.parent.name} 的 flow.json 校验失败，不能建立编号入口")
+        game_id = int((json.loads(data).get("game") or {}).get("dispatcher_game_id") or 0)
+        if game_id <= 0:
+            continue
+        if game_id in indexes:
+            raise ValueError(f"game_id={game_id} 对应多个发布脚本")
+        signature = path.with_suffix(".json.sig")
+        indexes[game_id] = body, signature.read_bytes() if signature.is_file() else None
+    for game_id, (body, signature) in indexes.items():
+        _write_index(root / "by-game-id" / str(game_id) / "latest.json", body, signature)
+    return len(indexes)
+
+
 def publish_release(game: Game, releases_root: Path, version: str = "",
                     notes: str = "", min_app_version: int = 1, *,
                     require_signature: bool = False) -> ReleaseResult:
@@ -747,7 +840,8 @@ def publish_release(game: Game, releases_root: Path, version: str = "",
         return ReleaseResult(False, message="发布游戏 key 不合法")
     try:
         with _release_lock(root):
-            key = _signing_key(root.parent if require_signature else root)
+            public_root = root.parent if root.name in ("dev", "prod") else root
+            key = _signing_key(public_root.parent if require_signature else public_root)
             if require_signature and key is None:
                 return ReleaseResult(False, message="独立版本服务器需要 Ed25519 发布签名，请先配置 Studio 签名私钥")
             return _publish_release(game, root, version, notes, min_app_version, key)
@@ -771,6 +865,13 @@ def _publish_release(game: Game, root: Path, version: str,
     * ``game_key`` 必须等于 ``flow.json`` 的 ``game.key``
     * 旧版本目录不删
     """
+    if game.dispatcher_game_id:
+        existing_index = root / "by-game-id" / str(int(game.dispatcher_game_id)) / "latest.json"
+        if existing_index.is_file():
+            existing = json.loads(existing_index.read_bytes())
+            if existing.get("game_key") != game.key:
+                return ReleaseResult(False, message=f"game_id={game.dispatcher_game_id} 已用于脚本 "
+                                     f"{existing.get('game_key')}，不能同时发布两个游戏")
     try:
         text = flow_json_text(game)
     except ValueError as exc:
@@ -890,6 +991,7 @@ def _publish_release(game: Game, root: Path, version: str,
         "schema": SYNC_SCHEMA,
         "version": version,
         "game_key": game.key,
+        "dispatcher_game_id": int(game.dispatcher_game_id or 0),
         "min_app_version": max(int(min_app_version), 102) if any(
             f.python_source is not None for f in game.flows) else int(min_app_version),
         "notes": (notes or "")[:1000],
@@ -901,6 +1003,18 @@ def _publish_release(game: Game, root: Path, version: str,
     latest_path = game_root / "latest.json"
     signature = key.sign(body) if key is not None else None
     _write_index(latest_path, body, signature)
+    if game.dispatcher_game_id:
+        # 编号入口和按 key 的入口发布同一份签名清单，客户端无需内置映射表。
+        _write_index(root / "by-game-id" / str(int(game.dispatcher_game_id)) / "latest.json",
+                     body, signature)
+    # 游戏改编号后，旧编号不应继续指向它的旧版本。
+    for old_index in (root / "by-game-id").glob("*/latest.json"):
+        if old_index.parent.name == str(int(game.dispatcher_game_id or 0)):
+            continue
+        previous = json.loads(old_index.read_bytes())
+        if previous.get("game_key") == game.key:
+            old_index.unlink()
+            old_index.with_suffix(".json.sig").unlink(missing_ok=True)
     # 兼容入口：/releases/latest.json 指向最近发布的那个游戏
     _write_index(root / "latest.json", body, signature)
     message = f"已发布 {version}（{len(data)} 字节）"
@@ -1367,7 +1481,7 @@ def push(ws: Workspace, game: Game, target: Target, *,
          output_root: Path | None = None, token: str = "",
          dry_run: bool = False, log: LogFn | None = None,
          deploy_keys: bool = False, sync_vm: bool = False,
-         notes: str = "", version: str = "") -> PushResult:
+         notes: str = "", version: str = "", channel: str = "") -> PushResult:
     """执行一次推送。返回逐步结果，GUI 直接拿这个画时间线。"""
     log = log or (lambda _m: None)
     result = PushResult(ok=True)
@@ -1385,18 +1499,20 @@ def push(ws: Workspace, game: Game, target: Target, *,
 
     if target.kind in ("app", "version_server"):
         return _push_release(ws, game, target, result, log, dry_run, notes, version,
-                             output_root=output_root)
+                             output_root=output_root, channel=channel)
 
     # 桌面 exe（vmharvest-agent-pc）和手机 app 走同一套 latest.json 热更协议，
     # 所以它也要导出规则包（给自己手动跑）+ 写 releases（让采集端自动拉）。
     if target.kind == "desktop":
         released = _push_release(ws, game, target, result, log, dry_run, notes, version,
-                                 output_root=output_root)
+                                 output_root=output_root, channel=channel)
         if dry_run:
             return released
         # 热更包之外再留一份可直接双击运行的导出包
         pkg_root = (output_root if output_root is not None
                     else _expand(ws.settings.output_root or "exports") / "packages")
+        if channel:
+            pkg_root = pkg_root / channel
         package = export_target(ws, game, target, pkg_root, log, sync_vm=sync_vm)
         released.directory = pkg_root / game.key
         released.zip_bytes = make_zip(package)
@@ -1438,7 +1554,7 @@ def push(ws: Workspace, game: Game, target: Target, *,
 
 def _push_release(ws: Workspace, game: Game, target: Target, result: PushResult,
                   log: LogFn, dry_run: bool, notes: str, version: str,
-                  output_root: Path | None = None) -> PushResult:
+                  output_root: Path | None = None, channel: str = "") -> PushResult:
     """脚本热更：写 releases/<version>/flow.json + latest.json。
 
     目录优先级：目标上填的「发布目录」> 调用方给的 ``output_root`` > 设置里的
@@ -1455,6 +1571,9 @@ def _push_release(ws: Workspace, game: Game, target: Target, result: PushResult,
         root = Path(output_root)
     else:
         root = _expand(ws.settings.output_root or "exports") / "script-releases"
+    if channel:
+        root = channel_dir(root, channel)
+        log(f"脚本发布目录 {root}")
     if dry_run:
         result.add("生成发布包", True, f"预演：将写到 {releases_dir(root)}")
         result.add("回读校验", True, "预演：跳过")

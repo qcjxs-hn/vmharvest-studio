@@ -70,6 +70,7 @@ class ScrollOptionsButton(QPushButton):
                                 existing = [v.strip().upper() for v in target.text().split(",") if v.strip()]
                                 target.setText(",".join(dict.fromkeys([*existing, rgb])))
                             else:
+                                x, y = self.game.picked_point((x, y), (capture.shot_width, capture.shot_height))
                                 target.setText(f"{x},{y}")
                     pick.clicked.connect(choose)
             fields[key] = box

@@ -180,6 +180,7 @@ class ReleaseServer:
     def __init__(self, release_dir: Path | str | None, host: str = "0.0.0.0",
                  port: int = 19010, log: LogFn | None = None) -> None:
         self.release_dir = Path(release_dir) if release_dir else None
+        self.channel = ""
         self.host = host
         self.port = int(port)
         self.log = log or (lambda _m: None)
@@ -212,6 +213,14 @@ class ReleaseServer:
         if root is None or not root.is_dir():
             self.error = f"发布目录不存在：{root}"
             return False
+        from .publish import refresh_game_id_indexes
+        try:
+            refresh_game_id_indexes(root)
+            for name in ("dev", "prod"):
+                if (root / name).is_dir() and (root / name).resolve() == root.resolve() / name:
+                    refresh_game_id_indexes(root / name)
+        except (OSError, ValueError, TypeError) as exc:
+            self.log(f"编号索引检查失败：{exc}")
         handler = type("_BoundHandler", (_Handler,), {"releases_root": root})
         try:
             httpd = _StrictHTTPServer((self.host, self.port), handler)
@@ -223,6 +232,7 @@ class ReleaseServer:
                             "采集端会一直报「已是最新」。")
             return False
         httpd.daemon_threads = True
+        self.port = int(httpd.server_address[1])
         self._httpd = httpd
         self._thread = threading.Thread(target=httpd.serve_forever,
                                         name="release-server", daemon=True)
@@ -257,11 +267,18 @@ class ReleaseServer:
         from urllib import error as urlerror
         from urllib import request as urlrequest
 
-        url = f"{self.base_url}/releases/latest.json"
-        try:
-            with urlrequest.urlopen(url, timeout=timeout) as response:
-                body = response.read(64 * 1024).decode("utf-8", "replace")
-        except (urlerror.HTTPError, urlerror.URLError, OSError, TimeoutError):
+        for prefix in ("dev/", "prod/", ""):
+            url = f"{self.base_url}/releases/{prefix}latest.json"
+            try:
+                with urlrequest.urlopen(url, timeout=timeout) as response:
+                    body = response.read(64 * 1024).decode("utf-8", "replace")
+                break
+            except urlerror.HTTPError as exc:
+                if exc.code != 404:
+                    return ""
+            except (urlerror.URLError, OSError, TimeoutError):
+                return ""
+        else:
             return ""
         try:
             served = json.loads(body)
@@ -287,11 +304,14 @@ class ReleaseServer:
 
         if not self.running:
             return False, self.error or "发布服务没在运行"
-        url = f"{self.base_url}/releases/latest.json"
+        prefix = self.channel + "/" if self.channel else ""
+        url = f"{self.base_url}/releases/{prefix}latest.json"
         try:
             with urlrequest.urlopen(url, timeout=3) as response:
                 body = response.read(64 * 1024).decode("utf-8", "replace")
         except urlerror.HTTPError as error:
+            if error.code == 404 and self.channel and not expect_version:
+                return True, f"服务已启动，{self.channel} 尚未发布脚本"
             return False, f"服务返回状态码 {error.code}：{url}"
         except (urlerror.URLError, OSError, TimeoutError) as error:
             return False, f"连不上 {url}：{error}"

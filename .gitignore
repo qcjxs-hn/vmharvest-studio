@@ -1,6 +1,7 @@
 # --- 构建产物（可重新生成，绝不入库）---
 dist/
 build/
+builds/
 *.spec
 __pycache__/
 *.py[cod]

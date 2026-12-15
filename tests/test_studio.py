@@ -3334,13 +3334,8 @@ def test_flow_load_drops_duplicate_floating_entries() -> None:
     assert ids == ["free1"], f"重复的游离项没去重：{ids}"
 
 
-def test_floating_nodes_are_kept_out_of_the_flow_column() -> None:
-    """游离积木不能夹在流程节点中间。
-
-    用户截图里流程中间夹着两块虚线"未接入流程"的积木，序号 1、虚线、
-    虚线、2——看着像流程的一环，连线还从它们身上穿过去。
-    游离积木不执行，就该排在流程右侧的独立一列。
-    """
+def test_floating_nodes_keep_their_saved_coordinates_until_tidy() -> None:
+    """刷新或重开不能挪走用户暂存的积木。显式重排仍能整理它们。"""
     from studio.model import Block, Flow, Game, Step
 
     pytest.importorskip("PySide6")
@@ -3364,6 +3359,11 @@ def test_floating_nodes_are_kept_out_of_the_flow_column() -> None:
     view = FlowGraphView()
     view.bind(game, flow)
 
+    for item in flow.floating:
+        rect = view._rect_of(item["id"])
+        assert (rect.left(), rect.top()) == (item["_x"], item["_y"])
+    assert [view._pos_of(i["id"]).x() for i in flow.floating] == [110, 110]
+    view.tidy_layout()
     flow_rects = [view._rect_of(str(i.get("id"))) for i in view._items()]
     right_edge = max(r.right() for r in flow_rects)
     for item in view._floating():
@@ -4957,6 +4957,100 @@ def test_dismiss_rule_can_have_region() -> None:
     # 不给 region 就一个键都不该多出来（老规则形状不变）
     plain = page._dismiss_entry("公告", "esc")
     assert plain == {"match": {"by": "ocr", "text": "公告"}, "press": "esc"}
+
+
+def test_dismiss_click_region_editor_and_export(tmp_path, monkeypatch, vmharvest):
+    from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QLineEdit
+    from studio.page_games import GamePage
+    from vmharvest.rules import _parse_dismiss
+
+    app = QApplication.instance() or QApplication([])
+    ws = demo_workspace()
+    game = ws.games[0]
+    game.width, game.height = 800, 600
+    game.dismiss = [{"by": "ocr", "text": "版本过低", "contains": True}]
+    page = GamePage()
+    page.current = game
+
+    def choose_button(dialog):
+        form = dialog.layout()
+        action = dialog.findChild(QComboBox)
+        assert action.currentData() == "tap"
+        action.setCurrentIndex(action.findData("tap_region"))
+        identify, click = [field for field in dialog.findChildren(QLineEdit)
+                           if "左,上,右,下" in field.placeholderText()]
+        assert form.isRowVisible(click.parentWidget())
+        identify.setText("200,200,600,320")
+        click.setText("460,380,560,420")
+        return QDialog.Accepted
+
+    monkeypatch.setattr(QDialog, "exec", choose_button)
+    page._edit_dismiss(0)
+    path = tmp_path / "studio.json"
+    ws.save(path)
+    saved = Workspace().load(path).games[0]
+    assert saved.dismiss[0]["tap_region"] == [460, 380, 560, 420]
+    assert not [i for i in saved.validate() if i.level == "error" and "弹窗" in i.where]
+    for export in (pub.game_to_flow_json, pub.failure_to_json):
+        rules = export(saved)["dismiss"]
+        assert "tap_region" not in rules[0]
+        [(trigger, point)] = _parse_dismiss(rules, "dismiss")
+        assert trigger.text == "版本过低" and trigger.region.left == 200
+        assert point == (510, 400)
+    saved.rescale(400, 300)
+    assert saved.dismiss[0]["match"]["region"] == [100, 100, 300, 160]
+    assert saved.exported_dismiss()[0]["tap"] == [255, 200]
+    for invalid in (None, [1, 2, 1, 3], [-1, 0, 80, 40], [0, 0, 401, 299]):
+        saved.dismiss[0]["tap_region"] = invalid
+        assert any(i.level == "error" and "点击限定区" in i.message for i in saved.validate())
+
+
+def test_popup_click_region_in_close_action_dropdown(monkeypatch):
+    from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QLineEdit, QPushButton
+    from studio import dialogs
+    from studio.page_games import GamePage
+
+    app = QApplication.instance() or QApplication([])
+    page = GamePage()
+    game = Game(name="测试", key="test", width=1280, height=720)
+    match = {"by": "ocr", "text": "版本过低", "region": [300, 300, 970, 395]}
+    original = {"match": match, "press": "esc"}
+    game.dismiss = [{"by": "ocr", "text": "其它"}, original]
+    page.current = game
+    page._rebuild_dismiss()
+    row = page.dis_layout.itemAt(1).widget()
+    buttons = {b.text(): b for b in row.findChildren(QPushButton)}
+    assert "点击限定区" not in buttons
+    rect = [660, 420, 820, 460]
+    monkeypatch.setattr(dialogs, "_pick_with_move", lambda *_: rect)
+
+    def choose(dialog):
+        form = dialog.layout()
+        action = dialog.findChild(QComboBox)
+        assert form.labelForField(action).text() == "怎么关掉"
+        assert action.currentData() == "esc"
+        click = next(field for field in dialog.findChildren(QLineEdit)
+                     if "拾取要点击的按钮" in field.placeholderText())
+        holder = click.parentWidget()
+        assert not form.isRowVisible(holder)
+        action.setCurrentText("点击限定区")
+        assert form.isRowVisible(holder)
+        holder.findChild(QPushButton).click()
+        assert click.text() == "660,420,820,460"
+        action.setCurrentText("按 ESC 键")
+        assert not form.isRowVisible(holder)
+        action.setCurrentText("点击限定区")
+        return result
+
+    monkeypatch.setattr(QDialog, "exec", choose)
+    result = QDialog.Rejected
+    buttons["编辑"].click()
+    assert game.dismiss[1] is original
+    result = QDialog.Accepted
+    buttons["编辑"].click()
+    assert game.dismiss[0] == {"by": "ocr", "text": "其它"}
+    assert game.dismiss[1] == {"match": match, "tap_region": rect}
+    assert game.exported_dismiss()[1] == {"match": match, "tap": [740, 440]}
 
 
 def test_failure_rule_editable() -> None:

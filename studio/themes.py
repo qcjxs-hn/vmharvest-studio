@@ -294,7 +294,8 @@ QHeaderView::section {{
     background: {p['panel2']}; border: none; border-bottom: 1px solid {p['line']};
     padding: {r(7)}px {r(9)}px; color: {p['muted']}; font-size: {r(12)}px;
 }}
-QTableWidget {{ background: {p['card']}; border: 1px solid {p['line']}; border-radius: {r(12)}px;
+QTableWidget {{ background: {p['card']}; alternate-background-color: {p['panel2']}; color: {p['text']};
+    border: 1px solid {p['line']}; border-radius: {r(12)}px;
     gridline-color: {p['line']}; }}
 QTableWidget::item {{ padding: {r(5)}px; }}
 QTableWidget::item:selected {{ background: {_alpha(p['accent'], 0.25)}; }}

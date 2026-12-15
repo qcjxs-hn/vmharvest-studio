@@ -24,6 +24,7 @@ from .advanced_presets import RECIPES
 
 import copy
 import json
+import math
 import os
 import re
 import shutil
@@ -121,6 +122,15 @@ def new_id(prefix: str = "") -> str:
     return f"{prefix}{value}" if prefix else value
 
 
+def valid_step_timeout(raw: float | str) -> bool:
+    try:
+        seconds = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    # 步骤和流程覆盖都按毫秒精度保存，避免正数被舍入成 0。
+    return math.isfinite(seconds) and round(seconds, 3) > 0
+
+
 def _apply_item(items: list[dict[str, Any]], raw: Any) -> list[dict[str, Any]]:
     """把一条流程项套用到 items 上，语义与 vmharvest ``FlowBook._apply`` 一致。
 
@@ -178,6 +188,14 @@ def slugify(text: str, fallback: str = "item") -> str:
     if not raw[0].isalpha():
         raw = f"{fallback}_{raw}"
     return raw[:48]
+
+
+def property_key(label: str, taken: Iterable[str]) -> str:
+    import unicodedata
+    from pypinyin import lazy_pinyin
+
+    spelling = "".join(lazy_pinyin(unicodedata.normalize("NFKC", label)))
+    return unique_key(slugify(spelling, "field"), taken) if re.search("[A-Za-z0-9]", spelling) else ""
 
 
 def unique_key(base: str, taken: Iterable[str]) -> str:
@@ -797,8 +815,8 @@ class Step:
                                             "偏移是以像素为单位的，通常几十到几百"))
                     elif (dx, dy) == (0, 0):
                         issues.append(Issue("warn", where, "相对位移是 [0,0]，等于没写"))
-        if not 0 < self.timeout <= 120:
-            issues.append(Issue("error", where, "超时需在 0~120 秒"))
+        if not valid_step_timeout(self.timeout):
+            issues.append(Issue("error", where, "超时需为正数，单位为秒，保留三位小数"))
 
 
 @dataclass
@@ -1443,10 +1461,11 @@ FAILURE_TRIGGER_LABELS = {
     "empty_ocr": "OCR 认不出任何字",
 }
 #: 突发失败规则能做的「就干什么」
-FAILURE_ACTIONS = ("relaunch", "retry", "skip", "dismiss", "stop", "wait")
+FAILURE_ACTIONS = ("relaunch", "retry", "retry_steps", "skip", "dismiss", "stop", "wait")
 FAILURE_ACTION_LABELS = {
     "relaunch": "重进游戏（回桌面重新启动）",
     "retry": "重试当前这一步",
+    "retry_steps": "重试最近 N 步（含当前步）",
     "skip": "跳过这一步继续",
     "dismiss": "关掉弹窗再试",
     "stop": "停下来报警",
@@ -1486,6 +1505,8 @@ class FailureRule:
     rounds: int = 1
     #: action=dismiss 时用哪条关闭动作（复用 game.dismiss 的写法）
     dismiss_press: str = "esc"
+    retry_steps: int = 2
+    max_hits: int = 3
 
     def as_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {"when": self.when}
@@ -1502,6 +1523,10 @@ class FailureRule:
             data["seconds"] = float(self.seconds)
         elif self.action == "dismiss":
             data["press"] = self.dismiss_press or "esc"
+        elif self.action == "retry_steps":
+            data["steps"] = max(1, int(self.retry_steps))
+        if self.max_hits != 3:
+            data["max_hits"] = max(1, int(self.max_hits))
         return data
 
     @classmethod
@@ -1521,6 +1546,8 @@ class FailureRule:
             seconds=float(raw.get("seconds") or 10.0),
             rounds=max(1, _int_or_zero(raw.get("rounds")) or 1),
             dismiss_press=str(raw.get("press") or "esc"),
+            retry_steps=max(1, _int_or_zero(raw.get("steps")) or 2),
+            max_hits=max(1, _int_or_zero(raw.get("max_hits")) or 3),
         )
 
     def summary(self) -> str:
@@ -1537,6 +1564,8 @@ class FailureRule:
             doing = f"等 {self.seconds:g} 秒再试"
         elif self.action == "relaunch":
             doing = f"重进游戏（最多 {self.rounds} 轮）"
+        elif self.action == "retry_steps":
+            doing = f"重试最近 {self.retry_steps} 步（含当前步，最多触发 {self.max_hits} 次）"
         return f"{what} → {doing}"
 
     def validate(self, where: str, issues: list[Issue]) -> None:
@@ -1657,6 +1686,12 @@ class LaunchSetting:
     launch_timeout_s: float = 120.0
     #: 有启动器就优先走启动器
     prefer_launcher: bool = True
+    #: 空闲预启动的停止画面，由框选拾取生成，自带小图，跨机器发布。
+    stop_page: dict[str, Any] = field(default_factory=dict)
+    prewarm_flow: str = ""
+    task_flow: str = ""
+    required_fields: list[str] = field(default_factory=lambda: ["server"])
+    phase_configured: bool = field(default=False, compare=False, repr=False)
     #: 启动后把游戏窗口客户区固定成 ``(宽, 高)``；None = 不动。
     #:
     #: **为什么跟脚本走、不跟机器走**（引擎那边的原话）：窗口大小和脚本里
@@ -1665,6 +1700,7 @@ class LaunchSetting:
     #:
     #: 引擎实测过的范围：宽 320~3840、高 240~2160，超出直接忽略并打日志。
     window_size: tuple[int, int] | None = None
+    follow_window_size: bool = False
     #: 游戏窗口的标题（**可选**）。空 = 按游戏名去匹配窗口。
     #:
     #: 为什么需要：studio 的拾取要按标题找游戏窗口，而**游戏名和窗口标题
@@ -1677,7 +1713,7 @@ class LaunchSetting:
     #: 也不需要引擎认。
     window_title: str = ""
 
-    #: 多光标（双 HID）怎么用：``off`` / ``parallel``。
+    #: 采集端按此模式为绑定窗口选择输入方式。
     #:
     #: 推的是**机制**，不是具体设备：HID 接口路径带本机 VID/PID/序列号，
     #: 换台机器就不一样，studio 无从知道。真正绑哪一路由采集端界面选，
@@ -1695,10 +1731,13 @@ class LaunchSetting:
     hid_cursor_index: int | None = None
 
     #: 多光标可选的模式
-    HID_MODES = ("off", "parallel")
+    HID_MODES = ("off", "window", "touch", "multimouse", "parallel")
     HID_LABELS = {
         "off": "不用（走真鼠标，多任务排队）",
-        "parallel": "多光标并行（每台设备一个 HID 光标）",
+        "window": "内置多光标并行（窗口消息）",
+        "touch": "Windows 独立触点（并行触控）",
+        "multimouse": "MultiMouse 独立席位（每设备一席）",
+        "parallel": "HID 多光标并行（MouseMux）",
     }
 
     #: 点启动按钮能用的方式（跟 InputSetting.MODES 同名，语义一致）
@@ -1717,6 +1756,12 @@ class LaunchSetting:
 
     def as_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {}
+        if self.phase_configured or self.stop_page or self.prewarm_flow or self.task_flow:
+            data["stop_page"] = dict(self.stop_page)
+            data["prewarm_flow"] = self.prewarm_flow
+            data["task_flow"] = self.task_flow
+        if self.task_flow:
+            data["required_fields"] = list(self.required_fields)
         if self.slots:
             data["slots"] = [str(s) for s in self.slots]
         if not self.click_launcher:
@@ -1731,13 +1776,15 @@ class LaunchSetting:
         if not self.prefer_launcher:
             data["prefer_launcher"] = False
         # 窗口尺寸：不固定就不写（引擎的"没有这个键"= 不动窗口）
-        if self.window_size is not None:
+        if self.follow_window_size:
+            data["window_size"] = "follow"
+        elif self.window_size is not None:
             data["window_size"] = [int(self.window_size[0]),
                                    int(self.window_size[1])]
         # 多光标：off 是默认，不写——保持老脚本"没有这个键"的语义
         if self.hid_mode != "off":
             hid: dict[str, Any] = {"mode": self.hid_mode}
-            if self.hid_cursor_index is not None:
+            if self.hid_mode == "parallel" and self.hid_cursor_index is not None:
                 hid["cursor_index"] = int(self.hid_cursor_index)
             data["hid"] = hid
         # window_title 是 studio 自己找窗口用的，**故意不写进 launch.json**
@@ -1777,7 +1824,15 @@ class LaunchSetting:
             check_after_click=bool(raw.get("check_after_click", True)),
             launch_timeout_s=float(raw.get("launch_timeout_s") or 120.0),
             prefer_launcher=bool(raw.get("prefer_launcher", True)),
+            stop_page=dict(raw["stop_page"]) if isinstance(raw.get("stop_page"), dict) else {},
+            prewarm_flow=str(raw.get("prewarm_flow") or "").strip(),
+            task_flow=str(raw.get("task_flow") or "").strip(),
+            phase_configured=any(key in raw for key in ("prewarm_flow", "task_flow", "stop_page")),
+            required_fields=[s.strip().lower() for s in raw.get("required_fields", ["server"])
+                             if isinstance(s, str) and s.strip()]
+                            if isinstance(raw.get("required_fields", ["server"]), list) else ["server"],
             window_size=cls.parse_size(raw.get("window_size")),
+            follow_window_size=raw.get("window_size") == "follow",
             window_title=str(raw.get("window_title") or "").strip(),
             hid_mode=hid_mode,
             hid_cursor_index=cls.parse_cursor_index(hid.get("cursor_index")),
@@ -2457,6 +2512,7 @@ class Game:
     #: 就不用重新点一遍，直接沿用——锚点说的是"这个按钮在旧画面和新画面
     #: 各在哪"，只要两边分辨率对得上就一直有效。
     calibration: list = field(default_factory=list)
+    redaction: dict = field(default_factory=dict)
     created: str = field(default_factory=now_iso)
     updated: str = field(default_factory=now_iso)
 
@@ -2480,11 +2536,27 @@ class Game:
         return [left, top, right, bottom]
 
     def ocr_fields_at_game_size(self) -> list[dict[str, Any]]:
-        return [
-            {**row, "reference": [self.width, self.height],
-             "region": self.ocr_result_region(row.get("region"), row.get("reference"))}
-            for row in self.result_ocr
-        ]
+        fields = []
+        for row in self.result_ocr:
+            reference = row.get("reference")
+            field = {**row, "reference": [self.width, self.height],
+                     "region": self.ocr_result_region(row.get("region"), reference)}
+            if row.get("fallbackSources"):
+                field["fallbackSources"] = [
+                    {**source, "region": self.ocr_result_region(source.get("region"), reference)}
+                    for source in row["fallbackSources"]]
+            fields.append(field)
+        return fields
+
+    def picked_point(self, point, frame_size, *, offset=False):
+        """Convert a picked client pixel to the script reference in follow mode."""
+        if not (self.launch and self.launch.follow_window_size):
+            return tuple(point)
+        x = round(point[0] * self.width / frame_size[0])
+        y = round(point[1] * self.height / frame_size[1])
+        if offset:
+            return x, y
+        return min(self.width - 1, max(0, x)), min(self.height - 1, max(0, y))
 
     def window_hint(self) -> str:
         """拾取/截图时拿去**找窗口**的标题片段。
@@ -2584,11 +2656,8 @@ class Game:
             if not isinstance(value, (list, tuple)) or len(value) != 4:
                 return value
             left, top = point(value[0], value[1])
-            right, bottom = point(value[2], value[3])
-            if right <= left:
-                right = min(new_w, left + 1)
-            if bottom <= top:
-                bottom = min(new_h, top + 1)
+            right = min(new_w, max(left + 1, round(int(value[2]) * sx)))
+            bottom = min(new_h, max(top + 1, round(int(value[3]) * sy)))
             return [left, top, right, bottom]
 
         def delta(value):
@@ -2597,36 +2666,45 @@ class Game:
                 return value
             return [round(value[0] * sx), round(value[1] * sy)]
 
-        def fix_match(match) -> bool:
-            if not isinstance(match, dict):
-                return False
-            touched = False
-            if match.get("by") == "coords" and "x" in match and "y" in match:
-                match["x"], match["y"] = point(match["x"], match["y"])
-                touched = True
-            if match.get("region"):
-                match["region"] = rect(match["region"])
-                touched = True
-            return touched
+        visited = set()
 
-        def fix_steps(steps) -> int:
-            """处理 Step 对象列表（积木里存的是 Step，不是 dict）。"""
+        def geometry(obj) -> int:
+            if isinstance(obj, (Step, Match, Block)):
+                obj = vars(obj)
+            if not isinstance(obj, dict) or id(obj) in visited:
+                return 0
+            visited.add(id(obj))
             count = 0
-            for step in steps or []:
-                match = getattr(step, "match", None)
-                if match is not None:
-                    touched = False
-                    if match.by == "coords" and match.x is not None and match.y is not None:
-                        match.x, match.y = point(match.x, match.y)
-                        touched = True
-                    if match.region:
-                        match.region = rect(match.region)
-                        touched = True
-                    if touched:
-                        count += 1
-                # 分支可以嵌套
-                count += fix_steps(getattr(step, "then_steps", None))
-                count += fix_steps(getattr(step, "else_steps", None))
+            if obj.get("by") == "coords" and None not in (obj.get("x"), obj.get("y")):
+                obj["x"], obj["y"] = point(obj["x"], obj["y"])
+                count += 1
+            for key in ("region", "crop", "list_region", "item_region", "first_item_region", "vision_region", "detail_name", "tap_region"):
+                if isinstance(obj.get(key), (list, tuple)) and len(obj[key]) == 4:
+                    obj[key] = rect(obj[key])
+                    count += 1
+            for key in ("from", "to", "from_point", "to_point", "offset", "tap"):
+                if isinstance(obj.get(key), (list, tuple)) and len(obj[key]) == 2:
+                    obj[key] = delta(obj[key]) if key == "offset" else list(point(*obj[key]))
+                    count += 1
+            for key in ("skip", "masks"):
+                if isinstance(obj.get(key), list) and obj[key]:
+                    obj[key] = [rect(box) for box in obj[key]]
+                    count += len(obj[key])
+            policy = obj.get("redaction", {})
+            for layer in (policy, *policy.get("by_file", {}).values()):
+                for zone in layer.get("regions", []):
+                    count += geometry(zone)
+            for key in ("match", "expect", "when", "unless", "skip_if", "overrides"):
+                count += geometry(obj.get(key))
+            # Screenshot-referenced queries retain their own coordinate system.
+            options = obj.get("options")
+            if isinstance(options, dict) and not options.get("reference"):
+                count += geometry(options)
+            for key in ("steps", "then_steps", "else_steps", "fields"):
+                children = obj.get(key)
+                if isinstance(children, (dict, list)):
+                    for child in children.values() if isinstance(children, dict) else children:
+                        count += geometry(child)
             return count
 
         self.width, self.height = new_w, new_h
@@ -2646,38 +2724,26 @@ class Game:
                 changed += 1
 
         # 3) 积木步骤
-        for block in self.blocks:
-            changed += fix_steps(block.steps)
+        for item in (*self.blocks, *self.steps, *self.advance):
+            changed += geometry(item)
 
         # 4) 流程项 overrides
-        for entries in [*(flow.items for flow in self.flows), *self.fragments.values()]:
+        changed += geometry({"redaction": self.redaction})
+        for entries in [*(flow.items for flow in self.flows),
+                        *(flow.floating for flow in self.flows), *self.fragments.values()]:
             for entry in entries:
-                if isinstance(entry, dict) and fix_match(entry.get("unless")):
-                    changed += 1
-        for flow in self.flows:
-            for item in flow.items:
-                ovr = item.get("overrides")
-                if not isinstance(ovr, dict):
-                    continue
-                if ovr.get("region"):
-                    ovr["region"] = rect(ovr["region"])
-                    changed += 1
-                if ovr.get("crop"):
-                    ovr["crop"] = rect(ovr["crop"])
-                    changed += 1
-                if isinstance(ovr.get("offset"), (list, tuple)):
-                    ovr["offset"] = delta(ovr["offset"])
-                    changed += 1
+                changed += geometry(entry)
 
         # 5) 弹窗规则里的限定区域（game.dismiss 里每条 match 的 region）
-        for entry in self.dismiss:
-            if not isinstance(entry, dict):
-                continue
-            inner = entry.get("match")
-            if fix_match(inner):
-                changed += 1
-            elif fix_match(entry):
-                changed += 1
+        for entry in (*self.dismiss, *self.account.values()):
+            changed += geometry(entry)
+        for entry in self.login.values():
+            for target in entry if isinstance(entry, list) else (entry,):
+                changed += geometry(target)
+        for row in self.result_ocr:
+            if not row.get("reference"):
+                for source in (row, *row.get("fallbackSources", [])):
+                    changed += geometry(source)
 
         # 6) launch.window_size 跟着改，别让 exe 又把窗口拉回旧尺寸
         launch = getattr(self, "launch", None)
@@ -2797,7 +2863,8 @@ class Game:
         """未去重的产出图清单（保留重复，用于校验重名）。"""
         return [name for name, _crop in self.shot_sources_of_flow(flow, include_inline=False)]
 
-    def shot_sources_of_flow(self, flow: "Flow", *, include_inline: bool = True) -> list[tuple[str, tuple[int, ...]]]:
+    def shot_sources_of_flow(self, flow: "Flow", *, include_inline: bool = True,
+                             detail_sources=None) -> list[tuple[str, tuple[int, ...]]]:
         """业务截图名和该图在游戏里的裁剪范围。空范围表示整张画面。"""
         if flow.python_source is not None:
             return []
@@ -2805,6 +2872,17 @@ class Game:
 
         def emit_step(step, specific):
             crop = tuple(specific.get("crop", step.crop) or ())
+            if step.action == "foreach_item":
+                options = step.options | specific.get("options", {})
+                if options.get("detail_mode"):
+                    if detail_sources is not None and options.get("detail_file"):
+                        records = detail_sources.setdefault(options["detail_file"], [])
+                        if options not in records:
+                            records.append(options)
+                    for field in ("overview_file", "detail_file"):
+                        template = options.get(field, "")
+                        if "{n}" in template:
+                            sources.append((template.replace("{n}", "1"), crop))
             if step.action == "shot":
                 name = specific.get("file") or step.file or f"{slugify(step.name, 'shot')}.png"
                 sources.append((name, crop))
@@ -2828,7 +2906,10 @@ class Game:
             used = set()
             for number, step in enumerate(block.steps, 1):
                 specific = dict(overrides.get("steps", {}).get(str(number), {}))
-                for key, action in (("scroll", "scroll_shots"), ("file", "shot"), ("crop", "shot")):
+                if output_crop and not (override_file or block.file) and len(block.steps) == 1 and step.action == "shot":
+                    specific["crop"] = output_crop
+                for key, action in (("scroll", "scroll_shots"), ("file", "shot"), ("crop", "shot"),
+                                    ("options", "foreach_item")):
                     if key in overrides and key not in used and step.action == action:
                         specific[key] = overrides[key]
                         used.add(key)
@@ -2932,7 +3013,12 @@ class Game:
             body = [Step.from_dict(step.as_dict()) for step in block.steps]
             stage_defaults = {k: v for k, v in (overrides or {}).items() if k in ("stage", "stage_route")}
             groups = (overrides or {}).get("steps", {})
+            flat_options = (overrides or {}).get("options", {})
             for index, step in enumerate(body, 1):
+                if "options" in OVERRIDABLE_BY_ACTION.get(step.action, ()):
+                    step.options.update(copy.deepcopy(groups.get(str(index), {}).get("options", {})))
+                    step.options.update(copy.deepcopy(flat_options))
+                    flat_options = {}
                 if step.action == "report_stage":
                     params = {**groups.get(str(index), {}), **stage_defaults}
                     step.stage = params.get("stage", step.stage)
@@ -3029,6 +3115,7 @@ class Game:
             "active_flow": self.active_flow,
             "advance": [m.as_dict() for m in self.advance],
             "dismiss": copy.deepcopy(self.dismiss),
+            **({"redaction": copy.deepcopy(self.redaction)} if self.redaction else {}),
             "account": copy.deepcopy(self.account),
             "login": copy.deepcopy(self.login),
             "result_ocr": copy.deepcopy(self.ocr_fields_at_game_size()),
@@ -3069,6 +3156,7 @@ class Game:
             active_flow=str(raw.get("active_flow") or ""),
             advance=[Match.wrapped(m) for m in raw.get("advance", [])],
             dismiss=copy.deepcopy(raw.get("dismiss") or []),
+            redaction=copy.deepcopy(raw.get("redaction", {})),
             account=copy.deepcopy(raw.get("account") or {}),
             login=copy.deepcopy(raw.get("login") or {}),
             ocr=OcrSetting.from_dict(raw["ocr"]) if raw.get("ocr") is not None else None,
@@ -3091,6 +3179,25 @@ class Game:
         )
 
     # --- 校验 ---------------------------------------------------------
+    def _export_dismiss_entry(self, entry: dict) -> dict:
+        """Studio 保留按钮框，发布为现有引擎支持的客户区点击坐标。"""
+        rule = copy.deepcopy(entry)
+        if not isinstance(rule, dict) or "tap_region" not in rule:
+            return rule
+        rect = rule.pop("tap_region")
+        if (not isinstance(rect, (list, tuple)) or len(rect) != 4
+                or not all(type(v) is int for v in rect)
+                or not (0 <= rect[0] < rect[2] <= self.width and 0 <= rect[1] < rect[3] <= self.height)):
+            raise ValueError("点击限定区必须是游戏画面内的矩形")
+        if any(k in rule for k in ("tap", "press", "key")):
+            raise ValueError("每条弹窗规则只能选一个关闭动作")
+        left, top, right, bottom = rect
+        rule["tap"] = [(left + right) // 2, (top + bottom) // 2]
+        return rule
+
+    def exported_dismiss(self) -> list[dict]:
+        return [self._export_dismiss_entry(entry) for entry in self.dismiss]
+
     def _validate_dismiss(self, issues: list[Issue]) -> None:
         """弹窗规则：引擎 ``_parse_dismiss`` 认哪些、不认哪些，这里先拦住。
 
@@ -3102,6 +3209,12 @@ class Game:
             if not isinstance(entry, dict):
                 issues.append(Issue("error", where, "规则必须是对象"))
                 continue
+            if "tap_region" in entry:
+                try:
+                    entry = self._export_dismiss_entry(entry)
+                except ValueError as exc:
+                    issues.append(Issue("error", where, str(exc)))
+                    continue
             # 引擎 _parse_dismiss 的真实分支：有 press / key / tap 才拆 match，
             # 否则整条当**裸 match** 解析。所以「有 match、没动作」是非法写法。
             has_action = any(k in entry for k in ("press", "key", "tap"))
@@ -3266,7 +3379,20 @@ class Game:
                                 "留空，或填调度器里的数字编号如 9005"))
         if not self.flows:
             issues.append(Issue("error", "流程", "至少需要一个流程"))
+        if self.launch:
+            enabled_flows = {flow.key for flow in self.flows if flow.enabled}
+            for caption, key in (("预启动流程", self.launch.prewarm_flow),
+                                 ("接单后继续流程", self.launch.task_flow)):
+                if key and key not in enabled_flows:
+                    issues.append(Issue("error", "启动方式", f"{caption}不存在或未启用：{key}"))
+            if self.launch.prewarm_flow and not self.launch.stop_page:
+                issues.append(Issue("error", "启动方式", "配置预启动流程后，请拾取停止页面"))
         self._validate_dismiss(issues)
+        try:
+            from .redaction import validate_game
+            validate_game(self)
+        except ValueError as exc:
+            issues.append(Issue("error", "截图打码", str(exc)))
         if self.ocr is not None:
             self.ocr.validate(issues)
         if self.cv is not None:
@@ -3345,6 +3471,24 @@ class Game:
                                 "记一条警告然后继续往下跑"))
             # 片段引用必须存在
             for entry in self.resolved_items(flow):
+                if not entry.get("disabled"):
+                    block = self.block_by_key(entry.get("block", ""))
+                    for index, step in enumerate(block.steps if block else [], 1):
+                        if step.action not in ("qr_capture", "icon_property"):
+                            continue
+                        overrides = entry.get("overrides") or {}
+                        scoped = overrides.get("steps", {}).get(str(index), {})
+                        opts = {**step.options, **scoped.get("options", {})}
+                        if index == 1:
+                            opts.update(overrides.get("options", {}))
+                        where = f"流程 {flow.label or flow.key} · {entry.get('label') or block.label}"
+                        if not opts.get("region") or not opts.get("reference"):
+                            issues.append(Issue("error", where, "请先双击流程项框选区域"))
+                        if step.action == "icon_property":
+                            if not all(opts.get(k) for k in ("fieldName", "fieldKey", "samples")):
+                                issues.append(Issue("error", where, "请配置图标样本、属性名和 Key"))
+                            elif any(f.get("fieldKey") == opts["fieldKey"] for f in self.result_ocr):
+                                issues.append(Issue("error", where, "图标属性 Key 与 OCR 识别返回重复"))
                 if entry.get("block") == "press_until_visible" and not entry.get("disabled") and not entry.get("unless"):
                     issues.append(Issue("error", f"流程 {flow.label}", "「按键直到看到目标」缺少停止条件",
                                         "双击流程项，填写「命中时跳过」及目标区域"))

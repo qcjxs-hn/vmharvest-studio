@@ -37,6 +37,31 @@ def _dialog():
     return FlowItemDialog(game, {"id": "i1", "block": "keyboard_key"}, None)
 
 
+def test_function_keys_export_and_parse(app):
+    from studio.dialogs import FlowItemDialog
+    from studio.model import Flow
+    from studio.publish import game_to_flow_json
+    from vmharvest.flows import parse_game_flow
+
+    game = Game(key="example", name="Test", width=1280, height=720)
+    presets.install_presets(game, keys=["keyboard_key"])
+    items = []
+    for n in range(1, 13):
+        item = dict(id=f"press{n}", block="keyboard_key", kind="block")
+        dialog = FlowItemDialog(game, item)
+        combo = dialog.box_ovr_key
+        idx = combo.findText(f"F{n}")
+        assert idx >= 0
+        combo.setCurrentIndex(idx)
+        item.update(dialog.result_patch())
+        assert item["overrides"]["key"] == f"f{n}"
+        items.append(item)
+        dialog.close()
+    game.flows = [Flow(key="flow", items=items)]
+    parsed = parse_game_flow(game_to_flow_json(game))
+    assert [step.key for step in parsed.steps()] == [f"f{n}" for n in range(1, 13)]
+
+
 def test_key_retry_has_one_graph_exit_and_keeps_its_settings(app):
     from studio.dialogs import FlowItemDialog
     from studio.flowgraph import FlowGraphView

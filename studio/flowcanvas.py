@@ -763,7 +763,7 @@ class FlowCanvas(QWidget):
             patch = dialog.result_patch()
         finally:
             dialog.deleteLater()
-        for key in ("label", "file", "after_wait", "on_missing", "crop", "masks", "unless", "image_group", "fallback_text", "attempts",
+        for key in ("label", "file", "_auto_shot_file", "after_wait", "on_missing", "crop", "masks", "redaction", "unless", "image_group", "fallback_text", "attempts",
                     "when", "skip_if", "overrides", "dynamic"):
             if key in patch:
                 item[key] = patch[key]

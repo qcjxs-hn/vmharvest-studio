@@ -35,7 +35,7 @@ from .server import ReleaseServer
 
 from .themes import icon
 from .widgets import (Card, clear_layout, EmptyState, hbox, LogView, PageHeader,
-                      Pill, SafeComboBox, Separator)
+                      Pill, SafeComboBox, Separator, ToggleSwitch)
 
 
 # ---------------------------------------------------------------------------
@@ -47,7 +47,7 @@ class PushWorker(QThread):
 
     def __init__(self, ws: Workspace, game: Game, target: Target, token: str,
                  dry_run: bool, deploy_keys: bool, sync_vm: bool = False,
-                 notes: str = "", version: str = "") -> None:
+                 notes: str = "", version: str = "", channel: str = "dev") -> None:
         super().__init__()
         self.ws = ws
         self.game = game
@@ -58,6 +58,7 @@ class PushWorker(QThread):
         self.sync_vm = sync_vm
         self.notes = notes
         self.version = version
+        self.channel = channel
 
     def run(self) -> None:
         def log(message: str) -> None:
@@ -69,7 +70,7 @@ class PushWorker(QThread):
         try:
             result = pub.push(self.ws, self.game, self.target, token=self.token,
                               dry_run=self.dry_run, log=log, deploy_keys=self.deploy_keys,
-                              sync_vm=self.sync_vm, notes=self.notes, version=self.version)
+                              sync_vm=self.sync_vm, notes=self.notes, version=self.version, channel=self.channel)
         except Exception as error:  # noqa: BLE001  推送失败不能让界面崩
             log(f"✗ 推送中断：{error.__class__.__name__}: {error}")
             self.finished_all.emit(False, None)
@@ -356,6 +357,15 @@ class PublishPage(QWidget):
         self.btn_new_target.setObjectName("Ghost")
         self.btn_new_target.clicked.connect(self.add_target)
         self.header.add(self.btn_new_target)
+        self.channel_panel = QWidget()
+        switch_row = QHBoxLayout(self.channel_panel)
+        switch_row.setContentsMargins(0, 0, 0, 0)
+        switch_row.addWidget(QLabel("开发"))
+        self.channel_box = ToggleSwitch("生产")
+        self.channel_box.setToolTip("关闭发布到开发，开启发布到生产。调度器和设备保持不变")
+        self.channel_box.toggled.connect(self._channel_changed)
+        switch_row.addWidget(self.channel_box)
+        self.header.add(self.channel_panel)
         self.btn_push = QPushButton("推送")
         self.btn_push.setObjectName("Primary")
         self.btn_push.setCursor(Qt.PointingHandCursor)
@@ -558,12 +568,11 @@ class PublishPage(QWidget):
         input_row.addWidget(self.input_mode, 1)
         self.input_card.add_layout(input_row)
 
-        # 「锁鼠标」只有 Windows exe 有这个概念（ClipCursor）。
-        # app 目标下没有鼠标可锁，显示出来只会让人以为要配。
-        self.chk_lock_cursor = QCheckBox("采集期间锁住鼠标（ClipCursor 锁在游戏窗口内）")
+        # Windows 采集器也会拉取热更脚本，锁鼠标选项跟随整张操作模式卡片。
+        self.chk_lock_cursor = QCheckBox("采集期间锁定鼠标（仅 Windows 采集端）")
+        self.chk_lock_cursor.setToolTip("将光标限制在游戏窗口内，采集结束后自动解除。手机端忽略此设置。")
         self.chk_lock_cursor.toggled.connect(self._on_input_edited)
         self.input_card.add(self.chk_lock_cursor)
-        self.chk_lock_cursor.setVisible(False)
 
         # --- Android 输入注入方式（写进 input.android）--------------------
         #
@@ -839,6 +848,18 @@ class PublishPage(QWidget):
     # ------------------------------------------------------------------
     # 发布服务（app 目标才有意义）
     # ------------------------------------------------------------------
+    @property
+    def channel(self):
+        return "prod" if self.channel_box.isChecked() else "dev"
+
+    @property
+    def channel_label(self):
+        return "生产" if self.channel_box.isChecked() else "开发"
+
+    def _channel_changed(self):
+        self._refresh_version_hint()
+        self._refresh_server_card(probe=self.isVisible())
+
     def _server_port(self) -> int:
         target = self.current_target
         url = (target.publish_url if target is not None else "") or ""
@@ -887,6 +908,10 @@ class PublishPage(QWidget):
         self._warn_if_offline = warn_if_offline
         target = self.current_target
         independent = target is not None and target.kind == "version_server"
+        publishing = target is not None and target.kind in ("app", "desktop", "version_server")
+        self.channel_panel.setVisible(publishing)
+        self.channel_box.setEnabled(self.worker is None)
+        self.btn_push.setText("推送到" + self.channel_label if publishing else "推送")
         self.chk_sync.setEnabled(not independent)
         self.chk_keys.setEnabled(not independent)
         # app 和桌面 exe（vmharvest-agent-pc）都走 latest.json 热更，
@@ -912,7 +937,8 @@ class PublishPage(QWidget):
         else:
             self._set_server_status("未启动")
         url = (target.publish_url or f"http://<本机IP>:{port}").rstrip("/")
-        self.serve_url.setText(f"{url}/releases/latest.json")
+        url = url.removesuffix("/releases")
+        self.serve_url.setText(f"{url}/releases/{self.channel}/latest.json")
         self.serve_hint.setText(
             "模拟器里填 http://10.0.2.2:%d；真机填 http://<本机内网IP>:%d" % (port, port))
 
@@ -969,6 +995,7 @@ class PublishPage(QWidget):
             self._servers[port] = server
         else:
             server.release_dir = root
+        server.channel = self.channel
         return server
 
     @staticmethod
@@ -1038,14 +1065,12 @@ class PublishPage(QWidget):
     # ------------------------------------------------------------------
     # --- 操作模式（input 段）------------------------------------------
     def _refresh_input_card(self) -> None:
-        """只有 app / desktop 目标才显示（它们会读 flow.json 的 input 段）。"""
+        """桌面、脚本热更和版本服务器共用游戏的 input 设置。"""
         target = self.current_target
         show = target is not None and target.kind in ("app", "desktop", "version_server")
         self.input_card.setVisible(show)
         if self.game is None or not show:
             return
-        # 锁鼠标只对 exe 目标显示；手机端没有可锁的鼠标
-        self.chk_lock_cursor.setVisible(target is not None and target.kind == "desktop")
         setting = self.game.input_mode or InputSetting()
         index = self.input_mode.findData(setting.mode)
         self.input_mode.blockSignals(True)
@@ -1448,8 +1473,10 @@ class PublishPage(QWidget):
                 return
             root = self._release_root()
             game = self._game_being_pushed()
-            if target and target.kind == "version_server" and game:
-                root = pub.releases_dir(root) / game.key
+            if target and target.kind in ("app", "desktop", "version_server"):
+                root = pub.channel_dir(root, self.channel)
+                if game:
+                    root = root / game.key
             current = pub.read_latest_version(root)
             nxt = pub.next_version(current)
             self.version_hint.setText(
@@ -1562,11 +1589,15 @@ class PublishPage(QWidget):
         self.btn_cancel.setEnabled(True)
         self.status_pill.setText("推送中")
         self.status_pill.set_color("#7B61FF")
+        channel = self.channel
+        if target.kind in ("app", "desktop", "version_server"):
+            self.log.log(f"发布环境 {self.channel_label} · /releases/{channel}", "info")
+        self.channel_box.setEnabled(False)
         self.worker = PushWorker(self.ws, self.game, target, token,
                                  self.chk_dry.isChecked(), self.chk_keys.isChecked(),
                                  self.chk_sync.isChecked(),
                                  notes=self.f_notes.text().strip(),
-                                 version=self.f_version.text().strip())
+                                 version=self.f_version.text().strip(), channel=channel)
         self.worker.progress.connect(self._on_progress)
         self.worker.finished_all.connect(self._on_finished)
         self.worker.start()

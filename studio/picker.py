@@ -40,6 +40,10 @@ from PySide6.QtGui import QColor, QGuiApplication, QImage, QKeyEvent, QPainter, 
 from PySide6.QtWidgets import QDialog, QLabel, QPushButton, QWidget
 
 
+class CaptureError(RuntimeError):
+    """没有可用截图；与用户主动取消拾取区分。"""
+
+
 @dataclass
 class Capture:
     """一次游戏窗口客户区截图 + 换算所需的全部信息。
@@ -85,7 +89,13 @@ class Capture:
                 f"但脚本里写的是 {self.game_width}×{self.game_height}——"
                 f"坐标已按比例换算；如果窗口被缩放过，建议把游戏调到脚本声明的分辨率再拾取")
 
-    def to_game(self, region_logical: QRect) -> list[int]:
+    def _preview_ratios(self, viewport):
+        if viewport is not None and min(viewport.width(), viewport.height()) > 0:
+            return self.game_width / viewport.width(), self.game_height / viewport.height()
+        scale = self.shot_scale if self.shot_scale > 0 else 1.0
+        return scale * self.game_width / self.shot_width, scale * self.game_height / self.shot_height
+
+    def to_game(self, region_logical: QRect, viewport=None) -> list[int]:
         """把截图上的矩形换算成游戏坐标 ``[左, 上, 右, 下]``。
 
         ``QRect.right()`` / ``bottom()`` 是**含在内的**（``left+width-1``），
@@ -100,20 +110,18 @@ class Capture:
         """
         if self.shot_width <= 0 or self.shot_height <= 0:
             return [0, 0, 1, 1]
-        k = self.shot_scale if self.shot_scale > 0 else 1.0
-        sx = self.game_width / self.shot_width
-        sy = self.game_height / self.shot_height
-        left = round(region_logical.left() * k * sx)
-        top = round(region_logical.top() * k * sy)
-        right = round((region_logical.left() + region_logical.width()) * k * sx)
-        bottom = round((region_logical.top() + region_logical.height()) * k * sy)
+        sx, sy = self._preview_ratios(viewport)
+        left = round(region_logical.left() * sx)
+        top = round(region_logical.top() * sy)
+        right = round((region_logical.left() + region_logical.width()) * sx)
+        bottom = round((region_logical.top() + region_logical.height()) * sy)
         left = max(0, min(left, self.game_width - 1))
         top = max(0, min(top, self.game_height - 1))
         right = max(left + 1, min(right, self.game_width))
         bottom = max(top + 1, min(bottom, self.game_height))
         return [left, top, right, bottom]
 
-    def to_game_point(self, point_logical: QPoint) -> tuple[int, int]:
+    def to_game_point(self, point_logical: QPoint, viewport=None) -> tuple[int, int]:
         """把截图上的一个点换算成游戏坐标 ``(x, y)``。
 
         取点模式用：用户直接在图上点复选框，拿到的就是这个点在游戏里的位置。
@@ -121,11 +129,9 @@ class Capture:
         """
         if self.shot_width <= 0 or self.shot_height <= 0:
             return (0, 0)
-        k = self.shot_scale if self.shot_scale > 0 else 1.0
-        sx = self.game_width / self.shot_width
-        sy = self.game_height / self.shot_height
-        x = round(point_logical.x() * k * sx)
-        y = round(point_logical.y() * k * sy)
+        sx, sy = self._preview_ratios(viewport)
+        x = round(point_logical.x() * sx)
+        y = round(point_logical.y() * sy)
         x = max(0, min(x, self.game_width - 1))
         y = max(0, min(y, self.game_height - 1))
         return (x, y)
@@ -851,7 +857,7 @@ class RegionPicker(QDialog):
         painter.setPen(QPen(QColor("#22D3EE"), 2))
         painter.drawEllipse(QPoint(x, y), 4, 4)
         # 坐标读数
-        gx, gy = self.capture.to_game_point(point)
+        gx, gy = self.capture.to_game_point(point, self.size())
         text = f"({gx}, {gy})"
         metrics = painter.fontMetrics()
         pad = 6
@@ -871,7 +877,7 @@ class RegionPicker(QDialog):
         return self._point
 
     def _draw_size(self, painter: QPainter, rect: QRect) -> None:
-        game = self.capture.to_game(rect)
+        game = self.capture.to_game(rect, self.size())
         text = f"{rect.width()}×{rect.height()}  →  {game[0]},{game[1]},{game[2]},{game[3]}"
         metrics = painter.fontMetrics()
         pad = 6
@@ -955,7 +961,7 @@ class RegionPicker(QDialog):
         if self.point_mode:
             # 取点模式：不管拖了多远，都按"单击的位置"算一个点。
             # 用松手位置（而不是按下位置）更符合直觉：用户会微调到最后才松手。
-            point = self.capture.to_game_point(event.position().toPoint())
+            point = self.capture.to_game_point(event.position().toPoint(), self.size())
             self._point = point
             self._start = None
             self._current = None
@@ -967,7 +973,7 @@ class RegionPicker(QDialog):
             self._current = None
             self.update()
             return
-        self._result = self.capture.to_game(rect)
+        self._result = self.capture.to_game(rect, self.size())
         pixels = self._to_image_rect(rect.intersected(self.rect()))
         self._result_shot = [pixels.x(), pixels.y(),
                              pixels.x() + pixels.width(), pixels.y() + pixels.height()]
@@ -1014,6 +1020,50 @@ def _alive(obj) -> bool:
             return True
         except RuntimeError:
             return False
+
+
+def game_window_image(parent, game):
+    """Capture a chosen game window without closing the surrounding modal editors."""
+    from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox
+    hint = game.window_hint()
+    hwnd = find_game_window(hint)
+    if not hwnd:
+        own = {int(w.winId()) for w in QApplication.topLevelWidgets() if w.isVisible()}
+        try:
+            windows = [w for w in visible_client_windows() if w[0] not in own]
+        except OSError:
+            windows = []
+        if not windows:
+            QMessageBox.information(parent, "未找到游戏窗口", f"请打开「{game.name}」后再框选。")
+            return
+        choices = [f"{i}. {title}　{w} × {h}" for i, (_, title, w, h) in enumerate(windows, 1)]
+        choice, ok = QInputDialog.getItem(parent, "选择游戏窗口", f"请选择当前显示「{game.name}」的窗口", choices, 0, False)
+        if not ok:
+            return
+        hwnd, hint, _, _ = windows[choices.index(choice)]
+    # 隐藏正在 exec() 的编辑器会结束编辑。仅在抓取期间让它和主窗口透明。
+    windows = [parent]
+    ancestor = parent.parentWidget()
+    while ancestor:
+        if ancestor.isWindow() and ancestor not in windows:
+            windows.append(ancestor)
+        ancestor = ancestor.parentWidget()
+    modal = QApplication.activeModalWidget()
+    if modal and modal not in windows:
+        windows.append(modal)
+    opacities = [w.windowOpacity() for w in windows]
+    try:
+        for w in windows:
+            w.setWindowOpacity(0)
+        capture = _capture_blocking(game.width, game.height, hint, 180, window_handle=hwnd)
+    finally:
+        for w, opacity in zip(windows, opacities):
+            w.setWindowOpacity(opacity)
+    if not capture or min(capture.shot_width, capture.shot_height) < 5:
+        QMessageBox.information(parent, "未取得游戏画面", "请让游戏显示要识别的页面，再点「从游戏窗口框选」。")
+        return
+    image = capture.image
+    return image, hint
 
 
 def pick_region(game_width: int, game_height: int,
@@ -1186,7 +1236,8 @@ def pick_region_at_window_size(game_width: int, game_height: int,
 def pick_region_with_image(game_width: int, game_height: int,
                            window_title: str = "",
                            delay_ms: int = 320,
-                           allow_launcher: bool = False) -> "PickSnapshot | None":
+                           allow_launcher: bool = False, *,
+                           raise_on_error: bool = False) -> "PickSnapshot | None":
     """截图 → 框选 → 返回 ``(截图, 框在截图上的坐标)``，给 OCR 用。
 
     跟 :func:`pick_region` 走同一条流程，区别是保留截图本身，
@@ -1201,10 +1252,15 @@ def pick_region_with_image(game_width: int, game_height: int,
         return None
     picker: RegionPicker | None = None
     try:
+        options = {"allow_launcher": allow_launcher}
+        if raise_on_error:
+            options["raise_on_error"] = True
         capture = _capture_blocking(game_width, game_height, window_title,
                                     max(0, delay_ms),
-                                    allow_launcher=allow_launcher)
+                                    **options)
         if not isinstance(capture, Capture):
+            if raise_on_error:
+                raise CaptureError("没有获取到窗口画面，请还原目标窗口后重新拾取")
             return None
         picker = RegionPicker(capture, None)
         if not picker.exec():
@@ -1283,12 +1339,21 @@ def pick_point_with_capture(game_width: int, game_height: int,
 def _capture_blocking(game_width: int, game_height: int,
                       window_title: str, delay_ms: int,
                       timeout_ms: int = 4000,
-                      allow_launcher: bool = False, window_handle: int | None = None) -> Capture | None:
+                      allow_launcher: bool = False, window_handle: int | None = None,
+                      raise_on_error: bool = False) -> Capture | None:
     """在后台截取客户区，等待时让 Qt 继续处理定时器和绘制事件。"""
     import threading
     from PySide6.QtCore import QEventLoop
 
     state = {}
+
+    def failed(message):
+        if raise_on_error:
+            raise CaptureError(message)
+        return None
+
+    if not isinstance(window_title, str):
+        return failed("窗口标题参数无效，无法开始拾取")
 
     def worker() -> None:
         try:
@@ -1297,14 +1362,18 @@ def _capture_blocking(game_width: int, game_height: int,
                 hwnd = find_game_window(window_title, allow_launcher=allow_launcher,
                                         expected_size=(int(game_width), int(game_height)))
             elif is_iconic(hwnd) and restore_window(hwnd) == "failed":
+                state["error"] = "目标窗口无法还原，请手动还原后再拾取"
                 return
             if hwnd:
                 state["data"] = grab_client_bytes(hwnd)
                 if window_handle is not None and state["data"] and _looks_blank(state["data"][0]):
                     state["data"] = None
                 state["origin"] = window_client_rect(hwnd)
-        except (OSError, ValueError):
-            pass
+            else:
+                state["error"] = (f"没有找到「{window_title}」的可见窗口。"
+                                  "请先打开目标启动器；标题不同时，在「游戏窗口标题」中选择对应窗口。")
+        except Exception as exc:
+            state["error"] = f"截取窗口失败：{exc}"
 
     loop = QEventLoop()
     deadline = QTimer()
@@ -1329,14 +1398,14 @@ def _capture_blocking(game_width: int, game_height: int,
         loop.exec(QEventLoop.ExcludeUserInputEvents)
         poll.stop()
     if thread.is_alive():
-        return None
+        return failed(f"等待窗口截图超过 {timeout_ms / 1000:g} 秒，请确认窗口没有卡住后重试")
 
     grabbed = state.get("data")
     if not isinstance(grabbed, tuple) or len(grabbed) != 3:
-        return None
+        return failed(state.get("error") or "无法读取窗口画面，请还原目标窗口后重新拾取")
     data, shot_w, shot_h = grabbed
     if min(shot_w, shot_h) <= 0 or len(data) < shot_w * shot_h * 4:
-        return None
+        return failed("截图尺寸无效，请还原目标窗口后重新拾取")
     # QImage 在主线程创建，且必须 copy() 脱离 bytes 缓冲
     origin = state.get("origin")
     return Capture(

@@ -23,6 +23,7 @@ from .page_keys import KeysPage
 from .page_overview import OverviewPage
 from .page_publish import PublishPage
 from .page_ocr_results import OcrResultsPage
+from .page_stats import StatsPage
 from .page_settings import SettingsPage
 from .page_help import HelpPage
 from .themes import app_icon, icon
@@ -35,6 +36,7 @@ NAV = [
     ("flows", "流程编排", "flow"),
     ("publish", "发布推送", "rocket"),
     ("result_ocr", "OCR 识别返回", "keyboard"),
+    ("stats", "数据看板", "dashboard"),
     ("settings", "设置", "settings"),
     ("help", "功能说明", "help"),
 ]
@@ -181,10 +183,11 @@ class MainWindow(QMainWindow):
         self.publish_page = PublishPage()
         self.ocr_results = OcrResultsPage()
         self.ocr_results.changed.connect(self._mark_dirty)
+        self.stats_page = StatsPage()
         self.settings_page = SettingsPage()
         self.help_page = HelpPage()
         for page in (self.overview, self.games_page, self.keys_page,
-                     self.flows_page, self.publish_page, self.ocr_results, self.settings_page,
+                     self.flows_page, self.publish_page, self.ocr_results, self.stats_page, self.settings_page,
                      self.help_page):
             self.stack.addWidget(page)
         right_layout.addWidget(self.stack, 1)
@@ -287,6 +290,7 @@ class MainWindow(QMainWindow):
         if game is not None:
             self.games_page.select(game.id)
         self.ocr_results.bind(game)
+        self.stats_page.bind(game)
         self.keys_page.bind(game)
         self.flows_page.bind(game)
         self.publish_page.bind(self.ws, game)
@@ -333,6 +337,7 @@ class MainWindow(QMainWindow):
         if game is not None:
             self.ws.active_game = game.id
         self.ocr_results.bind(game)
+        self.stats_page.bind(game)
         self.keys_page.bind(game)
         self.flows_page.bind(game)
         self.publish_page.bind(self.ws, game)
@@ -371,6 +376,7 @@ class MainWindow(QMainWindow):
     def _game_changed(self) -> None:
         game = self._current_game()
         self.ocr_results.bind(game)
+        self.stats_page.bind(game)
         self.keys_page.bind(game)
         self.flows_page.bind(game)
         self.publish_page.bind(self.ws, game)

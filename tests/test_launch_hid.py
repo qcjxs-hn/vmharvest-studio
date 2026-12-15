@@ -54,9 +54,8 @@ def test_negative_cursor_index_dropped():
     assert setting.hid_cursor_index is None
 
 
-def test_only_two_modes():
-    """只列真能用的：off / parallel。别的路子（第三个光标、scrcpy）没实现。"""
-    assert set(LaunchSetting.HID_MODES) == {"off", "parallel"}
+def test_supported_pointer_modes_have_labels():
+    assert set(LaunchSetting.HID_MODES) == {"off", "parallel", "window", "touch", "multimouse"}
     for mode in LaunchSetting.HID_MODES:
         assert LaunchSetting.HID_LABELS.get(mode), mode
 
@@ -90,7 +89,32 @@ def test_dropdown_lists_modes(app):
     page = GamePage()
     box = page.cbo_hid_mode
     values = [box.itemData(i) for i in range(box.count())]
-    assert values == ["off", "parallel"]
+    assert values == ["off", "window", "touch", "multimouse", "parallel"]
+
+
+def test_window_pointer_mode_round_trip():
+    setting = LaunchSetting.from_dict({"hid": {"mode": "window"}})
+    assert setting.as_dict() == {"hid": {"mode": "window"}}
+
+
+def test_multimouse_selection_survives_save_and_publish(app, tmp_path):
+    from studio.model import Workspace
+    from studio.page_games import GamePage
+
+    page = GamePage()
+    game = Game(key="gg", name="g", package="game.exe", width=1280, height=720)
+    game.launch = LaunchSetting(hid_mode="parallel", hid_cursor_index=1)
+    page.bind([game])
+    box = page.cbo_hid_mode
+    assert box.currentData() == "parallel"
+    box.setCurrentIndex(box.findData("multimouse"))
+    assert "MultiMouse" in box.currentText()
+    assert "MultiMouse.Seat.v2" in page.hid_hint.text()
+    saved = Workspace(games=[game]).save(tmp_path / "studio.json")
+    reopened = Workspace().load(saved).games[0]
+    page.bind([reopened])
+    assert box.currentData() == "multimouse"
+    assert publish.launch_to_json(reopened)["launch"]["hid"] == {"mode": "multimouse"}
 
 
 def test_selecting_parallel_hints_driver(app):

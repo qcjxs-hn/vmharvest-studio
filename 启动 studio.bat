@@ -1,12 +1,7 @@
 @echo off
-setlocal enabledelayedexpansion
-REM 双击这个文件启动 vmharvest-studio：不弹黑色控制台窗口。
-REM
-REM 为什么需要它：直接 `python run.py` 会带一个控制台窗口，那个黑框会
-REM 抢焦点盖住 studio，很容易被误认为"软件卡死了"。这里用 pythonw.exe
-REM 启动（无控制台），本窗口立刻关闭。
-REM
-REM 想看日志/报错时改用 run.py 从终端启动，那边照常有输出。
+setlocal DisableDelayedExpansion
+REM Keep this launcher ASCII with Windows CRLF line endings.
+REM Start current source without a console; preserve arguments unchanged.
 
 cd /d "%~dp0"
 
@@ -28,10 +23,10 @@ if not defined PYW (
 )
 
 if not defined PYW (
-    echo 找不到 pythonw.exe，请确认已安装 Python 并加入 PATH。
+    echo Python could not be found. Install Python and add it to PATH.
     pause
     exit /b 1
 )
 
-start "" "%PYW%" "%~dp0run.py" %*
+start "" "%PYW%" -X utf8 "%~dp0run.py" %* 1>>"%~dp0studio-startup.log" 2>&1
 exit /b 0

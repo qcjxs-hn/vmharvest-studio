@@ -213,6 +213,53 @@ def test_dialog_opens_with_skip_override(app):
     assert dialog.edit_ovr_skip.text().strip() == "330,245,560,285"
 
 
+def test_long_scan_timeouts_survive_save_reopen_and_export(app):
+    from copy import deepcopy
+
+    from studio.dialogs import FlowItemDialog
+    from studio.model import Flow
+    from studio.publish import game_to_flow_json
+    from vmharvest.flows import FlowBook
+
+    game = Game(key="test", name="test")
+    presets.install_presets(game)
+    block = game.block_by_key("scan_tap_list")
+    game.blocks = [block]
+    block.steps[0].timeout = 300
+    block.steps.append(deepcopy(block.steps[0]))
+    item = {"kind": "block", "block": block.key, "id": "i"}
+    game.flows = [Flow(key="select_server", items=[item])]
+    assert not game.errors()
+
+    def exported_timeouts():
+        book = FlowBook.parse(game_to_flow_json(game))
+        return [s.timeout for s in book.flows["select_server"].expand(book.library)]
+
+    assert exported_timeouts() == [300, 300]
+    dialog = FlowItemDialog(game, item)
+    dialog.edit_ovr_timeout.setText("600.5")
+    dialog._step_widgets[2]["timeout"].setText("900")
+    assert dialog.invalid_fields() == []
+    dialog.accept()
+    assert dialog.result() == dialog.DialogCode.Accepted
+    item.update(dialog.result_patch())
+    assert exported_timeouts() == [600.5, 900]
+
+    reopened = FlowItemDialog(game, item)
+    assert float(reopened.edit_ovr_timeout.text()) == 600.5
+    assert float(reopened._step_widgets[2]["timeout"].text()) == 900
+    reopened.edit_ovr_timeout.clear()
+    item.update(reopened.result_patch())
+    assert exported_timeouts() == [300, 900]
+
+
+@pytest.mark.parametrize("raw", ["0", "-1", "nan", "inf", "abc", "0.0001"])
+def test_invalid_scan_timeout_cannot_be_saved(app, raw):
+    dialog = _dialog_with_skip(app, {})
+    dialog.edit_ovr_timeout.setText(raw)
+    assert "本次超时" in dialog.invalid_fields()
+
+
 def test_skip_roundtrips(app):
     dialog = _dialog_with_skip(app, {"skip": [[330, 245, 560, 285]]})
     patch = dialog.overrides_patch()

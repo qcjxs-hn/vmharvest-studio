@@ -17,6 +17,7 @@ from __future__ import annotations
 KEY_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     ("字母 A-Z", tuple((ch.upper(), ch) for ch in "abcdefghijklmnopqrstuvwxyz")),
     ("数字 0-9", tuple((ch, ch) for ch in "0123456789")),
+    ("功能键 F1-F12", tuple((f"F{i}", f"f{i}") for i in range(1, 13))),
     ("符号 / 编辑", (
         ("SPACE 空格", "space"),
         ("ENTER 回车", "enter"),

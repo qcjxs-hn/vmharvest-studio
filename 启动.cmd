@@ -1,23 +1,24 @@
 @echo off
+setlocal DisableDelayedExpansion
 chcp 65001 >nul
 title vmharvest-studio
 cd /d "%~dp0"
 
-rem Shuang ji zhe ge wen jian ji ke yun xing: bu xu yao da bao, ye bu hui you %TEMP% jie ya wen ti.
-rem You xian yong py -3, qi ci python.
+rem Console entry for current source. Keep ASCII and Windows CRLF line endings.
+rem Prefer the Python on PATH, matching the windowless launcher.
 
-where py >nul 2>nul
-if not errorlevel 1 goto use_py
 where python >nul 2>nul
 if not errorlevel 1 goto use_python
+where py >nul 2>nul
+if not errorlevel 1 goto use_py
 goto no_python
 
 :use_py
-py -3 -X utf8 run.py %*
+py -3 -X utf8 "%~dp0run.py" %*
 goto done
 
 :use_python
-python -X utf8 run.py %*
+python -X utf8 "%~dp0run.py" %*
 goto done
 
 :no_python

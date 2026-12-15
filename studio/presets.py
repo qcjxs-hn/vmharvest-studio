@@ -432,6 +432,7 @@ CODE_WAIT_TIMEOUT = 120.0
 STAGE_CHOICES: tuple[tuple[str, str], ...] = (
     ("success（登录成功，9004/9006 认这个）", "success"),
     ("login_success（登录成功，8001~8004 认这个）", "login_success"),
+    ("scan_confirmed（已确认扫码登录）", "scan_confirmed"),
     ("capturing（开始采集）", "capturing"),
 )
 

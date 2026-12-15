@@ -509,6 +509,13 @@ class KeysPage(QWidget):
         if detail is None:
             return
         point, shot = detail
+        if game.launch and game.launch.follow_window_size:
+            x, y = game.picked_point(point, shot)
+            f_x.setRange(0, game.width - 1)
+            f_y.setRange(0, game.height - 1)
+            f_x.setValue(x)
+            f_y.setValue(y)
+            return
         # 数字框的范围是按旧分辨率设的，先放宽再写值，
         # 否则新坐标会被夹到旧的边界上（看着就是"拾取不准"）。
         if shot and len(shot) == 2 and shot[0] > 0 and shot[1] > 0:

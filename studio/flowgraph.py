@@ -109,6 +109,7 @@ class FlowGraphView(QWidget):
         # 悬停
         self._hover_id = ""
         self._mouse_pos = QPoint()
+        self._tail_hover = False
         # 剪贴板（跨流程/跨游戏）
         self._clipboard: list[dict] = []
         # 撤销栈：存整份 items 的深拷贝
@@ -139,6 +140,7 @@ class FlowGraphView(QWidget):
         self._relink_to = ""
         self._hover_id = ""
         self._selected_edge = None
+        self._tail_hover = False
         self._pan = QPoint(0, 0)
         if flow is not None:
             for item in self._all_nodes():
@@ -146,10 +148,10 @@ class FlowGraphView(QWidget):
                 x, y = item.get("_x"), item.get("_y")
                 if item_id and isinstance(x, (int, float)) and isinstance(y, (int, float)):
                     self._positions[item_id] = QPoint(int(x), int(y))
-            # 只把游离积木挪到流程右侧（别让它们夹在流程里），
-            # **不动流程节点**——那是用户自己拖出来的位置。
-            if flow.floating:
-                self._layout_floating_column()
+            for item in self._floating():
+                item_id = str(item.get("id") or "")
+                if item_id and item_id not in self._positions:
+                    self._positions[item_id] = self._pos_of(item_id)
         self.update()
 
     def _items(self) -> list[dict]:
@@ -551,6 +553,51 @@ class FlowGraphView(QWidget):
                               if str(i.get("id") or "") != item_id]
         return len(self.flow.floating) != before
 
+    def _tail_box(self, rects=None) -> QRectF:
+        if rects is None:
+            rects = self._node_rects()
+        if not rects:
+            return QRectF(MARGIN_X + self._pan.x(), MARGIN_Y + self._pan.y(), NODE_W, 36)
+        bottom = max((rect for _, rect in rects), key=lambda r: r.bottom())
+        return QRectF(bottom.left(), bottom.bottom() + NODE_GAP, NODE_W, 36)
+
+    def _library_tail_hit(self, pos: QPointF) -> bool:
+        rects = self._node_rects()
+        slot = self._tail_box(rects)
+        if slot.adjusted(0, -NODE_GAP, 0, 0).contains(pos):
+            return True
+        if rects and self.flow:
+            order = self.flow.run_order()
+            return bool(order and self._rect_of(str(order[-1]["id"])).contains(pos))
+        return False
+
+    def _append_at_tail(self, item: dict) -> bool:
+        """Append to the execution chain and position the card at the visible drop target."""
+        order = self.flow.run_order()
+        tail = str(order[-1]["id"]) if order else ""
+        members = {str(i["id"]) for i in self.flow.items if i.get("id")}
+        links = self.flow.link_edges()
+        if tail and any(e[0] == tail and e[1] in members for e in links):
+            self.message.emit("流程末端有循环，请在目标出口手动连线。", "warn")
+            return False
+        pos = self._tail_box().topLeft().toPoint() - self._pan
+        self._drop_floating(item["id"])
+        self.flow.items.append(item)
+        if tail:
+            # Give the chosen executable successor priority over still-pending floating links.
+            edge = next((e for e in self.flow.edges if e[:2] == [tail, item["id"]]), None)
+            if edge is not None:
+                self.flow.edges.remove(edge)
+            self.flow.edges.insert(0, edge or [tail, item["id"]])
+        self._positions[item["id"]] = pos
+        item["_x"], item["_y"] = pos.x(), pos.y()
+        self._by_id_cache = None
+        self.selection = [item["id"]]
+        self.update()
+        self.selectionChanged.emit(list(self.selection))
+        self.changed.emit()
+        return True
+
     def _attach_floating(self, item_id: str, before_id: str = "") -> bool:
         """把游离积木接进流程。
 
@@ -562,6 +609,12 @@ class FlowGraphView(QWidget):
         item = next((i for i in self.flow.floating
                      if str(i.get("id") or "") == item_id), None)
         if item is None:
+            return False
+        if not before_id:
+            self._push_undo()
+            if self._append_at_tail(item):
+                return True
+            self._undo.pop()
             return False
         self._drop_floating(item_id)
         if before_id:
@@ -1016,6 +1069,14 @@ class FlowGraphView(QWidget):
     def _paint_graph(self, painter: QPainter) -> None:
         rects = self._node_rects()
         floating = self._floating()
+        if self.flow is not None:
+            box = self._tail_box(rects)
+            color = QColor("#24C9BE" if self._tail_hover else "#657893")
+            painter.setPen(QPen(color, 2 if self._tail_hover else 1, Qt.DashLine))
+            painter.setBrush(QColor("#17363C") if self._tail_hover else QColor("#121B29"))
+            painter.drawRoundedRect(box, 8, 8)
+            painter.setPen(color)
+            painter.drawText(box, Qt.AlignCenter, "＋ 拖到这里接到流程末尾")
         if not rects and not floating and not self._notes():
             painter.setPen(QColor("#6B7A90"))
             font = QFont()
@@ -1946,8 +2007,13 @@ class FlowGraphView(QWidget):
             self.update()
             return
         if self._drag_id:
-            if (pos - self._press_pos).manhattanLength() > 3:
+            if not self._drag_moved:
+                if (pos - self._press_pos).manhattanLength() <= 3:
+                    return
+                self._push_undo()
                 self._drag_moved = True
+            self._tail_hover = (len(self.selection) == 1 and self.is_floating(self._drag_id)
+                                and self._tail_box().contains(QPointF(pos)))
             delta = pos - self._press_pos
             for node_id, start in self._drag_multi_start.items():
                 target = self._snap(start + delta)
@@ -2322,15 +2388,18 @@ class FlowGraphView(QWidget):
             self.update()
             return
         if self._drag_id:
-            # 拖动只挪位置：不改顺序、不改流程成员、不产生连线。
-            #
-            # 用户反复报过"拖一个积木放下就自动连线/改了顺序"。根子在于我
-            # 给拖动加了太多"聪明"的副作用（按位置重排、拖到谁身上就插到
-            # 谁旁边）。拖动就是拖动——要调顺序请在列表里拖，或者用右键
-            # 菜单里的"移到前面/后面"。
+            item = self._by_id(self._drag_id)
+            append = (self._drag_moved and len(self.selection) == 1 and self.is_floating(self._drag_id)
+                      and self._tail_box().contains(QPointF(pos)))
             self._drag_id = ""
+            self._tail_hover = False
             self._drag_multi_start = {}
             self.setCursor(Qt.ArrowCursor)
+            if self._drag_moved and not (append and self._append_at_tail(item)):
+                self.refresh_size()
+                self.changed.emit()
+            self._drag_moved = False
+            self.update()
             return
         if getattr(self, "_pan_start", None) is not None:
             self._pan_start = None
@@ -2701,7 +2770,6 @@ class FlowGraphView(QWidget):
             new_pos = QPoint(pos.x(), new_y)
             self._positions[item_id] = new_pos
             item["_x"], item["_y"] = new_pos.x(), new_pos.y()
-        self._layout_floating_column()
 
     def _layout_floating_column(self) -> None:
         """把游离积木排到流程右侧一列。
@@ -2772,9 +2840,16 @@ class FlowGraphView(QWidget):
 
     def dragMoveEvent(self, event) -> None:  # noqa: N802
         if event.mimeData().hasFormat(MIME_BLOCK):
+            self._tail_hover = self._library_tail_hit(event.position())
+            self.update()
             event.acceptProposedAction()
             return
         super().dragMoveEvent(event)
+
+    def dragLeaveEvent(self, event) -> None:
+        self._tail_hover = False
+        self.update()
+        event.accept()
 
     def dropEvent(self, event) -> None:  # noqa: N802
         if not event.mimeData().hasFormat(MIME_BLOCK) or self.flow is None:
@@ -2793,10 +2868,17 @@ class FlowGraphView(QWidget):
             super().dropEvent(event)
             return
         pos = event.position().toPoint()
-        # _rect_of 已经含 _pan；这里传给 add_block 的是**画布坐标**，
-        # 要减掉平移量，否则平移过之后落点会偏。
-        self.add_block(block_key, QPoint(pos.x() - self._pan.x(),
-                                         pos.y() - self._pan.y()))
+        self._tail_hover = False
+        if self._library_tail_hit(QPointF(pos)):
+            self._push_undo()
+            item = {"kind": "block", "block": block_key, "disabled": False, "id": uuid.uuid4().hex[:10]}
+            if not self._append_at_tail(item):
+                self._undo.pop()
+                event.ignore()
+                self.update()
+                return
+        else:
+            self.add_block(block_key, pos - self._pan)
         self.refresh_size()
         event.acceptProposedAction()
 

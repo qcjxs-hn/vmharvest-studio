@@ -109,3 +109,30 @@ def test_no_game_means_card_hidden(app):
     page.bind(ws, None)
     assert page.speed_card.isHidden()
     page.deleteLater()
+
+
+def test_cursor_lock_follows_script_targets_and_round_trips(app):
+    from studio.publish import game_to_flow_json
+
+    ws = _workspace()
+    ws.targets.append(Target(name="版本服务器", kind="version_server"))
+    targets = {target.kind: target.id for target in ws.targets}
+    game = ws.games[0]
+    page = _page()
+    try:
+        page.bind(ws, game)
+        page.select_target(targets["app"])
+        lock = page.chk_lock_cursor
+        assert not page.input_card.isHidden() and not lock.isHidden()
+        assert not lock.isChecked()
+        lock.click()
+        for kind in ("version_server", "desktop", "app"):
+            page.select_target(targets[kind])
+            assert not page.input_card.isHidden() and not lock.isHidden()
+            assert lock.isChecked()
+        restored = Game.from_dict(game.as_dict())
+        assert game_to_flow_json(restored)["input"]["lock_cursor"] is True
+        lock.click()
+        assert "lock_cursor" not in game_to_flow_json(game).get("input", {})
+    finally:
+        page.deleteLater()

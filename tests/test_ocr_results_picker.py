@@ -9,6 +9,100 @@ from studio.page_ocr_results import FieldDialog, OcrResultsPage
 from studio.publish import game_from_flow_json, game_to_flow_json
 
 
+def test_field_edits_and_reorders_independent_source_regions():
+    app = QApplication.instance() or QApplication([])
+    game = Game(width=400, height=200)
+    editor = FieldDialog(game, dict(fieldKey="level", fieldName="等级", source="start.png",
+                                    reference=[200, 100], region=[1, 2, 30, 40]), set(), None)
+    editor.add_area()
+    editor.source.setCurrentText("role.png")
+    editor.region.setText("90,100,120,140")
+    editor.move_area(-1)
+    editor.accept()
+    assert editor.value["source"] == "role.png"
+    assert editor.value["fallbackSources"] == [dict(source="start.png", region=[2, 4, 60, 80])]
+    game.result_ocr = [editor.value]
+    game.rescale(200, 100)
+    row = game_from_flow_json(game_to_flow_json(game)).as_dict()["result_ocr"][0]
+    assert row["region"] == [45, 50, 60, 70] and row["fallbackSources"][0]["region"] == [1, 2, 30, 40]
+    reopened = FieldDialog(game, row, set(), None)
+    reopened.area_selector.setCurrentIndex(1)
+    assert reopened.source.currentText() == "start.png" and reopened.region.text() == "1,2,30,40"
+    reopened.remove_area()
+    reopened.accept()
+    assert "fallbackSources" not in reopened.value and reopened.value["source"] == "role.png"
+
+
+def test_empty_return_switch_persists_per_field_and_defaults_off():
+    app = QApplication.instance() or QApplication([])
+    game = Game()
+    editor = FieldDialog(game, dict(fieldKey="pet", fieldName="宠物", source="pet.png"), set(), None)
+    assert not editor.return_empty.isChecked()
+    editor.return_empty.setChecked(True)
+    editor.accept()
+    game.result_ocr = [editor.value]
+    imported = game_from_flow_json(game_to_flow_json(game))
+    again = FieldDialog(imported, imported.result_ocr[0], set(), None)
+    assert again.return_empty.isChecked()
+    again.return_empty.setChecked(False)
+    again.accept()
+    assert "returnEmpty" not in again.value
+
+
+def test_field_reopens_with_local_image_regions_and_selected_cell(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from PySide6.QtWidgets import QWidget
+    from studio.ocr_item_options import ItemOptions
+    from studio import ocr_samples
+
+    app = QApplication.instance() or QApplication([])
+    owner = QWidget()
+    owner.ws = SimpleNamespace(path=tmp_path / "my-studio.json")
+    game = Game(key="example", width=200, height=100)
+    row = dict(fieldKey="loot", fieldName="物品", source="bag_{n}.png", kind="text",
+               region=[30, 10, 170, 90], reference=[200, 100])
+    sample = QImage(200, 100, QImage.Format_RGB32)
+    sample.fill(QColor("#2e77a1"))
+    filename = tmp_path / "bag_2.png"
+    assert sample.save(str(filename))
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(filename), ""))
+    editor = FieldDialog(game, row, set(), owner)
+    options = ItemOptions(editor, {})
+    options.load(False)
+    options.rows.setValue(2)
+    options.columns.setValue(3)
+    options.select_cell(1, 2)
+    options.text_boxes = [[5, 20, 640, 300]]
+    options.accept()
+    editor.items = options.value
+    assert not editor.sample_db.exists()
+    editor.accept()
+    filename.unlink()
+
+    reopened = FieldDialog(game, editor.value, set(), owner)
+    view = ItemOptions(reopened, reopened.items)
+    assert view.grid.current == (1, 2)
+    assert view.region == row["region"]
+    assert view.grid.image.size().toTuple() == (140, 80)
+    assert view.grid.full_image.size().toTuple() == (200, 100)
+    assert view.cell.pixelColor(4, 4) == QColor("#2e77a1")
+    assert view.text_boxes == options.text_boxes and view.trial.isEnabled()
+    view.zoom.setChecked(True)
+    assert view.grid.full_image is None
+    assert "bag_2.png" in view.sample_label.text()
+    assert editor.value.keys() == row.keys() | {"items"}
+    assert ocr_samples.load_sample(editor.sample_db, "different", row["source"], "loot") is None
+    assert ocr_samples.load_sample(editor.sample_db, game.key, "other.png", "loot") is None
+
+    # Rejecting a replacement in the field editor keeps the saved sample intact.
+    options = ItemOptions(reopened, reopened.items)
+    options.set_sample(ocr_samples.Sample(sample, "参考列表", reference_only=True))
+    assert not options.trial.isEnabled()
+    options.accept()
+    reopened.reject()
+    assert FieldDialog(game, editor.value, set(), owner).saved_sample().label == "bag_2.png"
+
+
 def test_name_fills_pinyin_and_respects_explicit_key():
     app = QApplication.instance() or QApplication([])
     editor = FieldDialog(Game(), {"source": "role.png"}, {"dengji"}, None)
@@ -153,14 +247,17 @@ def test_item_rule_from_image_roundtrips_with_series_and_game_resolution(monkeyp
     path = tmp_path/"sample.png"
     assert sample.save(str(path))
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a:(str(path),""))
-    coords = iter([(150,60), (20,60), [3,4,21,30], [4,10,80,60]])
+    coords = iter([(20,60), [3,4,21,30], [4,10,80,60]])
     monkeypatch.setattr(opts,"pick_pixels",lambda *a, **kw: next(coords))
     cfg.load(False)
+    cfg.select_cell(0, 1)
     assert cfg.cell.size().toTuple() == (90,120)
     cfg.pick_color()
     cfg.select("icon_box")
     cfg.select("text_box")
     cfg.combine.setCurrentIndex(1)
+    cfg.test_rules()
+    assert cfg.grid.hits == {(0,0), (0,1)}
     cfg.accept()
     editor.items = cfg.value
     editor.accept()
@@ -173,3 +270,58 @@ def test_item_rule_from_image_roundtrips_with_series_and_game_resolution(monkeyp
     assert rule["items"]["textBox"] == opts.local_box([4,10,80,60],90,120)
     assert game_from_flow_json(game_to_flow_json(game)).result_ocr == [rule]
     assert preset_by_key("conditional_ocr").build(game)[0].action == "shot"
+
+def test_multiple_ocr_conditions_and_dragged_return_regions_roundtrip(monkeypatch):
+    from PySide6.QtCore import Qt, QPoint
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QPushButton
+    from studio import ocr_item_options as opts
+    from studio.ocr_regions import ReturnRegions
+
+    app = QApplication.instance() or QApplication([])
+    game = Game(width=240,height=120)
+    field = FieldDialog(game, {"fieldKey":"status","fieldName":"状态","source":"screen.png"},set(),None)
+    cfg = opts.ItemOptions(field,{})
+    cfg.source = QImage(240,120,QImage.Format_RGB32)
+    cfg.source.fill(QColor("#102030"))
+    cfg.show_list()
+    cfg.use_text.setChecked(True)
+    rule = cfg.text_conditions[0]
+    rule.terms.setText("续费 | 续购")
+    monkeypatch.setattr(opts,"pick_pixels",lambda *a,**k:[7,8,55,32])
+    rule.pick()
+    cfg.new_condition()
+    second = cfg.text_conditions[1]
+    second.terms.setText("已锁定")
+    second.match.setCurrentIndex(second.match.findData("none"))
+    cfg.new_condition()
+    delete = next(b for b in cfg.text_conditions[-1].findChildren(QPushButton) if b.text()=="删除")
+    delete.click()
+    assert len(cfg.text_conditions)==2
+
+    def select_regions(dlg):
+        dlg.resize(660,400)
+        dlg.show()
+        app.processEvents()
+        canvas = dlg.canvas
+        rect = canvas.target()
+        for x in (10,55):
+            a = rect.topLeft()+QPoint(x,10)
+            QTest.mousePress(canvas,Qt.LeftButton,pos=a)
+            QTest.mouseRelease(canvas,Qt.LeftButton,pos=a+QPoint(35,22))
+        assert len(canvas.boxes)==2
+        dlg.edit("up")
+        assert canvas.selected==0 and canvas.boxes[0][0]>canvas.boxes[1][0]
+        dlg.accept()
+        return QDialog.Accepted
+    monkeypatch.setattr(ReturnRegions,"exec",select_regions)
+    cfg.pick_returns()
+    cfg.accept()
+    field.items=cfg.value
+    field.accept()
+    game.result_ocr.append(field.value)
+    exported = game_to_flow_json(game)["result_ocr"][0]["items"]
+    assert len(exported["textBoxes"])==2 and exported["filters"][1]["match"]=="none"
+    assert exported["filters"][0]["terms"]==["续费","续购"] and exported["filters"][0]["box"]
+    reopened=opts.ItemOptions(field,exported)
+    assert reopened.settings()==exported

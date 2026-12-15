@@ -4,3 +4,10 @@ PySide6>=6.5
 pypinyin>=0.55,<0.56
 cryptography>=41
 pywin32>=306; sys_platform == 'win32'
+Pillow>=10
+rapidocr>=3.10,<4
+onnxruntime>=1.20,<2
+
+# Pixel queries and multi-template matching
+opencv-python>=4.10,<5
+numpy>=1.24,<3

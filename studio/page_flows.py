@@ -134,6 +134,10 @@ class FlowPage(QWidget):
         self.input_parameters = QPushButton("操作参数…")
         self.input_parameters.clicked.connect(self._edit_input_parameters)
         switches.addWidget(self.input_parameters)
+        from .agent_feedback import show_suggestions
+        self.agent_advice = QPushButton("采集建议…")
+        self.agent_advice.clicked.connect(lambda: show_suggestions(self, self.game, self.current_flow()))
+        switches.addWidget(self.agent_advice)
         switches.addStretch()
         outer.addLayout(switches)
 
@@ -262,10 +266,8 @@ class FlowPage(QWidget):
 
         center_layout.addWidget(self.center_stack, 1)
         hint = QLabel(
-            "拖到空白处 = 先放一块游离积木（虚线框，不进流程、不执行）；"
-            "把它拖到某个节点上、或右键「接到流程末尾」就接入　·　"
-            "右键节点「移出流程」可以把它变回游离积木　·　"
-            "点连线选中后 Delete 剪断（跳转线直接删，顺序线把下游摘出流程）")
+            "拖到「＋ 拖到这里接到流程末尾」会接入并执行。拖到其他空白处可暂存积木，"
+            "以后可拖入末尾框或右键选「接到流程末尾」。")
         hint.setWordWrap(True)
         hint.setObjectName("Dim")
         center_layout.addWidget(hint)
@@ -387,6 +389,7 @@ class FlowPage(QWidget):
             self.pace_slider.setValue(level)
         self.pace_slider.setEnabled(enabled)
         self.input_parameters.setEnabled(enabled)
+        self.agent_advice.setEnabled(enabled)
         for field, switch in self.input_switches.items():
             with QSignalBlocker(switch):
                 switch.setChecked(bool(game and game.input_mode and getattr(game.input_mode, field)))
@@ -871,7 +874,10 @@ class FlowPage(QWidget):
         于是报「流程里引用了不存在的积木：<item id>」。
         这里转交给画布的同名处理器，保证两边行为一致。
         """
+        scroll = self.graph_scroll.verticalScrollBar()
+        position = scroll.value()
         self.canvas._on_edit_request(item_id)
+        scroll.setValue(position)
 
     def _insert_block_at(self, where: dict) -> None:
         """图视图里双击空白 / 右键插入 → 挑一块积木放到那个位置。"""

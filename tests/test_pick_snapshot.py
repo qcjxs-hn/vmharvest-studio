@@ -76,3 +76,33 @@ def test_ocr_path_reports_empty_capture_instead_of_crashing(monkeypatch):
     text, why = dialogs._ocr_region_text(game, None)
     assert text == ""
     assert "1×1" in why or "空的" in why
+
+
+def test_popup_picker_keeps_ocr_blocks_separate(monkeypatch):
+    from types import SimpleNamespace
+    from PySide6.QtWidgets import QInputDialog
+    from studio import dialogs, picker
+    from studio.model import Game
+
+    game = Game(key="t", name="t", width=800, height=600)
+    snap = PickSnapshot(_image(800, 600), [100, 100, 700, 500],
+                        shot_width=800, shot_height=600)
+    monkeypatch.setattr(picker, "find_game_window", lambda *a, **kw: 1)
+    monkeypatch.setattr(picker, "pick_region_with_image", lambda *a, **kw: snap)
+    words = ["提示", "客户端版本过低", "取消", "退出"]
+    blocks = [SimpleNamespace(text=word, top=i * 40, left=0, bottom=i * 40 + 20)
+              for i, word in enumerate(words)]
+    ocr = SimpleNamespace(recognize=lambda *_: blocks)
+    monkeypatch.setattr(dialogs, "_run_ocr", lambda parent, recognize: recognize(ocr))
+
+    def choose(parent, title, label, options, index, editable):
+        assert options == words
+        return options[1], True
+
+    monkeypatch.setattr(QInputDialog, "getItem", choose)
+    assert dialogs._ocr_region_text(game, popup_trigger=True) == (words[1], "")
+    assert dialogs._ocr_region_text(game) == ("".join(words), "")
+    monkeypatch.setattr(QInputDialog, "getItem", lambda *_: ("", False))
+    assert dialogs._ocr_region_text(game, popup_trigger=True) == ("", "")
+    blocks[:] = blocks[1:2]
+    assert dialogs._ocr_region_text(game, popup_trigger=True) == (words[1], "")
