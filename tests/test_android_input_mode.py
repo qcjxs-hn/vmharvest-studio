@@ -89,3 +89,12 @@ def test_input_from_dict_without_android():
 def test_label_is_human_readable():
     assert "sendevent" in AndroidInputSetting("sendevent").label().lower() or \
            "触摸设备" in AndroidInputSetting("sendevent").label()
+
+
+def test_click_timing_roundtrip_independent_of_natural_click():
+    setting = InputSetting(mode="send", hover_ms=200, contact_ms=250)
+    data = setting.as_dict()
+    assert data["hover_ms"] == 200 and data["contact_ms"] == 250
+    back = InputSetting.from_dict(data)
+    assert (back.hover_ms, back.contact_ms) == (200, 250)
+    assert InputSetting().as_dict() == {"mode": "auto"}

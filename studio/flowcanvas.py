@@ -754,7 +754,7 @@ class FlowCanvas(QWidget):
         if _is_fragment(item):
             self.blockDoubleClicked.emit(f"@{_fragment_name(item)}")
             return
-        from .dialogs import FlowItemDialog
+        from .dialogs import FlowItemDialog, apply_item_patch
 
         dialog = FlowItemDialog(self.game, item, self, flow=self.flow)
         try:
@@ -763,13 +763,7 @@ class FlowCanvas(QWidget):
             patch = dialog.result_patch()
         finally:
             dialog.deleteLater()
-        for key in ("label", "file", "_auto_shot_file", "after_wait", "on_missing", "crop", "masks", "redaction", "unless", "image_group", "fallback_text", "attempts",
-                    "when", "skip_if", "overrides", "dynamic"):
-            if key in patch:
-                item[key] = patch[key]
-            else:
-                item.pop(key, None)
-        item["disabled"] = patch["disabled"]
+        apply_item_patch(item, patch)
         self.rebuild()
         self.changed.emit()
         block = self.game.block_by_key(str(item.get("block")))

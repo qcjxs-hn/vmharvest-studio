@@ -1314,13 +1314,15 @@ class InputSetting:
     natural_click: bool = False
     adaptive_scroll: bool = False
     confirm_screen: bool = False
-    contact_ms: int = 80
+    hover_ms: int = 120
+    contact_ms: int = 150
     sample_ms: int = 200
     stable_frames: int = 2
 
     # wire key, displayed label, minimum, maximum, default
     TUNING = (
-        ("contact_ms", "轻按时长（毫秒）", 20, 200, 80),
+        ("hover_ms", "按下前悬停（毫秒）", 0, 500, 120),
+        ("contact_ms", "按住时长（毫秒）", 20, 500, 150),
         ("sample_ms", "观察间隔（毫秒）", 50, 2000, 200),
         ("stable_frames", "连续稳定帧数", 2, 10, 2),
     )

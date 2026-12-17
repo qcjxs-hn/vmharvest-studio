@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QDialog, Q
                                QVBoxLayout, QWidget)
 from . import publish
 from . import themes
-from .dialogs import BlockEditor, BlockPickerDialog
+from .dialogs import BlockEditor, BlockPickerDialog, FlowItemDialog, apply_item_patch
 from .model import Game, Workspace, demo_workspace, new_id, slugify, unique_key
 from .page_flows import FlowPage
 from .page_games import GamePage
@@ -40,6 +40,44 @@ NAV = [
     ("settings", "设置", "settings"),
     ("help", "功能说明", "help"),
 ]
+
+
+def edit_fragment_member(game: Game, members: list, index: int,
+                         parent: QWidget | None = None) -> bool:
+    """编辑片段里的一个成员（与流程项参数弹窗相同，不改积木定义）。"""
+    if not 0 <= index < len(members):
+        return False
+    entry = members[index]
+    if isinstance(entry, str):
+        entry = {"block": entry}
+    elif isinstance(entry, dict):
+        entry = json.loads(json.dumps(entry, ensure_ascii=False))
+    else:
+        return False
+    # 片段成员把步骤的 after_wait 存在 overrides 里（流程项通常放顶层）。
+    # 参数弹窗按顶层读取/回写 after_wait，这里做一次往返转换，避免编辑
+    # 偏移时把原有的等待时间静默丢掉。
+    original = json.loads(json.dumps(entry, ensure_ascii=False))
+    original_overrides = original.get("overrides") if isinstance(original, dict) else None
+    dialog_entry = json.loads(json.dumps(entry, ensure_ascii=False))
+    if (isinstance(dialog_entry, dict) and isinstance(original_overrides, dict)
+            and "after_wait" in original_overrides and "after_wait" not in dialog_entry):
+        dialog_entry["after_wait"] = original_overrides["after_wait"]
+    dialog = FlowItemDialog(game, dialog_entry, parent)
+    try:
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return False
+        patch = dialog.result_patch()
+    finally:
+        dialog.deleteLater()
+    apply_item_patch(entry, patch)
+    if (isinstance(original_overrides, dict) and "after_wait" in original_overrides
+            and "after_wait" in patch):
+        wait = entry.pop("after_wait", None)
+        if wait is not None:
+            entry.setdefault("overrides", {})["after_wait"] = wait
+    members[index] = entry
+    return True
 
 
 class NavButton(QPushButton):
@@ -542,7 +580,7 @@ class MainWindow(QMainWindow):
 
         dialog = QDialog(self)
         dialog.setWindowTitle(f"编辑片段 @{name}")
-        dialog.setMinimumWidth(460)
+        dialog.setMinimumWidth(620)
         form = QFormLayout(dialog)
         form.setSpacing(10)
         members = list(game.fragments.get(name) or [])
@@ -554,6 +592,10 @@ class MainWindow(QMainWindow):
             title.setObjectName("Muted")
             title.setWordWrap(True)
             form.addRow(title)
+            hint = QLabel("每行右侧「编辑」可改这一块的文字、区域、相对位移等本次参数；不会改积木定义。")
+            hint.setObjectName("Muted")
+            hint.setWordWrap(True)
+            form.addRow(hint)
             for index, entry in enumerate(members):
                 item = QWidget()
                 line = QHBoxLayout(item)
@@ -562,6 +604,10 @@ class MainWindow(QMainWindow):
                 label = QLabel(f"{index + 1}. {entry}")
                 label.setObjectName("Mono")
                 line.addWidget(label, 1)
+                ed = QPushButton("编辑"); ed.setFixedWidth(54)
+                ed.setToolTip("修改这一块在本片段里的文字、区域、偏移等参数（不改积木定义）")
+                ed.clicked.connect(lambda _c=False, i=index: edit(i))
+                line.addWidget(ed)
                 up = QPushButton("↑"); up.setFixedWidth(30)
                 up.clicked.connect(lambda _c=False, i=index: move(i, -1))
                 down = QPushButton("↓"); down.setFixedWidth(30)
@@ -599,6 +645,10 @@ class MainWindow(QMainWindow):
         def add(key: str | None) -> None:
             if key:
                 members.append(key)
+                render()
+
+        def edit(index: int) -> None:
+            if edit_fragment_member(game, members, index, dialog):
                 render()
 
         render()

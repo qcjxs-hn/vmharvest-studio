@@ -37,6 +37,24 @@ ACTION_ORDER = [*RECIPES, "tap", "long_press", "shot", "swipe", "swipe_to", "scr
                 "wait", "key", "input", "check", "navigate", "report_stage"]
 
 
+#: ``FlowItemDialog.result_patch()`` 可以写回流程项/片段成员的字段。
+ITEM_PATCH_KEYS = (
+    "label", "file", "_auto_shot_file", "after_wait", "on_missing", "crop", "masks",
+    "redaction", "unless", "image_group", "fallback_text", "attempts", "when",
+    "skip_if", "overrides", "dynamic",
+)
+
+
+def apply_item_patch(item: dict, patch: dict) -> None:
+    """把流程项参数弹窗的补丁写回一个流程项或片段成员。"""
+    for key in ITEM_PATCH_KEYS:
+        if key in patch:
+            item[key] = patch[key]
+        else:
+            item.pop(key, None)
+    item["disabled"] = bool(patch.get("disabled", False))
+
+
 def _stage_route_box(value, *, inherit=False):
     box = SafeComboBox()
     if inherit:
@@ -144,7 +162,7 @@ class MatchEditor(QWidget):
             self.region = QLineEdit(",".join(str(v) for v in match.region) if match.region else "")
             self.region.setPlaceholderText("可选：left,top,right,bottom")
             self.region.editingFinished.connect(self._emit)
-            self._add_row("限定区域", self.region)
+            self._add_row("限定区域", _region_row(self, self.region, self.game))
             self.score = SafeDoubleSpinBox()
             self.score.setRange(0.0, 1.0)
             self.score.setSingleStep(0.05)
@@ -1718,11 +1736,25 @@ class FlowItemDialog(QDialog):
             rows_added += 1
         form.addRow("找不到时", self.box_missing)
         if "crop" in caps:
-            form.addRow("裁切区域", self.edit_crop)
+            form.addRow("裁切区域", _region_row(self, self.edit_crop, self.game, "裁切区域"))
             rows_added += 1
         if "masks" in caps:
             self.edit_masks.setPlaceholderText("旧版裁切后坐标。整屏框选请用下方「截图打码」")
-            form.addRow("遮罩区域", self.edit_masks)
+            mask_row = QWidget()
+            mask_line = QHBoxLayout(mask_row)
+            mask_line.setContentsMargins(0, 0, 0, 0)
+            mask_line.setSpacing(6)
+            mask_line.addWidget(self.edit_masks, 1)
+            btn_pick_mask = QPushButton("拾取")
+            btn_pick_mask.setObjectName("Ghost")
+            btn_pick_mask.setCursor(Qt.PointingHandCursor)
+            btn_pick_mask.setToolTip(
+                "框一块不要出现在截图里的区域。\n\n"
+                "可多次拾取，区域会累加（用分号隔开）。\n"
+                "遮罩使用裁切后的坐标；填了裁切区域时会自动换算。")
+            btn_pick_mask.clicked.connect(self._pick_masks_region)
+            mask_line.addWidget(btn_pick_mask)
+            form.addRow("遮罩区域", mask_row)
             rows_added += 1
         form.addRow("前置条件", _when_row(self, self.edit_when))
         form.addRow("停止按键的条件" if self._repeat_key else "命中时跳过", self.edit_unless)
@@ -1890,7 +1922,7 @@ class FlowItemDialog(QDialog):
             cur = _rect_text(getattr(_m, "region", None)) if _m is not None else ""
             w.setPlaceholderText(f"左,上,右,下 —— 留空 = 不覆盖"
                                  f"{(' ' + cur) if cur else ''}")
-            box.addRow("<b>限定区域</b>", w)
+            box.addRow("<b>限定区域</b>", _region_row(self, w, self.game, "限定区域"))
             widgets["region"] = w
         if "score_min" in caps:
             w = QLineEdit()
@@ -2070,6 +2102,27 @@ class FlowItemDialog(QDialog):
         if region is not None:
             current = self.edit_ovr_skip.text().strip()
             self.edit_ovr_skip.setText("; ".join(filter(None, (current, _rect_text(region)))))
+
+    def _pick_masks_region(self) -> None:
+        """框选遮罩并追加；旧 masks 使用裁切后坐标，这里自动换算。"""
+        region = _pick_with_move(self, self.game)
+        if region is None:
+            return
+        crop = _parse_rect(self.edit_crop.text())
+        if crop:
+            left, top, right, bottom = crop
+            x1, y1 = max(region[0], left), max(region[1], top)
+            x2, y2 = min(region[2], right), min(region[3], bottom)
+            if x2 <= x1 or y2 <= y1:
+                from PySide6.QtWidgets import QMessageBox
+                QMessageBox.warning(
+                    self, "遮罩区域",
+                    "框选的区域不在裁切区域内。\n"
+                    "旧版遮罩使用裁切后的坐标，请先在裁切区域里面框选。")
+                return
+            region = [x1 - left, y1 - top, x2 - left, y2 - top]
+        current = self.edit_masks.text().strip()
+        self.edit_masks.setText("; ".join(filter(None, (current, _rect_text(region)))))
 
     def _pick_after_text(self) -> None:
         """从框选的那一帧读取可选项，编辑器一直保持打开。"""
